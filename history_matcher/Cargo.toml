@@ -1,0 +1,16 @@
+[package]
+name = "history_matcher"
+version = "0.1.0"
+edition = "2021"
+description = "Match pipeline records to classified public variants (history entries) by effect or by allele"
+license = "MIT"
+publish = false
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.1"
+
+[profile.release]
+opt-level = 3
+# the Mac toolchain's rust-objcopy cannot run; keep symbols
+strip = false

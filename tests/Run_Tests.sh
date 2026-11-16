@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Runs the unit tests, then the sixteen actions through Nextflow on
+# the made-up inputs. Needs python3 (with pyBigWig), nextflow and
+# history_matcher (or cargo, to build it) on PATH.
+# Run: bash tests/Run_Tests.sh
+set -euo pipefail
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+python3 -B "$repo/tests/test_domain_tasks.py"
+
+python3 -B "$repo/tests/test_domain_tasks.py" \
+    --write-fixture "$tmp/fixture"
+cd "$tmp"
+nf() {
+    nextflow -q run "$repo/main.nf" -work-dir "$tmp/work" \
+        --outdir "$tmp/out" "$@"
+}
+nf --action build_domain_spans --ensembl_release test \
+    --ensembl_core_url "file://$tmp/fixture/core_tables"
+nf --action export_intolerant_list \
+    --intolerant_pickle "$tmp/fixture/intolerant.pkl"
+nf --action judge_domain_function \
+    --domain_spans "$tmp/out/Ensembl_test_Domain_Spans.tsv.gz" \
+    --priva_interpro_dir "$tmp/fixture/interpro"
+nf --action domain_lookup \
+    --domain_judgement "$tmp/out/Domain_Function_Judgement.tsv.gz" \
+    --nmd_table "$tmp/fixture/Test_NMD.tsv" \
+    --domain_spans "$tmp/out/Ensembl_test_Domain_Spans.tsv.gz" \
+    --intolerant_list "$tmp/out/PriVA_Intolerant_Domains.txt.gz"
+diff "$tmp/fixture/expected_lookup.tsv" \
+    "$tmp/out/Test_NMD_Domain_Lookup.tsv"
+python3 -B "$repo/tests/test_expression_lookup.py"
+python3 -B "$repo/tests/test_expression_lookup.py" \
+    --write-fixture "$tmp/expression"
+nf --action expression_lookup \
+    --nmd_table "$tmp/expression/Test_Rows.tsv" \
+    --annotation "$tmp/expression/Test.gtf" \
+    --pext_mean "$tmp/expression/mean.bw" \
+    --pext_tissues "$tmp/expression/tissues/*.bw"
+diff "$tmp/expression/expected_expression.tsv" \
+    "$tmp/out/Test_Rows_Expression_Lookup.tsv"
+python3 -B "$repo/tests/test_nirvana_reader.py"
+python3 -B "$repo/tests/test_nirvana_reader.py" \
+    --write-fixture "$tmp/nirvana"
+nf --action nirvana_reader \
+    --nirvana_json "$tmp/nirvana/Made_Up.json.gz" \
+    --annotation "$tmp/nirvana/Made_Up.gtf"
+diff "$tmp/nirvana/expected_rows.tsv" \
+    <(gzip -dc "$tmp/out/Made_Up_Nirvana_Rows.tsv.gz")
+diff "$tmp/nirvana/expected_records.tsv" \
+    <(gzip -dc "$tmp/out/Made_Up_Nirvana_Records.tsv.gz")
+python3 -B "$repo/tests/test_join_concepts.py"
+python3 -B "$repo/tests/test_join_concepts.py" \
+    --write-fixture "$tmp/join"
+nf --action join_concepts \
+    --nmd_table "$tmp/join/Join_Test.tsv" \
+    --nirvana_rows "$tmp/join/Join_Test_Nirvana_Rows.tsv.gz" \
+    --domain_lookup_table "$tmp/join/Join_Test_Domain_Lookup.tsv" \
+    --expression_lookup_table \
+        "$tmp/join/Join_Test_Expression_Lookup.tsv"
+diff "$tmp/join/expected_concepts.tsv" \
+    "$tmp/out/Join_Test_Concepts.tsv"
+python3 -B "$repo/tests/test_gene_gate.py"
+python3 -B "$repo/tests/test_gene_gate.py" --write-fixture "$tmp/gate"
+nf --action export_clinvar_caches --clinvar_export_memory '1 GB' \
+    --clinvar_exon_af_pickle "$tmp/gate/exons.pkl" \
+    --clinvar_aa_pickle "$tmp/gate/aa.pkl" \
+    --clinvar_splice_pickle "$tmp/gate/splice.pkl"
+nf --action build_gene_gate --annotation "$tmp/gate/Gate.gtf" \
+    --clinvar_transcripts \
+        "$tmp/out/PriVA_ClinVar_Pathogenic_Transcripts.tsv" \
+    --priva_data_dir "$tmp/gate/data"
+test "$(awk -F'\t' '$NF == "yes"' "$tmp/out/Gene_Gate.tsv" | wc -l)" -eq 5
+
+python3 -B "$repo/tests/test_acmg_criteria.py"
+python3 -B "$repo/tests/test_acmg_criteria.py" \
+    --write-fixture "$tmp/criteria"
+"$repo/bin/acmg_criteria.py" \
+    --concepts "$tmp/criteria/Made_Up_Concepts.tsv" \
+    --gene-gate "$tmp/criteria/gate.tsv" \
+    --exon-af "$tmp/criteria/exon_af.tsv.gz" \
+    --repeats "$tmp/criteria/repeats.bed.gz" \
+    --out "$tmp/criteria/direct.tsv" --counts "$tmp/criteria/direct.counts"
+nf --action acmg_criteria \
+    --concepts "$tmp/criteria/Made_Up_Concepts.tsv" \
+    --gene_gate "$tmp/criteria/gate.tsv" \
+    --exon_af "$tmp/criteria/exon_af.tsv.gz" \
+    --repeats "$tmp/criteria/repeats.bed.gz"
+diff "$tmp/criteria/direct.tsv" \
+    "$tmp/out/Made_Up_Concepts_ACMG_Criteria.tsv"
+if ! command -v history_matcher >/dev/null; then
+    cargo build --release --manifest-path "$repo/history_matcher/Cargo.toml" \
+        --target-dir "$tmp/cargo"
+    export PATH="$tmp/cargo/release:$PATH"
+fi
+if command -v cargo >/dev/null; then
+    cargo test -q --manifest-path "$repo/history_matcher/Cargo.toml" \
+        --target-dir "$tmp/cargo"
+else
+    echo "note: cargo not on PATH, Rust unit tests skipped"
+fi
+python3 -B "$repo/tests/test_history_matcher.py" \
+    --write-fixture "$tmp/history"
+nf --action build_effect_cache --history_release Test \
+    --clinvar_vep_vcfs "$tmp/history/ClinVar_VEP.vcf"
+nf --action build_allele_cache --history_release Test \
+    --clinvar_summary "$tmp/history/variant_summary.txt.gz" \
+    --dgap_gvf "$tmp/history/dgap.gvf.gz" \
+    --clinvar_submissions "$tmp/history/submission_summary.txt"
+nf --action build_large_clinvar_vcf --history_release Test \
+    --clinvar_summary "$tmp/history/variant_summary.txt.gz" \
+    --clinvar_vcf "$tmp/history/clinvar.vcf" \
+    --reference_fasta "$tmp/history/reference.fa"
+nf --action build_projected_effect_cache --history_release Test \
+    --projected_tables "$tmp/history/ClinVar_Large_NMD_Projector.tsv" \
+    --allele_cache "$tmp/out/History_Allele_Cache_Test.tsv.gz"
+nf --action match_effect --concepts "$tmp/history/Made_Up_Concepts.tsv" \
+    --effect_cache "$tmp/out/History_*Effect_Cache_Test.tsv.gz"
+nf --action match_allele \
+    --nirvana_records "$tmp/history/Made_Up_Nirvana_Records.tsv" \
+    --allele_cache "$tmp/out/History_Allele_Cache_Test.tsv.gz"
+python3 -B "$repo/tests/test_history_matcher.py" --check "$tmp/out"
+echo "PASS: unit tests and Nextflow run"

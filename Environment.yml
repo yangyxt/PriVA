@@ -1,0 +1,14 @@
+# Runtime for the Nextflow tasks. Create with:
+#   micromamba create -p PREFIX -f Environment.yml
+# PREFIX must not contain a space (the Nextflow launcher
+# breaks on one). Tested versions (osx-arm64, 2026-11-15).
+# The Rust program history_matcher is not a conda package: build it
+# with cargo and install it into PREFIX (see history_matcher/README.md).
+name: nirvana_priva_pipeline
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - nextflow=26.10.6
+  - python=3.12
+  - pybigwig=0.3.29

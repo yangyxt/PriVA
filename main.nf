@@ -19,6 +19,9 @@ include { BUILD_PROJECTED_EFFECT_CACHE } from './modules/history_matcher'
 include { MATCH_EFFECT } from './modules/history_matcher'
 include { BUILD_ALLELE_CACHE } from './modules/history_matcher'
 include { MATCH_ALLELE } from './modules/history_matcher'
+include { RECORDS_TO_ANNOTSV_VCF } from './modules/annotsv'
+include { RUN_ANNOTSV } from './modules/annotsv'
+include { COLLECT_ANNOTSV } from './modules/annotsv'
 
 def need(name) {
     if( !params[name] ) {
@@ -102,7 +105,9 @@ workflow {
             file(need('concepts'), checkIfExists: true),
             file(need('gene_gate'), checkIfExists: true),
             file(need('exon_af'), checkIfExists: true),
-            file(need('repeats'), checkIfExists: true))
+            file(need('repeats'), checkIfExists: true),
+            params.annotsv_table
+                ? file(params.annotsv_table, checkIfExists: true) : [])
     }
     else if( params.action == 'build_effect_cache' ) {
         keep = params.history_transcripts
@@ -153,6 +158,18 @@ workflow {
         MATCH_ALLELE(records,
             file(need('allele_cache'), checkIfExists: true))
     }
+    else if( params.action == 'annotsv' ) {
+        records = channel
+            .fromPath(need('nirvana_records'), checkIfExists: true)
+            .map { f -> tuple(
+                f.name.replaceAll(/(_Nirvana_Records)?\.tsv(\.gz)?$/, ''), f) }
+        vcf = RECORDS_TO_ANNOTSV_VCF(records, params.annotsv_min_size).vcf
+        // a val input cannot be null: '' means <annotsv_env>/share/AnnotSV
+        table = RUN_ANNOTSV(vcf, need('annotsv_env'),
+            params.annotsv_annotations ?: '', params.annotsv_tx,
+            params.annotsv_min_size).table
+        COLLECT_ANNOTSV(table)
+    }
     else {
         error "Unknown --action '${params.action}'. Use " +
             "nirvana_reader, build_domain_spans, export_intolerant_list, " +
@@ -160,6 +177,6 @@ workflow {
             "join_concepts, export_clinvar_caches, build_gene_gate, " +
             "acmg_criteria, build_effect_cache, build_large_clinvar_vcf, " +
             "build_projected_effect_cache, match_effect, " +
-            "build_allele_cache or match_allele."
+            "build_allele_cache, match_allele or annotsv."
     }
 }

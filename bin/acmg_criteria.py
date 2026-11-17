@@ -22,6 +22,12 @@ left, and rows nmd_projector could not assess.
 
 Strength values as in PriVA: 4 PVS1, 3 PVS1_Strong, 2 PVS1_Moderate,
 1 PVS1_Supporting, 0 not met. PM4 is 2 or 0, BP3 is 1 or 0.
+
+With --annotsv (the table of collect_annotsv.py), AnnotSV's ClinGen/ACMG
+copy-number scoring is added to every row of the record (user,
+2026-11-16: "Yes, reuse it"): its class, score, criteria and what
+triggered criterion 2A. It is reported beside PriVA's criteria, not mixed
+into them.
 """
 import argparse
 import bisect
@@ -44,6 +50,8 @@ OUT_COLUMNS = [
     "pvs1", "pvs1_label", "pvs1_reason", "pm4", "bp3",
     "criteria_basis",
 ]
+ANNOTSV_COLUMNS = ["annotsv_acmg_class", "annotsv_ranking_score",
+                   "annotsv_ranking_criteria", "annotsv_2a_basis"]
 NEEDED = ["record", "variant_id", "chrom", "pos", "end",
           "transcript_id", "gene_name", "decay", "frame", "stop_status",
           "start_codon", "ref_protein_length", "alt_protein_length",
@@ -192,9 +200,21 @@ def main():
     parser.add_argument("--gene-gate", required=True)
     parser.add_argument("--exon-af", required=True)
     parser.add_argument("--repeats", required=True)
+    parser.add_argument("--annotsv", help="collect_annotsv.py table")
     parser.add_argument("--out", required=True)
     parser.add_argument("--counts", required=True)
     args = parser.parse_args()
+    columns = list(OUT_COLUMNS)
+    annotsv = {}
+    if args.annotsv:
+        columns += ANNOTSV_COLUMNS
+        with open_text(args.annotsv) as handle:
+            a = {n: i for i, n in enumerate(
+                handle.readline().rstrip("\n").split("\t"))}
+            for line in handle:
+                f = line.rstrip("\n").split("\t")
+                annotsv[f[a["variant_id"]]] = [f[a[n]] for n in
+                                               ANNOTSV_COLUMNS]
 
     wanted, chroms = set(), set()
     with open_text(args.concepts) as handle:
@@ -226,7 +246,7 @@ def main():
     with open_text(args.concepts) as handle, \
             open(args.out, "w") as out:
         handle.readline()
-        out.write("\t".join(OUT_COLUMNS) + "\n")
+        out.write("\t".join(columns) + "\n")
         for line in handle:
             f = line.rstrip("\n").split("\t")
 
@@ -381,7 +401,14 @@ def main():
                 row["pvs1_label"] = "not_assessed"
             row["pvs1_reason"] = reason or EMPTY
             row["criteria_basis"] = basis
-            out.write("\t".join(row[n] for n in OUT_COLUMNS) + "\n")
+            if args.annotsv:
+                values = annotsv.get(row["variant_id"])
+                counts["annotsv_scored_rows" if values
+                       else "annotsv_rows_without_score"] += 1
+                for n, v in zip(ANNOTSV_COLUMNS,
+                                values or [EMPTY] * len(ANNOTSV_COLUMNS)):
+                    row[n] = v
+            out.write("\t".join(row[n] for n in columns) + "\n")
             counts["rows"] += 1
             counts["effect_class:" + cls] += 1
             counts["pvs1:" + row["pvs1_label"]] += 1

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the unit tests, then the sixteen actions through Nextflow on
+# Runs the unit tests, then the seventeen actions through Nextflow on
 # the made-up inputs. Needs python3 (with pyBigWig), nextflow and
 # history_matcher (or cargo, to build it) on PATH.
 # Run: bash tests/Run_Tests.sh
@@ -122,4 +122,10 @@ nf --action match_allele \
     --nirvana_records "$tmp/history/Made_Up_Nirvana_Records.tsv" \
     --allele_cache "$tmp/out/History_Allele_Cache_Test.tsv.gz"
 python3 -B "$repo/tests/test_history_matcher.py" --check "$tmp/out"
+python3 -B "$repo/tests/test_annotsv.py"
+python3 -B "$repo/tests/test_annotsv.py" --write-fixture "$tmp/annotsv"
+nf --action annotsv \
+    --nirvana_records "$tmp/annotsv/Made_Up_Nirvana_Records.tsv" \
+    --annotsv_env "$tmp/annotsv/annotsv_env" --annotsv_memory '1 GB'
+python3 -B "$repo/tests/test_annotsv.py" --check "$tmp/out"
 echo "PASS: unit tests and Nextflow run"

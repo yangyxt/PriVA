@@ -63,18 +63,20 @@ process ACMG_CRITERIA {
     path gene_gate
     path exon_af
     path repeats
+    path annotsv
 
     output:
     path "${concepts.simpleName}_ACMG_Criteria.tsv", emit: table
     path "${concepts.simpleName}_ACMG_Criteria_Counts.tsv", emit: counts
 
     script:
+    def scored = annotsv ? "--annotsv \"${annotsv}\"" : ''
     """
     acmg_criteria.py \\
         --concepts "${concepts}" \\
         --gene-gate "${gene_gate}" \\
         --exon-af "${exon_af}" \\
-        --repeats "${repeats}" \\
+        --repeats "${repeats}" ${scored} \\
         --out "${concepts.simpleName}_ACMG_Criteria.tsv" \\
         --counts "${concepts.simpleName}_ACMG_Criteria_Counts.tsv"
     """

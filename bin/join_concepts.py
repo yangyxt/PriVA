@@ -8,7 +8,11 @@ output row, in the same order. Joined to it:
     record, variant_id and transcript_id);
   - the Nirvana reader's rows, by variant_id, chrom, pos and
     transcript_id. nmd_projector rows Nirvana does not list keep
-    nirvana_row = no.
+    nirvana_row = no;
+  - with --annotsv, the population frequency columns of the record from
+    collect_annotsv.py (by variant_id): annotsv_status, AnnotSV's benign
+    entries, the gnomAD-SV v4.1 same-allele site and the TruPath cohort
+    counts. Records the table lacks get '.' and are counted.
 """
 import argparse
 import collections
@@ -28,6 +32,17 @@ NMD_CONCEPTS = [
     "exons_affected", "exons_affected_count",
     "exons_skipped_splice_site", "ref_exon_count", "stop_exon",
 ]
+POPULATION_COLUMNS = [
+    "annotsv_status", "annotsv_benign_containing_sources",
+    "annotsv_benign_containing_af_max",
+    "gnomad_sv_status", "gnomad_sv_site", "gnomad_sv_site_type",
+    "gnomad_sv_filter", "gnomad_sv_overlap", "gnomad_sv_distance",
+    "gnomad_sv_size_similarity", "gnomad_sv_af", "gnomad_sv_ac",
+    "gnomad_sv_an", "gnomad_sv_homozygotes", "gnomad_sv_grpmax_af",
+    "gnomad_sv_grpmax_group", "gnomad_sv_grpmax_an",
+    "gnomad_sv_same_allele_sites", "gnomad_sv_candidate_sites",
+    "gnomad_sv_candidates_cut",
+    "cohort_people_called", "cohort_people_with_record"]
 NIRVANA = ["consequence", "impact", "exons", "introns",
            "protein_position", "is_canonical", "complete_overlap",
            "gene_fusion_count", "gene_fusion_in_frame"]
@@ -54,6 +69,7 @@ def main():
     parser.add_argument("--nirvana-rows", required=True)
     parser.add_argument("--domain-lookup", required=True)
     parser.add_argument("--expression-lookup", required=True)
+    parser.add_argument("--annotsv", help="collect_annotsv.py table")
     parser.add_argument("--out", required=True)
     parser.add_argument("--counts", required=True)
     args = parser.parse_args()
@@ -90,6 +106,17 @@ def main():
         sys.exit("%d Nirvana rows repeat a key; the join needs the "
                  "key to be unique" % nirvana_repeated)
 
+    population = {}
+    if args.annotsv:
+        with open_text(args.annotsv) as handle:
+            _, acol = header_of(handle, args.annotsv,
+                                ["variant_id"] + POPULATION_COLUMNS)
+            for line in handle:
+                f = line.rstrip("\n").split("\t")
+                population[f[acol["variant_id"]]] = [
+                    f[acol[n]] for n in POPULATION_COLUMNS]
+    pop_names = POPULATION_COLUMNS if args.annotsv else []
+
     counts = collections.Counter()
     with open_text(args.nmd_table) as nmd, \
             open_text(args.domain_lookup) as dom, \
@@ -105,7 +132,7 @@ def main():
         out.write("\t".join(
             IDENTITY + ["nirvana_row"]
             + ["nirvana_" + n for n in NIRVANA] + NMD_CONCEPTS
-            + dom_extra + exp_extra + ["note"]) + "\n")
+            + dom_extra + exp_extra + pop_names + ["note"]) + "\n")
         number = 1
         for line in nmd:
             number += 1
@@ -123,6 +150,12 @@ def main():
             key = (f[col["variant_id"]], f[col["chrom"]],
                    f[col["pos"]], f[col["transcript_id"]])
             listed = nirvana.get(key)
+            pop = []
+            if args.annotsv:
+                pop = population.get(f[col["variant_id"]])
+                counts["population:" + (pop[POPULATION_COLUMNS.index(
+                    "gnomad_sv_status")] if pop else "no_annotsv_row")] += 1
+                pop = pop or [EMPTY] * len(POPULATION_COLUMNS)
             out.write("\t".join(
                 [f[col[n]] for n in IDENTITY]
                 + (["yes"] + listed if listed
@@ -130,7 +163,7 @@ def main():
                 + [f[col[n]] for n in NMD_CONCEPTS]
                 + [d[dcol[n]] for n in dom_extra]
                 + [e[ecol[n]] for n in exp_extra]
-                + [f[col["note"]]]) + "\n")
+                + pop + [f[col["note"]]]) + "\n")
             counts["rows"] += 1
             counts["nirvana_row:" + ("yes" if listed else "no")] += 1
             counts["decay:" + f[col["decay"]]] += 1

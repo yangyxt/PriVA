@@ -19,15 +19,45 @@ include { BUILD_PROJECTED_EFFECT_CACHE } from './modules/history_matcher'
 include { MATCH_EFFECT } from './modules/history_matcher'
 include { BUILD_ALLELE_CACHE } from './modules/history_matcher'
 include { MATCH_ALLELE } from './modules/history_matcher'
+include { BUILD_GNOMAD_SV_USER_FILES } from './modules/annotsv'
 include { RECORDS_TO_ANNOTSV_VCF } from './modules/annotsv'
 include { RUN_ANNOTSV } from './modules/annotsv'
 include { COLLECT_ANNOTSV } from './modules/annotsv'
+include { CHECK_SAMPLES } from './modules/cohort_steps'
+include { CODING_FILTER } from './modules/cohort_steps'
+include { PEDIGREE_FILTER } from './modules/cohort_steps'
+include { SITES_VCF as STIX_SITES } from './modules/cohort_steps'
+include { SITES_VCF as ANNOTSV_SITES } from './modules/cohort_steps'
+include { FREQUENCY_FILTER } from './modules/cohort_steps'
+include { SV_CLASSIFY } from './modules/cohort_steps'
+include { CNV_CLASSIFY } from './modules/cohort_steps'
+include { TR_CLASSIFY } from './modules/cohort_steps'
+include { WORKFLOW_REPORT } from './modules/cohort_steps'
+include { KEEP_ROWS } from './modules/cohort_steps'
+include { CNV_CONCAT } from './modules/cohort_inputs'
+include { TR_MERGE } from './modules/cohort_inputs'
+include { STRCHIVE_TABLE } from './modules/cohort_inputs'
+include { GENE_INHERITANCE_TABLE } from './modules/cohort_inputs'
+include { STIX_ANNOTATE } from './modules/stix'
+include { STIX_EXCORD } from './modules/stix'
+include { STIX_GIGGLE_INDEX } from './modules/stix'
+include { STIX_SAMPLE_DATABASE } from './modules/stix'
+include { STIX_TRUTH_SUBSET } from './modules/stix'
+include { STIX_TRUTH_CHECK } from './modules/stix'
+include { STIX_ANNOTATE as STIX_ANNOTATE_TRUTH } from './modules/stix'
 
 def need(name) {
     if( !params[name] ) {
         error "--${name} is required for --action ${params.action}"
     }
     return params[name]
+}
+
+// The evidence files of a STIX index: STIX opens them at query time by
+// the relative path the index recorded (beds/<Sample>.bed.gz).
+def stixBeds() {
+    def d = params.stix_beds ?: "${file(need('stix_index')).parent}/beds"
+    return file(d, type: 'dir', checkIfExists: true)
 }
 
 workflow {
@@ -86,7 +116,9 @@ workflow {
             file(need('nmd_table'), checkIfExists: true),
             file(need('nirvana_rows'), checkIfExists: true),
             file(need('domain_lookup_table'), checkIfExists: true),
-            file(need('expression_lookup_table'), checkIfExists: true))
+            file(need('expression_lookup_table'), checkIfExists: true),
+            params.annotsv_table
+                ? file(params.annotsv_table, checkIfExists: true) : [])
     }
     else if( params.action == 'export_clinvar_caches' ) {
         EXPORT_PRIVA_CLINVAR_CACHES(
@@ -165,10 +197,197 @@ workflow {
                 f.name.replaceAll(/(_Nirvana_Records)?\.tsv(\.gz)?$/, ''), f) }
         vcf = RECORDS_TO_ANNOTSV_VCF(records, params.annotsv_min_size).vcf
         // a val input cannot be null: '' means <annotsv_env>/share/AnnotSV
+        users = params.annotsv_user_files
+            ? file(params.annotsv_user_files, checkIfExists: true) : []
         table = RUN_ANNOTSV(vcf, need('annotsv_env'),
             params.annotsv_annotations ?: '', params.annotsv_tx,
-            params.annotsv_min_size).table
-        COLLECT_ANNOTSV(table)
+            params.annotsv_min_size, users,
+            Math.round(params.same_allele_min_overlap * 100)).table
+        COLLECT_ANNOTSV(table.join(records), params.annotsv_min_size,
+            params.same_allele_min_overlap,
+            params.same_allele_min_size_similarity,
+            params.same_allele_insertion_distance, params.gnomad_sv_prefix)
+    }
+    else if( params.action == 'build_gnomad_sv_files' ) {
+        BUILD_GNOMAD_SV_USER_FILES(
+            file(need('gnomad_sv_bed'), checkIfExists: true),
+            file(need('gnomad_sv_header'), checkIfExists: true),
+            params.same_allele_insertion_distance, params.gnomad_sv_prefix)
+    }
+    else if( params.action == 'sv_workflow' ) {
+        // SV records: sample check, Filter A, Filter B (pedigree), STIX
+        // when an index is given, frequency filter, class by PriVA's rules
+        vcfs = channel.fromPath(need('sv_vcf'), checkIfExists: true)
+            .map { x -> tuple(x.name.replaceAll(/\.vcf(\.gz)?$/, ''), x) }
+        ped = file(need('ped'), checkIfExists: true)
+        hist = params.history_ids
+            ? file(params.history_ids, checkIfExists: true) : []
+        check = CHECK_SAMPLES(vcfs.map { s, x -> tuple(s, [x]) },
+            ped, false).report
+        fa = CODING_FILTER(vcfs.join(check),
+            file(need('annotation'), checkIfExists: true), hist)
+        fb = PEDIGREE_FILTER(vcfs.join(fa.ids), ped, 'sv')
+        if( params.stix_index ) {
+            st = STIX_ANNOTATE(STIX_SITES(vcfs.join(fb.ids), 'stix').vcf,
+                file(params.stix_index, checkIfExists: true),
+                file(need('stix_database'), checkIfExists: true),
+                stixBeds(), params.stix_slop).vcf
+        }
+        else {
+            st = fb.ids.map { s, _i -> tuple(s, []) }
+        }
+        // population frequency: gnomAD-SV v4.1 through AnnotSV on the
+        // records Filter B kept (or a ready table); STIX above
+        if( params.annotsv_env ) {
+            sites = ANNOTSV_SITES(vcfs.join(fb.ids), 'annotsv')
+            users = params.annotsv_user_files
+                ? file(params.annotsv_user_files, checkIfExists: true) : []
+            table = RUN_ANNOTSV(sites.vcf, params.annotsv_env,
+                params.annotsv_annotations ?: '', params.annotsv_tx,
+                params.annotsv_min_size, users,
+                Math.round(params.same_allele_min_overlap * 100)).table
+            coll = COLLECT_ANNOTSV(table.join(sites.records),
+                params.annotsv_min_size, params.same_allele_min_overlap,
+                params.same_allele_min_size_similarity,
+                params.same_allele_insertion_distance,
+                params.gnomad_sv_prefix)
+            pop = coll.collected.map { x -> tuple(
+                x.name.replaceAll(/_AnnotSV_Collected\.tsv$/, ''), x) }
+            freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(pop)
+                .join(st), ped)
+            counts = fa.counts.mix(fb.counts, sites.counts, coll.counts,
+                freq.counts)
+        }
+        else {
+            ready = params.population_table
+                ? file(params.population_table, checkIfExists: true) : []
+            freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(st)
+                .map { s, c, i, x -> tuple(s, c, i, ready, x) }, ped)
+            counts = fa.counts.mix(fb.counts, freq.counts)
+        }
+        // class: needs the criteria table of acmg_criteria for the records
+        // the frequency filter kept (run the concept steps on those, then
+        // this workflow again with -resume and --criteria_table)
+        if( params.criteria_table ) {
+            criteria = channel.fromPath(params.criteria_table,
+                checkIfExists: true).collect()
+            inh = params.gene_inheritance_cache
+                ? GENE_INHERITANCE_TABLE(file(params.gene_inheritance_cache,
+                    checkIfExists: true)).table : []
+            cls = SV_CLASSIFY(fb.evidence.join(freq.table).join(freq.ids),
+                criteria, inh)
+            counts = counts.mix(cls.counts)
+        }
+        WORKFLOW_REPORT(counts.collect(), params.workflow_name ?: 'SV')
+    }
+    else if( params.action == 'cnv_workflow' ) {
+        // CNV records: join the chromosome files, sample check, Filter A,
+        // Filter B (carriers from copy number), AnnotSV (ClinGen 2020
+        // sections 1-4 and gnomAD-SV), STIX when given, frequency filter,
+        // section 5 from the family and the class
+        cat = CNV_CONCAT(channel.fromPath(need('cnv_vcf'),
+            checkIfExists: true).collect(), params.cnv_stem)
+        ped = file(need('ped'), checkIfExists: true)
+        check = CHECK_SAMPLES(cat.vcf.map { s, x -> tuple(s, [x]) },
+            ped, false).report
+        fa = CODING_FILTER(cat.vcf.join(check),
+            file(need('annotation'), checkIfExists: true), [])
+        fb = PEDIGREE_FILTER(cat.vcf.join(fa.ids), ped, 'cnv')
+        sites = ANNOTSV_SITES(cat.vcf.join(fb.ids), 'annotsv')
+        users = params.annotsv_user_files
+            ? file(params.annotsv_user_files, checkIfExists: true) : []
+        table = RUN_ANNOTSV(sites.vcf, need('annotsv_env'),
+            params.annotsv_annotations ?: '', params.annotsv_tx,
+            params.annotsv_min_size, users,
+            Math.round(params.same_allele_min_overlap * 100)).table
+        coll = COLLECT_ANNOTSV(table.join(sites.records),
+            params.annotsv_min_size, params.same_allele_min_overlap,
+            params.same_allele_min_size_similarity,
+            params.same_allele_insertion_distance, params.gnomad_sv_prefix)
+        collected = coll.collected.map { x -> tuple(
+            x.name.replaceAll(/_AnnotSV_Collected\.tsv$/, ''), x) }
+        if( params.stix_index ) {
+            st = STIX_ANNOTATE(STIX_SITES(cat.vcf.join(fb.ids), 'stix').vcf,
+                file(params.stix_index, checkIfExists: true),
+                file(need('stix_database'), checkIfExists: true),
+                stixBeds(), params.stix_slop).vcf
+        }
+        else {
+            st = fb.ids.map { s, _i -> tuple(s, []) }
+        }
+        freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(collected)
+            .join(st), ped)
+        gate = params.gene_gate
+            ? file(params.gene_gate, checkIfExists: true) : []
+        cls = CNV_CLASSIFY(collected.join(fb.evidence).join(freq.ids), gate)
+        WORKFLOW_REPORT(cat.counts.mix(fa.counts, fb.counts, sites.counts,
+            coll.counts, freq.counts, cls.counts).collect(), params.cnv_stem)
+    }
+    else if( params.action == 'tr_workflow' ) {
+        // TR records: sample check over the per-person files, merge,
+        // STRchive ranges, class per family
+        people = channel.fromPath(need('tr_vcf'), checkIfExists: true)
+            .collect()
+        ped = file(need('ped'), checkIfExists: true)
+        check = CHECK_SAMPLES(people.map { fs -> tuple(params.tr_stem, fs) },
+            ped, true).report
+        merged = TR_MERGE(people, params.tr_stem, check)
+        strchive = STRCHIVE_TABLE(file(need('strchive_json'),
+            checkIfExists: true)).table
+        cls = TR_CLASSIFY(merged.vcf, ped, strchive)
+        WORKFLOW_REPORT(merged.counts.mix(cls.counts).collect(),
+            params.tr_stem)
+    }
+    else if( params.action == 'keep_rows' ) {
+        // the rows of one table whose ID column is in a list, for
+        // example the nmd_projector rows of the records the frequency
+        // filter kept, before the concept steps
+        KEEP_ROWS(file(need('keep_rows_table'), checkIfExists: true),
+            file(need('keep_rows_ids'), checkIfExists: true),
+            params.keep_rows_column)
+    }
+    else if( params.action == 'sv_class' ) {
+        // the class step of SV records on published tables: the family
+        // evidence and frequency tables of sv_workflow, and the criteria
+        // table of acmg_criteria for the same records
+        rows = channel.of(tuple(need('sv_class_stem'),
+            file(need('family_evidence'), checkIfExists: true),
+            file(need('frequency_table'), checkIfExists: true),
+            file(need('frequency_ids'), checkIfExists: true)))
+        inh = params.gene_inheritance_cache
+            ? GENE_INHERITANCE_TABLE(file(params.gene_inheritance_cache,
+                checkIfExists: true)).table : []
+        SV_CLASSIFY(rows, channel.fromPath(need('criteria_table'),
+            checkIfExists: true).collect(), inh)
+    }
+    else if( params.action == 'stix_index' ) {
+        // STIX index of public 1000 Genomes high-coverage samples
+        samples = file(need('stix_samples'), checkIfExists: true)
+        rows = channel.fromPath(samples)
+            .splitCsv(header: true, sep: '\t')
+            .map { r ->
+                // STIX matches Alt_File to the index's base names
+                if( r.Alt_File != "${r.Sample}.bed.gz" )
+                    error "stix_samples: Alt_File of ${r.Sample} must " +
+                        "be ${r.Sample}.bed.gz, not '${r.Alt_File}'"
+                tuple(r.Sample, r.Cram_Url) }
+        fasta = file(need('stix_fasta'), checkIfExists: true)
+        beds = STIX_EXCORD(rows, fasta,
+            file("${params.stix_fasta}.fai", checkIfExists: true)).bed
+        index = STIX_GIGGLE_INDEX(beds.collect()).index
+        STIX_SAMPLE_DATABASE(index, samples)
+    }
+    else if( params.action == 'stix_check' ) {
+        // the evidence rule against a truth call set of the indexed
+        // samples, per read threshold (sets stix_min_reads)
+        truth = STIX_TRUTH_SUBSET(need('stix_truth_vcf'),
+            file(need('stix_samples'), checkIfExists: true),
+            params.stix_truth_stem)
+        st = STIX_ANNOTATE_TRUTH(truth.sites,
+            file(need('stix_index'), checkIfExists: true),
+            file(need('stix_database'), checkIfExists: true),
+            stixBeds(), params.stix_slop).vcf
+        STIX_TRUTH_CHECK(st, truth.vcf)
     }
     else {
         error "Unknown --action '${params.action}'. Use " +
@@ -177,6 +396,8 @@ workflow {
             "join_concepts, export_clinvar_caches, build_gene_gate, " +
             "acmg_criteria, build_effect_cache, build_large_clinvar_vcf, " +
             "build_projected_effect_cache, match_effect, " +
-            "build_allele_cache, match_allele or annotsv."
+            "build_allele_cache, match_allele, build_gnomad_sv_files, " +
+            "annotsv, sv_workflow, cnv_workflow, tr_workflow, keep_rows, " +
+            "sv_class, stix_index or stix_check."
     }
 }

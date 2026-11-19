@@ -9,14 +9,16 @@ process JOIN_CONCEPTS {
     path nirvana_rows
     path domain_lookup
     path expression_lookup
+    path annotsv
 
     output:
     path "${nmd_table.simpleName}_Concepts.tsv", emit: table
     path "${nmd_table.simpleName}_Concepts_Counts.tsv", emit: counts
 
     script:
+    def population = annotsv ? "--annotsv \"${annotsv}\"" : ''
     """
-    join_concepts.py \\
+    join_concepts.py ${population} \\
         --nmd-table "${nmd_table}" \\
         --nirvana-rows "${nirvana_rows}" \\
         --domain-lookup "${domain_lookup}" \\

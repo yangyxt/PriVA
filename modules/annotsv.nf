@@ -4,6 +4,36 @@
 // AnnotSV runs on it, and its scoring and history columns are collected
 // per record. AnnotSV comes from params.annotsv_env, a conda prefix that
 // holds AnnotSV and its annotations (on HGSC: mamba/envs/sv_annot).
+// Population frequency (user, 2026-11-16: "Work PAF in background from
+// AnnotSV"; then chose the benign layer plus gnomAD-SV v4.1, the revised
+// TruVari same-allele rule, cohort counts as a separate column only):
+// gnomAD-SV v4.1 sites from AnnotSV's bundle become AnnotSV user files,
+// one per SV type, and the collector judges the sites AnnotSV reports.
+
+process BUILD_GNOMAD_SV_USER_FILES {
+    tag "${prefix}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.gnomad_sv_memory
+
+    input:
+    path gnomad_bed
+    path gnomad_header
+    val insertion_distance
+    val prefix
+
+    output:
+    path "gnomAD_SV_User_Files", emit: dir
+    path "gnomAD_SV_User_Files_Counts.tsv", emit: counts
+
+    script:
+    """
+    build_gnomad_sv_user_files.py --bed "${gnomad_bed}" \\
+        --header "${gnomad_header}" --prefix "${prefix}" \\
+        --insertion-distance ${insertion_distance} \\
+        --out-dir gnomAD_SV_User_Files \\
+        --counts gnomAD_SV_User_Files_Counts.tsv
+    """
+}
 
 process RECORDS_TO_ANNOTSV_VCF {
     tag "${stem}"
@@ -37,6 +67,8 @@ process RUN_ANNOTSV {
     val annotations
     val tx
     val min_size
+    path user_files
+    val overlap
 
     output:
     tuple val(stem), path("${stem}_AnnotSV.tsv"), emit: table
@@ -44,6 +76,7 @@ process RUN_ANNOTSV {
 
     script:
     def ann = annotations ?: "${annotsv_env}/share/AnnotSV"
+    def users = user_files ? "${user_files}" : ''
     """
     if ! grep -q -v '^#' "${vcf}"; then
         # nothing to annotate: an empty table with the columns collected
@@ -51,11 +84,36 @@ process RUN_ANNOTSV {
         echo "no records" > "${stem}_AnnotSV.log"
         exit 0
     fi
+    ann="\$(cd "${ann}" && pwd -P)"
+    if [ -n "${users}" ]; then
+        # A private annotations folder: every entry of the bundle linked,
+        # and the user files linked into Users/GRCh38 (AnnotSV reads user
+        # files only there). Nothing in the bundle is changed.
+        mkdir -p annotations/Annotations_Human/Users/GRCh38
+        for entry in "\$ann"/*; do
+            [ -e "\$entry" ] || continue
+            [ "\$(basename "\$entry")" = Annotations_Human ] || \\
+                ln -s "\$entry" annotations/
+        done
+        for entry in "\$ann"/Annotations_Human/*; do
+            [ -e "\$entry" ] || continue
+            [ "\$(basename "\$entry")" = Users ] || \\
+                ln -s "\$entry" annotations/Annotations_Human/
+        done
+        for mode in "${users}"/*; do
+            [ -d "\$mode" ] || continue
+            ln -s "\$(cd "\$mode" && pwd -P)" \\
+                annotations/Annotations_Human/Users/GRCh38/
+        done
+        ann="\$PWD/annotations"
+    fi
     export PATH="${annotsv_env}/bin:\$PATH"
+    # -overlap and -reciprocal act on user files only
     "${annotsv_env}/bin/AnnotSV" -SVinputFile "${vcf}" -outputDir . \\
         -outputFile "${stem}_AnnotSV.tsv" -genomeBuild GRCh38 \\
-        -annotationsDir "${ann}" -tx ${tx} -annotationMode both \\
-        -SVminSize ${min_size} > "${stem}_AnnotSV.log" 2>&1
+        -annotationsDir "\$ann" -tx ${tx} -annotationMode both \\
+        -SVminSize ${min_size} -overlap ${overlap} -reciprocal 1 \\
+        > "${stem}_AnnotSV.log" 2>&1
     test -s "${stem}_AnnotSV.tsv"
     """
 }
@@ -65,7 +123,12 @@ process COLLECT_ANNOTSV {
     publishDir params.outdir, mode: 'copy'
 
     input:
-    tuple val(stem), path(table)
+    tuple val(stem), path(table), path(records)
+    val min_size
+    val min_overlap
+    val min_size_similarity
+    val insertion_distance
+    val prefix
 
     output:
     path "${stem}_AnnotSV_Collected.tsv", emit: collected
@@ -73,7 +136,11 @@ process COLLECT_ANNOTSV {
 
     script:
     """
-    collect_annotsv.py --annotsv "${table}" \\
+    collect_annotsv.py --annotsv "${table}" --records "${records}" \\
+        --min-size ${min_size} --gnomad-prefix "${prefix}" \\
+        --min-overlap ${min_overlap} \\
+        --min-size-similarity ${min_size_similarity} \\
+        --insertion-distance ${insertion_distance} \\
         --out "${stem}_AnnotSV_Collected.tsv" \\
         --counts "${stem}_AnnotSV_Collected_Counts.tsv"
     """

@@ -1,0 +1,256 @@
+// Tasks of the cohort workflows (SV, CNV, TR records), in run order:
+// sample check, Filter A (protein-coding overlap or pathogenic history),
+// Filter B (PriVA's pedigree filter, with the family evidence), sites
+// files for STIX or AnnotSV, the frequency filter, and the class steps.
+// All run the Rust program variant_judge (folder variant_judge/), which
+// must be on PATH.
+
+process CHECK_SAMPLES {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+
+    input:
+    tuple val(stem), path(vcfs, stageAs: 'vcf/*')
+    path ped
+    val per_person
+
+    output:
+    tuple val(stem), path("${stem}_Sample_Check.tsv"), emit: report
+
+    script:
+    def union = per_person ? '--union' : ''
+    """
+    variant_judge check-samples --ped "${ped}" --vcf vcf/* ${union} \\
+        --out "${stem}_Sample_Check.tsv"
+    """
+}
+
+process CODING_FILTER {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(vcf), path(check)
+    path gtf
+    path history_ids
+
+    output:
+    tuple val(stem), path("${stem}_Filter_A_Kept_IDs.txt"), emit: ids
+    path "${stem}_Filter_A.tsv.gz", emit: table
+    path "${stem}_Filter_A_Counts.tsv", emit: counts
+
+    script:
+    def hist = history_ids ? "--history-ids \"${history_ids}\"" : ''
+    """
+    variant_judge coding-filter --vcf "${vcf}" --gtf "${gtf}" ${hist} \\
+        --out-ids "${stem}_Filter_A_Kept_IDs.txt" \\
+        --out-table "${stem}_Filter_A.tsv" \\
+        --counts "${stem}_Filter_A_Counts.tsv"
+    gzip -n "${stem}_Filter_A.tsv"
+    """
+}
+
+process PEDIGREE_FILTER {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(vcf), path(ids)
+    path ped
+    val kind
+
+    output:
+    tuple val(stem), path("${stem}_Filter_B_Kept_IDs.txt"), emit: ids
+    tuple val(stem), path("${stem}_Family_Evidence.tsv.gz"), emit: evidence
+    tuple val(stem), path("${stem}_Cohort_Counts.tsv.gz"), emit: cohort
+    path "${stem}_Filter_B_Counts.tsv", emit: counts
+
+    script:
+    """
+    variant_judge family --vcf "${vcf}" --ped "${ped}" --kind ${kind} \\
+        --keep-ids "${ids}" \\
+        --out-evidence "${stem}_Family_Evidence.tsv" \\
+        --out-cohort "${stem}_Cohort_Counts.tsv" \\
+        --out-ids "${stem}_Filter_B_Kept_IDs.txt" \\
+        --counts "${stem}_Filter_B_Counts.tsv"
+    gzip -n "${stem}_Family_Evidence.tsv" "${stem}_Cohort_Counts.tsv"
+    """
+}
+
+process SITES_VCF {
+    tag "${stem}"
+
+    input:
+    tuple val(stem), path(vcf), path(ids)
+    val target
+
+    output:
+    tuple val(stem), path("${stem}_${target}_Sites.vcf"), emit: vcf
+    tuple val(stem), path("${stem}_${target}_Records.tsv"), emit: records
+    path "${stem}_${target}_Sites_Counts.tsv", emit: counts
+
+    script:
+    """
+    variant_judge sites --vcf "${vcf}" --keep-ids "${ids}" --for ${target} \\
+        --out "${stem}_${target}_Sites.vcf" \\
+        --counts "${stem}_${target}_Sites_Counts.tsv"
+    printf 'variant_id\\n' > "${stem}_${target}_Records.tsv"
+    """
+}
+
+process FREQUENCY_FILTER {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(cohort), path(ids), path(population), path(stix)
+    path ped
+
+    output:
+    tuple val(stem), path("${stem}_Frequency_Kept_IDs.txt"), emit: ids
+    tuple val(stem), path("${stem}_Frequency.tsv.gz"), emit: table
+    path "${stem}_Frequency_Counts.tsv", emit: counts
+
+    script:
+    def pop = population ? "--population \"${population}\"" : ''
+    def sx = stix ? "--stix \"${stix}\"" : ''
+    """
+    variant_judge frequency --cohort "${cohort}" --keep-ids "${ids}" \\
+        ${pop} ${sx} --ped "${ped}" \\
+        --max-population-af ${params.max_population_af} \\
+        --min-group-an ${params.min_group_an} \\
+        --max-stix-share ${params.max_stix_share} \\
+        --stix-min-reads ${params.stix_min_reads} \\
+        --max-cohort-families ${params.max_cohort_families} \\
+        --out-table "${stem}_Frequency.tsv" \\
+        --out-ids "${stem}_Frequency_Kept_IDs.txt" \\
+        --counts "${stem}_Frequency_Counts.tsv"
+    gzip -n "${stem}_Frequency.tsv"
+    """
+}
+
+process SV_CLASSIFY {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(evidence), path(frequency), path(ids)
+    path criteria, stageAs: 'criteria/*'
+    path inheritance
+
+    output:
+    tuple val(stem), path("${stem}_SV_Class.tsv"), emit: table
+    path "${stem}_SV_Class_Counts.tsv", emit: counts
+
+    script:
+    def inh = inheritance ? "--inheritance \"${inheritance}\"" : ''
+    """
+    variant_judge sv-class --evidence "${evidence}" --frequency "${frequency}" \\
+        --keep-ids "${ids}" --criteria criteria/* ${inh} \\
+        --out "${stem}_SV_Class.tsv" --counts "${stem}_SV_Class_Counts.tsv"
+    """
+}
+
+process CNV_CLASSIFY {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+
+    input:
+    tuple val(stem), path(annotsv), path(evidence), path(ids)
+    path gene_gate
+
+    output:
+    tuple val(stem), path("${stem}_CNV_Class.tsv"), emit: table
+    path "${stem}_CNV_Class_Counts.tsv", emit: counts
+
+    script:
+    def gate = gene_gate ? "--gene-gate \"${gene_gate}\"" : ''
+    """
+    variant_judge cnv-class --annotsv "${annotsv}" --evidence "${evidence}" \\
+        --keep-ids "${ids}" ${gate} \\
+        --out "${stem}_CNV_Class.tsv" --counts "${stem}_CNV_Class_Counts.tsv"
+    """
+}
+
+process TR_CLASSIFY {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+
+    input:
+    tuple val(stem), path(vcf)
+    path ped
+    path strchive
+
+    output:
+    tuple val(stem), path("${stem}_TR_Class.tsv"), emit: table
+    path "${stem}_TR_Loci.tsv", emit: loci
+    path "${stem}_TR_Class_Counts.tsv", emit: counts
+
+    script:
+    """
+    variant_judge tr-class --vcf "${vcf}" --ped "${ped}" --strchive "${strchive}" \\
+        --max-cohort-families ${params.max_cohort_families} \\
+        --out "${stem}_TR_Class.tsv" --out-loci "${stem}_TR_Loci.tsv" \\
+        --counts "${stem}_TR_Class_Counts.tsv"
+    """
+}
+
+process KEEP_ROWS {
+    // the rows of a header-led table (plain or gzip) whose column
+    // params.keep_rows_column holds one of the listed IDs, with awk
+    tag "${table.simpleName}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    path table
+    path ids
+    val column
+
+    output:
+    path "${table.simpleName}_Kept.tsv", emit: table
+
+    script:
+    """
+    gzip -dcf "${table}" | awk -F'\\t' -v col="${column}" '
+        NR == FNR { keep[\$1]; next }
+        FNR == 1 {
+            for (i = 1; i <= NF; i++) if (\$i == col) c = i
+            if (!c) { print "no column " col > "/dev/stderr"; exit 2 }
+            print; next
+        }
+        (\$c in keep)' "${ids}" - > "${table.simpleName}_Kept.tsv"
+    """
+}
+
+process WORKFLOW_REPORT {
+    tag "${name}"
+    publishDir params.outdir, mode: 'copy'
+
+    input:
+    path counts, stageAs: 'counts/*'
+    val name
+
+    output:
+    path "${name}_Workflow_Counts.tsv"
+
+    script:
+    """
+    {
+        printf 'table\\tcount\\tvalue\\n'
+        for f in counts/*; do
+            t=\$(basename "\$f" .tsv)
+            tail -n +2 "\$f" | sed "s|^|\$t\\t|"
+        done
+    } > "${name}_Workflow_Counts.tsv"
+    """
+}

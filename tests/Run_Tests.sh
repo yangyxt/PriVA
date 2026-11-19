@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Runs the unit tests, then the seventeen actions through Nextflow on
+# Runs the unit tests, then the actions and the cohort workflows
+# (sv_workflow; cnv_workflow and tr_workflow where bcftools is on PATH)
+# through Nextflow on
 # the made-up inputs. Needs python3 (with pyBigWig), nextflow and
 # history_matcher (or cargo, to build it) on PATH.
 # Run: bash tests/Run_Tests.sh
@@ -124,8 +126,84 @@ nf --action match_allele \
 python3 -B "$repo/tests/test_history_matcher.py" --check "$tmp/out"
 python3 -B "$repo/tests/test_annotsv.py"
 python3 -B "$repo/tests/test_annotsv.py" --write-fixture "$tmp/annotsv"
+nf --action build_gnomad_sv_files \
+    --gnomad_sv_bed "$tmp/annotsv/gnomad_sites.bed" \
+    --gnomad_sv_header "$tmp/annotsv/gnomad_sites.header.tsv" \
+    --gnomad_sv_memory '1 GB'
 nf --action annotsv \
     --nirvana_records "$tmp/annotsv/Made_Up_Nirvana_Records.tsv" \
-    --annotsv_env "$tmp/annotsv/annotsv_env" --annotsv_memory '1 GB'
+    --annotsv_env "$tmp/annotsv/annotsv_env" --annotsv_memory '1 GB' \
+    --annotsv_user_files "$tmp/out/gnomAD_SV_User_Files"
 python3 -B "$repo/tests/test_annotsv.py" --check "$tmp/out"
 echo "PASS: unit tests and Nextflow run"
+if ! command -v variant_judge >/dev/null; then
+    cargo build --release --manifest-path "$repo/variant_judge/Cargo.toml" \
+        --target-dir "$tmp/cargo_judge"
+    export PATH="$tmp/cargo_judge/release:$PATH"
+fi
+if command -v cargo >/dev/null; then
+    cargo test -q --manifest-path "$repo/variant_judge/Cargo.toml" \
+        --target-dir "$tmp/cargo_judge"
+fi
+python3 -B "$repo/tests/test_cohort_workflows.py" --write-fixture "$tmp/cohort"
+nf --action sv_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
+    --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
+    --annotation "$tmp/cohort/Made_Up.gtf" \
+    --population_table "$tmp/cohort/Made_Up_Population.tsv" \
+    --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
+    --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --judge_memory '1 GB'
+python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv "$tmp/out"
+nf --action keep_rows --keep_rows_table "$tmp/cohort/Made_Up_Criteria.tsv" \
+    --keep_rows_ids "$tmp/out/Made_Up_SV_Frequency_Kept_IDs.txt" \
+    --judge_memory '1 GB'
+test "$(tail -n +2 "$tmp/out/Made_Up_Criteria_Kept.tsv" | cut -f1 | sort | tr '\n' ' ')" = "SV1 SV8 "
+nf --action sv_class --sv_class_stem Made_Up_SV_Again \
+    --family_evidence "$tmp/out/Made_Up_SV_Family_Evidence.tsv.gz" \
+    --frequency_table "$tmp/out/Made_Up_SV_Frequency.tsv.gz" \
+    --frequency_ids "$tmp/out/Made_Up_SV_Frequency_Kept_IDs.txt" \
+    --criteria_table "$tmp/out/Made_Up_Criteria_Kept.tsv" \
+    --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --judge_memory '1 GB'
+cmp "$tmp/out/Made_Up_SV_SV_Class.tsv" "$tmp/out/Made_Up_SV_Again_SV_Class.tsv"
+PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
+    --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
+    --annotation "$tmp/cohort/Made_Up.gtf" \
+    --population_table "$tmp/cohort/Made_Up_Population.tsv" \
+    --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
+    --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --stix_index "$tmp/cohort/stix_index" \
+    --stix_database "$tmp/cohort/stix_samples.ped.db" --judge_memory '1 GB' \
+    --stix_jobs 2 --stix_memory '1 GB'
+python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-stix "$tmp/out"
+PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
+    --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
+    --annotation "$tmp/cohort/Made_Up.gtf" \
+    --population_table "$tmp/cohort/Made_Up_Population.tsv" \
+    --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
+    --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --stix_index "$tmp/cohort/stix_index" --stix_min_reads 5 \
+    --stix_database "$tmp/cohort/stix_samples.ped.db" --judge_memory '1 GB' \
+    --stix_jobs 2 --stix_memory '1 GB'
+python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-stix-reads "$tmp/out"
+if command -v bcftools >/dev/null; then
+    nf --action cnv_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
+        --cnv_vcf "$tmp/cohort/Made_Up_CNV_*.vcf.gz" \
+        --annotation "$tmp/cohort/Made_Up.gtf" \
+        --annotsv_env "$tmp/annotsv/annotsv_env" --annotsv_memory '1 GB' \
+        --judge_memory '1 GB'
+    python3 -B "$repo/tests/test_cohort_workflows.py" --check-cnv "$tmp/out"
+    nf --action tr_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
+        --tr_vcf "$tmp/cohort/Made_Up_TR_*.repeats.vcf.gz" \
+        --strchive_json "$tmp/cohort/Made_Up_STRchive_Loci.json"
+    python3 -B "$repo/tests/test_cohort_workflows.py" --check-tr "$tmp/out"
+    PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action stix_check \
+        --stix_truth_vcf "$tmp/cohort/stix_truth.vcf" \
+        --stix_samples "$tmp/cohort/stix_truth_samples.tsv" \
+        --stix_truth_stem Made_Up_Truth --stix_index "$tmp/cohort/stix_index" \
+        --stix_database "$tmp/cohort/stix_samples.ped.db" --judge_memory '1 GB' \
+        --stix_jobs 2 --stix_memory '1 GB'
+    python3 -B "$repo/tests/test_cohort_workflows.py" --check-stix-truth "$tmp/out"
+else
+    echo "note: bcftools not on PATH, cnv_workflow, tr_workflow and stix_check tests skipped"
+fi

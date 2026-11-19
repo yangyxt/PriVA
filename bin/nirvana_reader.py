@@ -14,7 +14,10 @@ This reader streams it once and writes
 
 The VCF ID (Nirvana's position field 'id') is written as variant_id;
 with chrom and pos it is the key that joins these rows to
-nmd_projector's table. Alleles and sample genotypes are not written.
+nmd_projector's table. Alleles and sample genotypes are not written;
+for a multi-person file each record carries two counts only: the people
+with a genotype call, and the people whose genotype holds a non-reference
+allele ('.' when the file has no sample columns).
 
 Nirvana 3.25.1 sets isManeSelect only on RefSeq entries. For Ensembl
 entries the MANE Select transcripts come from --mane-select-ids (see
@@ -34,6 +37,7 @@ RECORD_COLUMNS = [
     "ref_length", "alt_length", "alt_symbol", "quality", "filters",
     "ci_pos", "ci_end", "breakend_event_id", "transcripts_total",
     "transcripts_kept", "mate_chrom", "mate_pos",
+    "cohort_people_called", "cohort_people_with_record",
 ]
 # The other end of a breakend, from its ALT notation (t[p[, t]p], ]p]t,
 # [p[t): chromosome and position only, never the bases.
@@ -52,6 +56,23 @@ GENE_COLUMNS = [
     "clingen_haploinsufficiency", "clingen_triplosensitivity",
     "clingen_gene_validity", "omim_mim_numbers",
 ]
+
+
+def cohort_counts(samples):
+    """(people with a genotype call, people carrying the record)."""
+    if not samples:
+        return EMPTY, EMPTY
+    called = carrying = 0
+    for sample in samples:
+        if not isinstance(sample, dict) or sample.get("isEmpty"):
+            continue
+        alleles = [a for a in re.split(r"[/|]", str(
+            sample.get("genotype") or "")) if a not in ("", ".")]
+        if not alleles:
+            continue
+        called += 1
+        carrying += any(a != "0" for a in alleles)
+    return str(called), str(carrying)
 
 
 def text(value):
@@ -262,6 +283,7 @@ def main():
                 text(obj.get("breakendEventId")),
                 str(len(all_tx)), str(kept),
             ] + (list(mate.groups()) if mate else [EMPTY, EMPTY])
+              + list(cohort_counts(obj.get("samples")))
             ) + "\n").encode())
 
     for raw, packed in ((rec_raw, rec_out), (row_raw, row_out)):

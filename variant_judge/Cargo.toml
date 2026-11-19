@@ -1,0 +1,14 @@
+[package]
+name = "variant_judge"
+version = "0.1.0"
+edition = "2021"
+description = "Sample checks, coding and pedigree filters, frequency filter and class rules of the TruPath SV, CNV and TR workflows"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.1"
+
+[profile.release]
+opt-level = 3
+# the Mac toolchain's rust-objcopy cannot run; keep symbols
+strip = false

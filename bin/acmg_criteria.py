@@ -27,7 +27,13 @@ With --annotsv (the table of collect_annotsv.py), AnnotSV's ClinGen/ACMG
 copy-number scoring is added to every row of the record (user,
 2026-11-16: "Yes, reuse it"): its class, score, criteria and what
 triggered criterion 2A. It is reported beside PriVA's criteria, not mixed
-into them.
+into them. The same option adds the population frequency columns of the
+record (user, 2026-11-16: benign layer plus gnomAD-SV v4.1 through
+AnnotSV, the revised TruVari same-allele rule, TruPath cohort counts as
+a separate column only): gnomad_sv_status and the best same-allele
+site's frequencies, AnnotSV's benign entries, annotsv_status and the
+cohort counts. PriVA's PM2, BA1, BS1 and BS2 are not matched here yet;
+they are to use these columns with PriVA's own rules unchanged.
 """
 import argparse
 import bisect
@@ -52,6 +58,17 @@ OUT_COLUMNS = [
 ]
 ANNOTSV_COLUMNS = ["annotsv_acmg_class", "annotsv_ranking_score",
                    "annotsv_ranking_criteria", "annotsv_2a_basis"]
+POPULATION_COLUMNS = [
+    "annotsv_status", "annotsv_benign_containing_sources",
+    "annotsv_benign_containing_af_max",
+    "gnomad_sv_status", "gnomad_sv_site", "gnomad_sv_site_type",
+    "gnomad_sv_filter", "gnomad_sv_overlap", "gnomad_sv_distance",
+    "gnomad_sv_size_similarity", "gnomad_sv_af", "gnomad_sv_ac",
+    "gnomad_sv_an", "gnomad_sv_homozygotes", "gnomad_sv_grpmax_af",
+    "gnomad_sv_grpmax_group", "gnomad_sv_grpmax_an",
+    "gnomad_sv_same_allele_sites", "gnomad_sv_candidate_sites",
+    "gnomad_sv_candidates_cut",
+    "cohort_people_called", "cohort_people_with_record"]
 NEEDED = ["record", "variant_id", "chrom", "pos", "end",
           "transcript_id", "gene_name", "decay", "frame", "stop_status",
           "start_codon", "ref_protein_length", "alt_protein_length",
@@ -206,15 +223,19 @@ def main():
     args = parser.parse_args()
     columns = list(OUT_COLUMNS)
     annotsv = {}
+    joined = ANNOTSV_COLUMNS + POPULATION_COLUMNS
     if args.annotsv:
-        columns += ANNOTSV_COLUMNS
+        columns += joined
         with open_text(args.annotsv) as handle:
             a = {n: i for i, n in enumerate(
                 handle.readline().rstrip("\n").split("\t"))}
+            missing = [n for n in ["variant_id"] + joined if n not in a]
+            if missing:
+                sys.exit("%s lacks column(s): %s"
+                         % (args.annotsv, ", ".join(missing)))
             for line in handle:
                 f = line.rstrip("\n").split("\t")
-                annotsv[f[a["variant_id"]]] = [f[a[n]] for n in
-                                               ANNOTSV_COLUMNS]
+                annotsv[f[a["variant_id"]]] = [f[a[n]] for n in joined]
 
     wanted, chroms = set(), set()
     with open_text(args.concepts) as handle:
@@ -405,8 +426,7 @@ def main():
                 values = annotsv.get(row["variant_id"])
                 counts["annotsv_scored_rows" if values
                        else "annotsv_rows_without_score"] += 1
-                for n, v in zip(ANNOTSV_COLUMNS,
-                                values or [EMPTY] * len(ANNOTSV_COLUMNS)):
+                for n, v in zip(joined, values or [EMPTY] * len(joined)):
                     row[n] = v
             out.write("\t".join(row[n] for n in columns) + "\n")
             counts["rows"] += 1

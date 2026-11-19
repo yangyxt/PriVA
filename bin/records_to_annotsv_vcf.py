@@ -45,6 +45,32 @@ def ci_pair(text):
     return "%d,%d" % (parts[0], parts[-1]) if len(parts) == 2 else None
 
 
+def decide(get, f, min_size):
+    """Whether one record goes to AnnotSV: (key, alt, pos, end, size).
+
+    key is written:<type>, left_out:<type> (a type AnnotSV is not given)
+    or left_out_under_min_size:<type>; alt is None unless written.
+    collect_annotsv.py uses the same function to say why a record has no
+    AnnotSV line.
+    """
+    vt = get(f, "variant_type")
+    alt = ALT.get(vt)
+    pos = to_int(get(f, "pos"))
+    end = to_int(get(f, "end")) or pos
+    size = to_int(get(f, "sv_length"))
+    if size is None or size == 0:
+        ref_len = to_int(get(f, "ref_length")) or 0
+        alt_len = to_int(get(f, "alt_length")) or 0
+        size = (alt_len - ref_len) if vt in ("insertion",
+                "mobile_element_insertion") else ((end or 0) - (pos or 0))
+    size = abs(size)
+    if alt is None or pos is None:
+        return "left_out:%s" % vt, None, pos, end, size
+    if size < min_size and not vt.startswith("copy_number"):
+        return "left_out_under_min_size:%s" % vt, None, pos, end, size
+    return "written:%s" % vt, alt, pos, end, size
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--records", required=True)
@@ -63,23 +89,8 @@ def main():
         get = lambda f, n: f[ix[n]] if n in ix and ix[n] < len(f) else EMPTY
         for line in handle:
             f = line.rstrip("\n").split("\t")
-            vt = get(f, "variant_type")
-            alt = ALT.get(vt)
-            pos = to_int(get(f, "pos"))
-            end = to_int(get(f, "end")) or pos
-            size = to_int(get(f, "sv_length"))
-            if size is None or size == 0:
-                ref_len = to_int(get(f, "ref_length")) or 0
-                alt_len = to_int(get(f, "alt_length")) or 0
-                size = (alt_len - ref_len) if vt in ("insertion",
-                        "mobile_element_insertion") else (end - pos)
-            size = abs(size)
-            if alt is None or pos is None:
-                key = "left_out:%s" % vt
-            elif size < args.min_size and not vt.startswith("copy_number"):
-                key = "left_out_under_min_size:%s" % vt
-            else:
-                key = "written:%s" % vt
+            key, alt, pos, end, size = decide(get, f, args.min_size)
+            if alt is not None:
                 info = ["SVTYPE=%s" % alt]
                 if alt == "INS":
                     info += ["END=%d" % pos, "SVLEN=%d" % size]

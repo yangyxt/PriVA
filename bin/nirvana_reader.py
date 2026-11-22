@@ -23,6 +23,15 @@ Nirvana 3.25.1 sets isManeSelect only on RefSeq entries. For Ensembl
 entries the MANE Select transcripts come from --mane-select-ids (see
 mane_select_list.py); the column is_mane_select is 'yes' when Nirvana
 flags the entry or its ID is in that list.
+
+Filter A reads the record table's last column, protein_coding_transcripts:
+the number of the record's --source transcript entries whose ID is in
+--protein-coding-ids (the transcripts the annotation types protein_coding)
+and whose consequence terms are not all in --outside-consequences (the
+record lies beside them). It counts every such transcript, not only the
+kept rows, and is '.' without the list. Nirvana's own type 'mRNA' is not
+used for this: it also covers Ensembl's nonsense-mediated-decay,
+non-stop-decay and protein_coding_LoF transcripts.
 """
 import argparse
 import collections
@@ -38,6 +47,7 @@ RECORD_COLUMNS = [
     "ci_pos", "ci_end", "breakend_event_id", "transcripts_total",
     "transcripts_kept", "mate_chrom", "mate_pos",
     "cohort_people_called", "cohort_people_with_record",
+    "protein_coding_transcripts",
 ]
 # The other end of a breakend, from its ALT notation (t[p[, t]p], ]p]t,
 # [p[t): chromosome and position only, never the bases.
@@ -106,6 +116,11 @@ def main():
     parser.add_argument("--mane-select-ids",
                         help="file of MANE Select transcript IDs, one "
                              "per line; versions are ignored")
+    parser.add_argument("--protein-coding-ids",
+                        help="file of the transcript IDs the annotation "
+                             "types protein_coding, one per line; "
+                             "versions are ignored (see "
+                             "mane_select_list.py --protein-coding-out)")
     parser.add_argument("--biotypes", default="mRNA",
                         help="comma-separated Nirvana bioType values "
                              "to keep, or 'all' (default: %(default)s)")
@@ -132,6 +147,13 @@ def main():
         sys.exit("Nirvana does not mark MANE Select on Ensembl "
                  "entries: give --mane-select-ids, or choose "
                  "another --transcript-set")
+    coding_ids = None
+    if args.protein_coding_ids:
+        with open(args.protein_coding_ids) as handle:
+            coding_ids = {l.strip().split(".")[0] for l in handle
+                          if l.strip()}
+        if not coding_ids:
+            sys.exit("%s lists no transcript" % args.protein_coding_ids)
     biotypes = (None if args.biotypes == "all"
                 else set(args.biotypes.split(",")))
     outside = (set() if args.outside_consequences == "none"
@@ -223,6 +245,19 @@ def main():
                    text(obj.get("position")), text(end), text(vtype)]
             all_tx = variant.get("transcripts") or []
             kept = 0
+            coding = EMPTY
+            if coding_ids is not None:
+                n = 0
+                for tx in all_tx:
+                    terms = tx.get("consequence") or []
+                    if tx.get("source") == args.source and \
+                            (tx.get("transcript") or "").split(".")[0] \
+                            in coding_ids and not (
+                                outside and terms
+                                and set(terms) <= outside):
+                        n += 1
+                coding = str(n)
+                counts["records_with_protein_coding_overlap"] += n > 0
             for tx in all_tx:
                 counts["transcript_entries"] += 1
                 if tx.get("source") != args.source:
@@ -284,6 +319,7 @@ def main():
                 str(len(all_tx)), str(kept),
             ] + (list(mate.groups()) if mate else [EMPTY, EMPTY])
               + list(cohort_counts(obj.get("samples")))
+              + [coding]
             ) + "\n").encode())
 
     for raw, packed in ((rec_raw, rec_out), (row_raw, row_out)):
@@ -310,6 +346,8 @@ def main():
         out.write("setting:transcript_set\t%s\n" % args.transcript_set)
         out.write("setting:mane_select_ids\t%s\n" % (
             len(mane_ids) if mane_ids is not None else "none"))
+        out.write("setting:protein_coding_ids\t%s\n" % (
+            len(coding_ids) if coding_ids is not None else "none"))
         out.write("setting:biotypes\t%s\n" % args.biotypes)
         out.write("setting:outside_consequences\t%s\n"
                   % args.outside_consequences)

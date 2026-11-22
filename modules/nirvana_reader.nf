@@ -1,5 +1,9 @@
 // Tasks that read a Nirvana JSON file into flat tables.
 
+// Two transcript lists from the annotation: MANE Select (Nirvana marks
+// it on RefSeq entries only) and the transcripts typed protein_coding
+// (Nirvana's own type 'mRNA' also covers nonsense-mediated-decay,
+// non-stop-decay and protein_coding_LoF transcripts).
 process MANE_SELECT_LIST {
     publishDir params.outdir, mode: 'copy'
 
@@ -8,12 +12,14 @@ process MANE_SELECT_LIST {
 
     output:
     path 'MANE_Select_Transcripts.txt', emit: ids
+    path 'Protein_Coding_Transcripts.txt', emit: protein_coding
 
     script:
     """
     mane_select_list.py \\
         --annotation "${annotation}" \\
-        --out MANE_Select_Transcripts.txt
+        --out MANE_Select_Transcripts.txt \\
+        --protein-coding-out Protein_Coding_Transcripts.txt
     """
 }
 
@@ -24,6 +30,7 @@ process NIRVANA_READER {
     input:
     tuple val(stem), path(nirvana_json)
     path mane_select_ids
+    path protein_coding_ids
     val transcript_set
     val biotypes
     val outside_consequences
@@ -38,6 +45,7 @@ process NIRVANA_READER {
 
     script:
     def mane_arg = mane_select_ids ? "--mane-select-ids \"${mane_select_ids}\"" : ''
+    def coding_arg = protein_coding_ids ? "--protein-coding-ids \"${protein_coding_ids}\"" : ''
     """
     nirvana_reader.py \\
         --json "${nirvana_json}" \\
@@ -45,6 +53,6 @@ process NIRVANA_READER {
         --transcript-set "${transcript_set}" \\
         --biotypes "${biotypes}" \\
         --outside-consequences "${outside_consequences}" \\
-        --annotator-prefix "${annotator_prefix}" ${mane_arg}
+        --annotator-prefix "${annotator_prefix}" ${mane_arg} ${coding_arg}
     """
 }

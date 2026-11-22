@@ -20,6 +20,17 @@ built to hit one rule:
        mother: MATERNAL, PM4 + PM2, uncertain
   SV9  deletion whose only carrier call failed its own filter
        (TP_FILTER): read as missing, kept by no family
+  SV10 deletion touching only a transcript Ensembl types
+       nonsense_mediated_decay (Nirvana calls it mRNA): Filter A drops
+       it with either source
+  SV11 breakend whose own end touches no transcript; its other end is
+       SV12 (named by MATEID; the ALT position is 10 bases off):
+       Filter A keeps it by the other end (Nirvana source, and by the
+       ALT position with the annotation file); unaffected carrier only
+  SV12 the other end of SV11, inside GENEX: kept by Filter A
+  SV13 deletion ending on the first base of GENEA's span, which
+       Nirvana calls upstream only: the Nirvana source drops it, the
+       annotation file keeps it (then Filter B: unaffected carrier)
   CNV1 de novo loss: AnnotSV 1.00 + 5A 0.45 = 1.45, pathogenic
   CNV2 gain from the affected mother: AnnotSV -1.00 + 5D 0 = benign
   CNV3 loss with copy number 0 in the unaffected sister: Filter B
@@ -30,8 +41,12 @@ built to hit one rule:
        the singleton: uncertain (intermediate)
   FMR1 60 repeats in the quartet's proband: between ranges, uncertain
 
-Use: --write-fixture DIR, then --check-sv / --check-cnv / --check-tr
-OUTDIR after the workflows ran.
+The SV records also come with a made-up Nirvana JSON (Made_Up_SV.json.gz)
+for Filter A's default source (user, 20 November 2026: "Yes, Nirvana
+first").
+
+Use: --write-fixture DIR, then --check-sv / --check-sv-annotation /
+--check-cnv / --check-tr OUTDIR after the workflows ran.
 """
 import csv
 import gzip
@@ -69,7 +84,30 @@ SV = [  # id, chrom, pos, alt, info, genotypes
      gts(F1_3="0", F2_1="1", F2_2="0/1", F2_3="0")),
     # the proband's call failed its own filter: not a carrier
     ("SV9", "chr1", 2600, "<DEL>", "SVTYPE=DEL;END=2700", gts(F1_1="0/1:MinQUAL")),
+    ("SV10", "chr1", 6500, "<DEL>", "SVTYPE=DEL;END=6600", gts(F1_3="0/1")),
+    ("SV11", "chr1", 60000, "N[chrX:150030[", "SVTYPE=BND;MATEID=SV12", gts(F1_2="0/1")),
+    ("SV12", "chrX", 150020, "]chr1:60000]N", "SVTYPE=BND;MATEID=SV11", gts(F1_2="0/1")),
+    ("SV13", "chr1", 950, "<DEL>", "SVTYPE=DEL;END=1000", gts(F1_3="0/1")),
 ]
+# Nirvana's transcripts for each SV record: (transcript, source,
+# consequence). Nirvana types every one of these 'mRNA', T4 included.
+NIRVANA = {
+    "SV1": [("T1", "Ensembl", "coding_sequence_variant")],
+    "SV2": [("T1", "Ensembl", "intron_variant")],
+    "SV3": [("T1", "Ensembl", "intron_variant")],
+    "SV4": [("NM_9", "RefSeq", "intron_variant")],
+    "SV5": [("T1", "Ensembl", "transcript_variant")],
+    "SV6": [("T1", "Ensembl", "intron_variant")],
+    "SV7": [("T1", "Ensembl", "coding_sequence_variant")],
+    "SV8": [("T3", "Ensembl", "intron_variant")],
+    "SV9": [("T1", "Ensembl", "intron_variant")],
+    "SV10": [("T4", "Ensembl", "intron_variant")],
+    "SV11": [],
+    "SV12": [("T3", "Ensembl", "intron_variant")],
+    "SV13": [("T1", "Ensembl", "upstream_gene_variant")],
+}
+NIRVANA_TYPE = {"DEL": "deletion", "INS": "insertion", "DUP": "duplication",
+                "BND": "translocation_breakend"}
 CNV = [  # id, chrom, pos, alt, end, copy numbers (everyone else normal)
     ("CNV1", "chr1", 1000, "<DEL>", 4000, {"F1_1": 1}),
     ("CNV2", "chr1", 2000, "<DUP>", 3000, {"F2_1": 3, "F2_2": 3}),
@@ -87,6 +125,7 @@ GTF = [
     ("1", 1000, 5000, "G1", "T1", "GENEA", "protein_coding"),
     ("1", 20000, 30000, "G2", "T2", "GENEB", "lncRNA"),
     ("X", 100000, 200000, "G3", "T3", "GENEX", "protein_coding"),
+    ("1", 6000, 8000, "G4", "T4", "GENEN", "nonsense_mediated_decay"),
 ]
 HEADER = """##fileformat=VCFv4.2
 ##contig=<ID=chr1,length=248956422>
@@ -94,7 +133,37 @@ HEADER = """##fileformat=VCFv4.2
 ##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type">
 ##INFO=<ID=END,Number=1,Type=Integer,Description="End">
 ##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="Length">
+##INFO=<ID=MATEID,Number=.,Type=String,Description="ID of the other end">
 """
+
+
+def write_nirvana_json(path):
+    """A made-up Nirvana JSON of Made_Up_SV.vcf, in the layout of
+    Illumina Connected Annotations 3.25.1 (no samples section)."""
+    header = {"annotator": "Illumina Connected Annotations 3.25.1",
+              "creationTime": "2026-01-01 00:00:00", "genomeAssembly": "GRCh38",
+              "schemaVersion": 6, "dataSources": [{"name": "Ensembl", "version": "115"}]}
+    genes = {"T1": ("G1", "GENEA"), "T3": ("G3", "GENEX"), "T4": ("G4", "GENEN"),
+             "NM_9": ("9", "GENEA")}
+    dump = lambda o: json.dumps(o, separators=(",", ":"))
+    lines = ['{"header":' + dump(header) + ',"positions":[']
+    for n, (i, c, p, a, info, _g) in enumerate(SV):
+        kv = dict(x.split("=", 1) for x in info.split(";"))
+        pos = {"chromosome": c, "position": p, "id": i, "refAllele": "N",
+               "altAlleles": [a], "filters": ["PASS"]}
+        if "END" in kv and a.startswith("<"):
+            pos["svEnd"] = int(kv["END"])
+        txs = [{"transcript": tid, "source": src, "bioType": "mRNA",
+                "consequence": [term], "geneId": genes[tid][0],
+                "hgnc": genes[tid][1]} for tid, src, term in NIRVANA[i]]
+        pos["variants"] = [{"vid": i, "chromosome": c, "begin": p,
+                            "end": int(kv.get("END", p)),
+                            "variantType": NIRVANA_TYPE[kv["SVTYPE"]],
+                            "transcripts": txs}]
+        lines.append(dump(pos) + ("," if n < len(SV) - 1 else ""))
+    lines += ['],"genes":[', dump({"name": "GENEA"}), "]}"]
+    with gzip.open(path, "wt", encoding="utf-8") as o:
+        o.write("\n".join(lines) + "\n")
 
 
 def write_fixture(d):
@@ -105,8 +174,9 @@ def write_fixture(d):
             o.write("\t".join(p) + "\n")
     with open(os.path.join(d, "Made_Up.gtf"), "w") as o:
         for c, s, e, g, t, n, b in GTF:
+            mane = ' tag "MANE_Select";' if b == "protein_coding" else ""
             o.write("%s\tens\ttranscript\t%d\t%d\t.\t+\t.\tgene_id \"%s\"; transcript_id \"%s\"; "
-                    "gene_name \"%s\"; transcript_biotype \"%s\";\n" % (c, s, e, g, t, n, b))
+                    "gene_name \"%s\"; transcript_biotype \"%s\";%s\n" % (c, s, e, g, t, n, b, mane))
     with open(os.path.join(d, "Made_Up_SV.vcf"), "w") as o:
         o.write(HEADER + '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
                 '##FORMAT=<ID=TP_FILTER,Number=1,Type=String,Description="Own FILTER">\n')
@@ -114,6 +184,7 @@ def write_fixture(d):
         for i, c, p, a, info, g in SV:
             cells = [x if ":" in x else x + (":PASS" if "1" in x else ":.") for x in g]
             o.write("\t".join([c, str(p), i, "N", a, ".", "PASS", info, "GT:TP_FILTER"] + cells) + "\n")
+    write_nirvana_json(os.path.join(d, "Made_Up_SV.json.gz"))
     with open(os.path.join(d, "Made_Up_Population.tsv"), "w") as o:
         o.write("variant_id\tgnomad_sv_status\tgnomad_sv_af\tgnomad_sv_an\tgnomad_sv_grpmax_af\t"
                 "gnomad_sv_grpmax_an\tgnomad_sv_homozygotes\n")
@@ -258,11 +329,42 @@ def counts(path):
 
 
 def check_sv(out):
+    """Filter A from Nirvana (the default source)."""
     a = counts(os.path.join(out, "Made_Up_SV_Filter_A_Counts.tsv"))
-    assert a["records_read"] == "9" and a["dropped"] == "1", a
+    assert a["overlap_source"] == "nirvana" and a["records_read"] == "13", a
+    assert (a["kept_coding_overlap"], a["kept_other_end_overlap"], a["dropped"]) == ("9", "1", "3"), a
+    assert a["breakend_other_end_by_mate_id"] == "2", a
+    assert a["breakend_other_end_not_a_record"] == "1", a
+    fa = {r["variant_id"]: r for r in table(os.path.join(out, "Made_Up_SV_Filter_A.tsv.gz"))}
+    assert fa["SV10"]["filter_a"] == "dropped_no_coding_overlap", fa["SV10"]
+    assert fa["SV13"]["filter_a"] == "dropped_no_coding_overlap", fa["SV13"]
+    assert fa["SV4"]["filter_a"] == "dropped_no_coding_overlap", fa["SV4"]
+    assert (fa["SV11"]["filter_a"], fa["SV11"]["other_end_touches_protein_coding"]) == \
+        ("kept_other_end_overlap", "yes"), fa["SV11"]
+    assert fa["SV5"]["other_end_touches_protein_coding"] == "not_a_record", fa["SV5"]
+    with open(os.path.join(out, "Protein_Coding_Transcripts.txt")) as h:
+        assert h.read().split() == ["T1", "T3"]
+    rec = {r["variant_id"]: r for r in table(os.path.join(out, "Made_Up_SV_Nirvana_Records.tsv.gz"))}
+    assert rec["SV10"]["protein_coding_transcripts"] == "0", rec["SV10"]
+    assert rec["SV1"]["protein_coding_transcripts"] == "1", rec["SV1"]
+    check_after_filter_a(out, no_affected_carrier="3")
+    print("sv_workflow: Filter A from Nirvana; expected filters, criteria and classes")
+
+
+def check_sv_annotation(out):
+    """Filter A from the annotation file (--filter_a_source annotation)."""
+    a = counts(os.path.join(out, "Made_Up_SV_Filter_A_Counts.tsv"))
+    assert a["overlap_source"] == "annotation_file" and a["records_read"] == "13", a
+    assert a["dropped"] == "2", a
+    check_after_filter_a(out, no_affected_carrier="4")
+    print("sv_workflow: Filter A from the annotation file; same classes")
+
+
+def check_after_filter_a(out, no_affected_carrier):
     b = counts(os.path.join(out, "Made_Up_SV_Filter_B_Counts.tsv"))
     assert b["kept_records"] == "5", b
-    assert b["dropped_no_affected_carrier"] == "1" and b["dropped_unaffected_hom_or_hemi"] == "1", b
+    assert b["dropped_no_affected_carrier"] == no_affected_carrier, b
+    assert b["dropped_unaffected_hom_or_hemi"] == "1", b
     assert b["carrier_calls_failed_filter_read_as_missing"] == "1", b
     f = counts(os.path.join(out, "Made_Up_SV_Frequency_Counts.tsv"))
     assert f["kept"] == "3" and f["dropped:common_in_gnomad_sv"] == "1", f
@@ -276,7 +378,6 @@ def check_sv(out):
     sv8 = rows[("SV8", "FAM2")]
     assert sv8["source"] == "MATERNAL" and sv8["criteria"] == "PM2;PM4", sv8
     assert sv8["class"] == "Uncertain significance", sv8
-    print("sv_workflow: expected filters, criteria and classes")
 
 
 def check_sv_stix(out):
@@ -339,6 +440,8 @@ def main():
         write_fixture(a[1])
     elif a[:1] == ["--check-sv"]:
         check_sv(a[1])
+    elif a[:1] == ["--check-sv-annotation"]:
+        check_sv_annotation(a[1])
     elif a[:1] == ["--check-sv-stix"]:
         check_sv_stix(a[1])
     elif a[:1] == ["--check-sv-stix-reads"]:

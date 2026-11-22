@@ -37,9 +37,9 @@ def tx(tid, source="Ensembl", biotype="mRNA", terms=(), **more):
 
 # Nirvana 3.25.1 marks MANE Select on RefSeq entries only, so the
 # Ensembl MANE Select transcripts come from the annotation.
-def gtf_transcript(tid, version, mane):
-    attrs = 'gene_id "G"; transcript_id "%s"; transcript_version "%s";' \
-        % (tid, version)
+def gtf_transcript(tid, version, mane, biotype="protein_coding"):
+    attrs = 'gene_id "G"; transcript_id "%s"; transcript_version "%s"; ' \
+        'transcript_biotype "%s";' % (tid, version, biotype)
     if mane:
         attrs += ' tag "basic"; tag "MANE_Select";'
     return "\t".join(["7", "test", "transcript", "1", "100", ".", "+",
@@ -49,6 +49,9 @@ def gtf_transcript(tid, version, mane):
 GTF = [
     gtf_transcript("ENST00000000011", "1", True),
     gtf_transcript("ENST00000000012", "1", False),
+    # Nirvana calls this one 'mRNA'; Ensembl types it otherwise
+    gtf_transcript("ENST00000000013", "1", False,
+                   "nonsense_mediated_decay"),
     gtf_transcript("ENST00000000031", "2", True),
     gtf_transcript("ENST00000000041", "3", True),
     gtf_transcript("ENST00000000051", "1", True),
@@ -57,6 +60,9 @@ GTF = [
 ]
 MANE_LIST = ["ENST00000000011.1", "ENST00000000031.2",
              "ENST00000000041.3", "ENST00000000051.1"]
+CODING_LIST = ["ENST00000000011.1", "ENST00000000012.1",
+               "ENST00000000031.2", "ENST00000000041.3",
+               "ENST00000000051.1"]
 
 SAMPLES = [{"genotype": "0/1"}, {"genotype": "0/0"}]
 POSITIONS = [
@@ -87,6 +93,8 @@ POSITIONS = [
                 geneId="ENSG00000000103", hgnc="GENEC"),
              tx("ENST00000000012.1", terms=["intron_variant"],
                 introns="1/2"),
+             tx("ENST00000000013.1", terms=["intron_variant"],
+                introns="1/4"),
          ]}]},
     # A symbolic tandem duplication covering a whole transcript.
     {"chromosome": "chr7", "position": 5000, "id": "DUP_1",
@@ -147,18 +155,23 @@ RECORDS = [
      "ref_length", "alt_length", "alt_symbol", "quality", "filters",
      "ci_pos", "ci_end", "breakend_event_id", "transcripts_total",
      "transcripts_kept", "mate_chrom", "mate_pos",
-     "cohort_people_called", "cohort_people_with_record"],
+     "cohort_people_called", "cohort_people_with_record",
+     "protein_coding_transcripts"],
+    # protein-coding: ENST11 and ENST12; not the RefSeq entry, the
+    # lncRNA, ENST31 (upstream only) or ENST13 (nonsense-mediated decay)
     ["DEL_1", "chr7", "1000", "1009", "deletion", "9", "10", "1", ".",
-     "500", "PASS", "0,5", ".", ".", "5", "1", ".", ".", "2", "1"],
+     "500", "PASS", "0,5", ".", ".", "6", "1", ".", ".", "2", "1",
+     "2"],
     ["DUP_1", "chr7", "5000", "9000", "tandem_duplication", "4000",
      "1", "12", "<DUP:TANDEM>", "30", "MinQUAL;MLFail", "-10,10",
-     "-20,20", ".", "1", "1", ".", ".", "1", "1"],
+     "-20,20", ".", "1", "1", ".", ".", "1", "1", "1"],
     ["BND_1", "chr9", "300", "300", "translocation", ".", "1", "12",
      ".", "80", "PASS", ".", ".", "EVT1", "1", "1", "chr12", "777",
-     "1", "0"],
+     "1", "0", "1"],
     ["INS_1", "chr1", "50", "50", "insertion", "60", "1", "61", ".",
-     "999", "PASS", ".", ".", ".", "0", "0", ".", ".", "2", "1"],
+     "999", "PASS", ".", ".", ".", "0", "0", ".", ".", "2", "1", "0"],
 ]
+RECORDS_WITHOUT_LIST = [RECORDS[0]] + [r[:-1] + ["."] for r in RECORDS[1:]]
 ROW_HEADER = [
     "variant_id", "chrom", "pos", "end", "variant_type",
     "transcript_id", "gene_id", "gene_name", "biotype", "source",
@@ -177,6 +190,10 @@ ROW_DEL_OTHER = DEL_KEY + [
     "ENST00000000012.1", "ENSG00000000101", "GENEA", "mRNA",
     "Ensembl", "intron_variant", "modifier", ".", "1/2", ".", ".",
     ".", ".", ".", ".", "no", "no", "no", "0", "."]
+ROW_DEL_NMD = DEL_KEY + [
+    "ENST00000000013.1", "ENSG00000000101", "GENEA", "mRNA",
+    "Ensembl", "intron_variant", "modifier", ".", "1/4", ".", ".",
+    ".", ".", ".", ".", "no", "no", "no", "0", "."]
 ROW_DUP = ["DUP_1", "chr7", "5000", "9000", "tandem_duplication",
            "ENST00000000041.3", "ENSG00000000104", "GENED", "mRNA",
            "Ensembl", "transcript_amplification", "modifier", ".",
@@ -188,7 +205,8 @@ ROW_BND = ["BND_1", "chr9", "300", "300", "translocation",
            "modifier", ".", "3/9", ".", ".", ".", ".", ".", ".", "no",
            "yes", "no", "2", "yes"]
 ROWS_MANE = [ROW_HEADER, ROW_DEL_MANE, ROW_DUP, ROW_BND]
-ROWS_ALL = [ROW_HEADER, ROW_DEL_MANE, ROW_DEL_OTHER, ROW_DUP, ROW_BND]
+ROWS_ALL = [ROW_HEADER, ROW_DEL_MANE, ROW_DEL_OTHER, ROW_DEL_NMD,
+            ROW_DUP, ROW_BND]
 GENE_TABLE = [
     ["gene_name", "ensembl_gene_id", "hgnc_id", "ncbi_gene_id",
      "gnomad_pli", "gnomad_loeuf", "gnomad_mis_z", "gnomad_syn_z",
@@ -242,11 +260,12 @@ def read_plain(path):
         return [l.rstrip("\n").split("\t") for l in handle]
 
 
-def make_list(gtf, out):
+def make_list(gtf, out, coding_out=None):
+    more = ["--protein-coding-out", coding_out] if coding_out else []
     return subprocess.run(
         [sys.executable, "-B",
          os.path.join(BIN, "mane_select_list.py"), "--annotation", gtf,
-         "--out", out], capture_output=True, text=True)
+         "--out", out] + more, capture_output=True, text=True)
 
 
 def run(json_path, stem, *more):
@@ -267,10 +286,12 @@ class NirvanaReaderTests(unittest.TestCase):
         with open(gtf, "w") as out:
             out.write("\n".join(GTF) + "\n")
         cls.mane = os.path.join(cls.dir, "mane.txt")
-        result = make_list(gtf, cls.mane)
+        cls.coding = os.path.join(cls.dir, "coding.txt")
+        result = make_list(gtf, cls.mane, cls.coding)
         assert result.returncode == 0, result.stderr
         cls.stem = os.path.join(cls.dir, "Made_Up")
-        result = run(cls.json, cls.stem, "--mane-select-ids", cls.mane)
+        result = run(cls.json, cls.stem, "--mane-select-ids", cls.mane,
+                     "--protein-coding-ids", cls.coding)
         assert result.returncode == 0, result.stderr
 
     @classmethod
@@ -280,6 +301,17 @@ class NirvanaReaderTests(unittest.TestCase):
     def test_mane_select_list(self):
         with open(self.mane) as handle:
             self.assertEqual(handle.read().split(), MANE_LIST)
+
+    def test_protein_coding_list(self):
+        with open(self.coding) as handle:
+            self.assertEqual(handle.read().split(), CODING_LIST)
+
+    def test_records_without_the_protein_coding_list(self):
+        stem = os.path.join(self.dir, "No_Coding")
+        result = run(self.json, stem, "--mane-select-ids", self.mane)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(read_gz(stem + "_Nirvana_Records.tsv.gz"),
+                         RECORDS_WITHOUT_LIST)
 
     def test_mane_select_needs_a_list(self):
         result = run(self.json, os.path.join(self.dir, "No_List"))
@@ -314,10 +346,12 @@ class NirvanaReaderTests(unittest.TestCase):
         self.assertEqual(c["records"], "4")
         self.assertEqual(c["rows_written"], "3")
         self.assertEqual(c["records_with_a_row"], "3")
-        self.assertEqual(c["transcript_entries"], "7")
+        self.assertEqual(c["transcript_entries"], "8")
         self.assertEqual(c["dropped:other_source"], "1")
         self.assertEqual(c["dropped:other_biotype"], "1")
-        self.assertEqual(c["dropped:not_mane_select"], "1")
+        self.assertEqual(c["dropped:not_mane_select"], "2")
+        self.assertEqual(c["records_with_protein_coding_overlap"], "3")
+        self.assertEqual(c["setting:protein_coding_ids"], "5")
         self.assertEqual(c["dropped:beside_the_record"], "1")
         self.assertEqual(c["genes"], "2")
         self.assertEqual(c["variant_type:translocation"], "1")
@@ -334,7 +368,8 @@ class NirvanaReaderTests(unittest.TestCase):
     def test_same_input_same_bytes(self):
         stem = os.path.join(self.dir, "Again")
         self.assertEqual(run(self.json, stem, "--mane-select-ids",
-                             self.mane).returncode, 0)
+                             self.mane, "--protein-coding-ids",
+                             self.coding).returncode, 0)
         for name in ("_Nirvana_Rows.tsv.gz", "_Nirvana_Records.tsv.gz"):
             with open(self.stem + name, "rb") as a, \
                     open(stem + name, "rb") as b:

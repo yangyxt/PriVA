@@ -25,6 +25,7 @@ include { RUN_ANNOTSV } from './modules/annotsv'
 include { COLLECT_ANNOTSV } from './modules/annotsv'
 include { CHECK_SAMPLES } from './modules/cohort_steps'
 include { CODING_FILTER } from './modules/cohort_steps'
+include { CODING_FILTER_NIRVANA } from './modules/cohort_steps'
 include { PEDIGREE_FILTER } from './modules/cohort_steps'
 include { SITES_VCF as STIX_SITES } from './modules/cohort_steps'
 include { SITES_VCF as ANNOTSV_SITES } from './modules/cohort_steps'
@@ -69,14 +70,17 @@ workflow {
         // Nirvana marks MANE Select on RefSeq entries only; the
         // Ensembl list comes from a file or from the annotation.
         mane_ids = []
+        coding_ids = []
         if( params.mane_select_ids ) {
             mane_ids = file(params.mane_select_ids, checkIfExists: true)
         }
         else if( params.annotation ) {
-            mane_ids = MANE_SELECT_LIST(
+            lists = MANE_SELECT_LIST(
                 file(params.annotation, checkIfExists: true))
+            mane_ids = lists.ids
+            coding_ids = lists.protein_coding
         }
-        NIRVANA_READER(jsons, mane_ids, params.transcript_set,
+        NIRVANA_READER(jsons, mane_ids, coding_ids, params.transcript_set,
             params.biotypes, params.outside_consequences,
             params.annotator_prefix)
     }
@@ -215,17 +219,40 @@ workflow {
             params.same_allele_insertion_distance, params.gnomad_sv_prefix)
     }
     else if( params.action == 'sv_workflow' ) {
-        // SV records: sample check, Filter A, Filter B (pedigree), STIX
-        // when an index is given, frequency filter, class by PriVA's rules
+        // SV records: sample check, Nirvana reader, Filter A from
+        // Nirvana's overlap, Filter B (pedigree), STIX when an index is
+        // given, frequency filter, class by PriVA's rules
         vcfs = channel.fromPath(need('sv_vcf'), checkIfExists: true)
             .map { x -> tuple(x.name.replaceAll(/\.vcf(\.gz)?$/, ''), x) }
         ped = file(need('ped'), checkIfExists: true)
         hist = params.history_ids
             ? file(params.history_ids, checkIfExists: true) : []
+        gtf = file(need('annotation'), checkIfExists: true)
         check = CHECK_SAMPLES(vcfs.map { s, x -> tuple(s, [x]) },
             ped, false).report
-        fa = CODING_FILTER(vcfs.join(check),
-            file(need('annotation'), checkIfExists: true), hist)
+        if( params.filter_a_source == 'nirvana' ) {
+            // Nirvana first (user, 20 November 2026): each VCF needs
+            // Nirvana's JSON of the same name (<stem>.json.gz); its
+            // record table is published for the concept steps too
+            jsons = channel
+                .fromPath(need('nirvana_json'), checkIfExists: true)
+                .map { f -> tuple(
+                    f.name.replaceAll(/\.json(\.gz)?$/, ''), f) }
+            lists = MANE_SELECT_LIST(gtf)
+            reader = NIRVANA_READER(jsons, lists.ids, lists.protein_coding,
+                params.transcript_set, params.biotypes,
+                params.outside_consequences, params.annotator_prefix)
+            records = reader.records.map { f -> tuple(
+                f.name.replaceAll(/_Nirvana_Records\.tsv\.gz$/, ''), f) }
+            fa = CODING_FILTER_NIRVANA(vcfs.join(check)
+                .join(records, failOnMismatch: true), hist)
+        }
+        else if( params.filter_a_source == 'annotation' ) {
+            fa = CODING_FILTER(vcfs.join(check), gtf, hist)
+        }
+        else {
+            error "--filter_a_source must be nirvana or annotation"
+        }
         fb = PEDIGREE_FILTER(vcfs.join(fa.ids), ped, 'sv')
         if( params.stix_index ) {
             st = STIX_ANNOTATE(STIX_SITES(vcfs.join(fb.ids), 'stix').vcf,

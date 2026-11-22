@@ -1,5 +1,7 @@
 // Tasks of the cohort workflows (SV, CNV, TR records), in run order:
-// sample check, Filter A (protein-coding overlap or pathogenic history),
+// sample check, Filter A (protein-coding overlap or pathogenic history;
+// for SV records from Nirvana's record table, for CNV records from the
+// annotation file),
 // Filter B (PriVA's pedigree filter, with the family evidence), sites
 // files for STIX or AnnotSV, the frequency filter, and the class steps.
 // All run the Rust program variant_judge (folder variant_judge/), which
@@ -45,6 +47,35 @@ process CODING_FILTER {
     def hist = history_ids ? "--history-ids \"${history_ids}\"" : ''
     """
     variant_judge coding-filter --vcf "${vcf}" --gtf "${gtf}" ${hist} \\
+        --out-ids "${stem}_Filter_A_Kept_IDs.txt" \\
+        --out-table "${stem}_Filter_A.tsv" \\
+        --counts "${stem}_Filter_A_Counts.tsv"
+    gzip -n "${stem}_Filter_A.tsv"
+    """
+}
+
+// Filter A from Nirvana's own overlap (user, 20 November 2026: "Yes,
+// Nirvana first"): the Nirvana reader's record table of the same VCF.
+process CODING_FILTER_NIRVANA {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(vcf), path(check), path(records)
+    path history_ids
+
+    output:
+    tuple val(stem), path("${stem}_Filter_A_Kept_IDs.txt"), emit: ids
+    path "${stem}_Filter_A.tsv.gz", emit: table
+    path "${stem}_Filter_A_Counts.tsv", emit: counts
+
+    script:
+    def hist = history_ids ? "--history-ids \"${history_ids}\"" : ''
+    """
+    variant_judge coding-filter --vcf "${vcf}" \\
+        --nirvana-records "${records}" ${hist} \\
         --out-ids "${stem}_Filter_A_Kept_IDs.txt" \\
         --out-table "${stem}_Filter_A.tsv" \\
         --counts "${stem}_Filter_A_Counts.tsv"

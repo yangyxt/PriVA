@@ -148,12 +148,21 @@ fi
 python3 -B "$repo/tests/test_cohort_workflows.py" --write-fixture "$tmp/cohort"
 nf --action sv_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
     --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
+    --nirvana_json "$tmp/cohort/Made_Up_SV.json.gz" \
     --annotation "$tmp/cohort/Made_Up.gtf" \
     --population_table "$tmp/cohort/Made_Up_Population.tsv" \
     --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
     --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
     --judge_memory '1 GB'
 python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv "$tmp/out"
+nf --action sv_workflow --filter_a_source annotation \
+    --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
+    --annotation "$tmp/cohort/Made_Up.gtf" \
+    --population_table "$tmp/cohort/Made_Up_Population.tsv" \
+    --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
+    --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --judge_memory '1 GB'
+python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-annotation "$tmp/out"
 nf --action keep_rows --keep_rows_table "$tmp/cohort/Made_Up_Criteria.tsv" \
     --keep_rows_ids "$tmp/out/Made_Up_SV_Frequency_Kept_IDs.txt" \
     --judge_memory '1 GB'
@@ -168,6 +177,7 @@ nf --action sv_class --sv_class_stem Made_Up_SV_Again \
 cmp "$tmp/out/Made_Up_SV_SV_Class.tsv" "$tmp/out/Made_Up_SV_Again_SV_Class.tsv"
 PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
     --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
+    --nirvana_json "$tmp/cohort/Made_Up_SV.json.gz" \
     --annotation "$tmp/cohort/Made_Up.gtf" \
     --population_table "$tmp/cohort/Made_Up_Population.tsv" \
     --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
@@ -178,6 +188,7 @@ PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
 python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-stix "$tmp/out"
 PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
     --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
+    --nirvana_json "$tmp/cohort/Made_Up_SV.json.gz" \
     --annotation "$tmp/cohort/Made_Up.gtf" \
     --population_table "$tmp/cohort/Made_Up_Population.tsv" \
     --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \

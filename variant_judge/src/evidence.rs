@@ -22,8 +22,11 @@
 //!   _Nirvana_Evidence_Links.tsv.gz    one row per record and source entry
 //!   _Nirvana_Evidence_Entries.tsv.gz  one row per distinct source entry
 //!
-//! An entry is written once, the first time a record lists it; a later
-//! listing with other values is counted (evidence_same_id_other_values).
+//! An entry is written once, the first time a record lists it. When a
+//! source lists the same identifier again with other values (ClinGen and
+//! DECIPHER do), that version is written too, as identifier#2, #3 and so
+//! on, and counted (evidence_same_id_other_values); the link names the
+//! version the record was given.
 //! mutual_overlap is Nirvana's reciprocalOverlap (the smaller of the two
 //! covered shares), entry_share its annotationOverlap (the share of the
 //! entry the record covers); both are absent for breakends.
@@ -420,7 +423,8 @@ pub fn entry_left_out<'f>(source: &str, f: &'f Fields) -> Vec<&'f str> {
 pub struct Entries<W: Write> {
     pub links: W,
     pub entries: W,
-    seen: HashMap<(usize, String), u64>,
+    // per source and identifier: a mark of each version written
+    seen: HashMap<(usize, String), Vec<u64>>,
     pub counts: Tally,
 }
 
@@ -438,21 +442,26 @@ impl<W: Write> Entries<W> {
         let (json_key, name) = SOURCES[source];
         let mut own = 0;
         for f in list {
-            let id = entry_id(name, f);
-            let row = entry_row(name, &id, f);
+            let mut id = entry_id(name, f);
+            let mut row = entry_row(name, &id, f);
             let mut h = DefaultHasher::new();
-            row.hash(&mut h);
+            row[2..].hash(&mut h);
             let mark = h.finish();
-            match self.seen.get(&(source, id.clone())) {
-                Some(first) if *first != mark => self.counts.add(format!("evidence_same_id_other_values:{}", name), 1),
-                Some(_) => {}
-                None => {
-                    self.seen.insert((source, id.clone()), mark);
-                    put_str(&mut self.entries, &row.iter().map(String::as_str).collect::<Vec<_>>())?;
-                    self.counts.add(format!("evidence_entries:{}", name), 1);
-                    for k in entry_left_out(name, f) {
-                        self.counts.add(format!("left_out_of_entries:{}.{}", json_key, k), 1);
-                    }
+            let versions = self.seen.entry((source, id.clone())).or_default();
+            let version = versions.iter().position(|m| *m == mark).unwrap_or(versions.len());
+            if version > 0 {
+                id = format!("{}#{}", id, version + 1);
+                row[1] = id.clone();
+            }
+            if version == versions.len() {
+                versions.push(mark);
+                put_str(&mut self.entries, &row.iter().map(String::as_str).collect::<Vec<_>>())?;
+                self.counts.add(format!("evidence_entries:{}", name), 1);
+                if version > 0 {
+                    self.counts.add(format!("evidence_same_id_other_values:{}", name), 1);
+                }
+                for k in entry_left_out(name, f) {
+                    self.counts.add(format!("left_out_of_entries:{}.{}", json_key, k), 1);
                 }
             }
             let specific = if allele_route { f.flag("isAlleleSpecific") } else { EMPTY.to_string() };
@@ -528,12 +537,20 @@ mod tests {
         let mut e = Entries::new(Vec::new(), Vec::new()).unwrap();
         assert_eq!(e.add("R1\tchr7\t1\t9\tdeletion", 4, &[a], false).unwrap(), (1, 0));
         assert_eq!(e.add("R2\tchr7\t1\t9\tdeletion", 4, &[b], true).unwrap(), (1, 1));
-        assert_eq!(String::from_utf8(e.entries).unwrap().lines().count(), 2);
-        assert_eq!(String::from_utf8(e.links).unwrap().lines().last().unwrap(),
-            "R2\tchr7\t1\t9\tdeletion\tgnomad_sv\tS1\t.\t.\tyes");
+        let again = fields(r#"{"variantId":"S1","variantType":"deletion","begin":1,"end":9,"allAf":0.2}"#);
+        let other = fields(r#"{"variantId":"S1","variantType":"deletion","begin":1,"end":9,"allAf":0.3}"#);
+        e.add("R3\tchr7\t1\t9\tdeletion", 4, &[again, other], false).unwrap();
+        // the header, S1 and its second version S1#2
+        let entries = String::from_utf8(e.entries).unwrap();
+        assert_eq!(entries.lines().count(), 3);
+        assert!(entries.lines().last().unwrap().starts_with("gnomad_sv\tS1#2\tdeletion\t"));
+        let links = String::from_utf8(e.links).unwrap();
+        let named: Vec<&str> = links.lines().skip(1).map(|l| l.split('\t').nth(6).unwrap()).collect();
+        assert_eq!(named, ["S1", "S1#2", "S1", "S1#2"]);
+        assert!(links.lines().nth(2).unwrap().ends_with("\tyes"));
         assert_eq!(e.counts.0["evidence_same_id_other_values:gnomad_sv"], 1);
-        assert_eq!(e.counts.0["evidence_entries:gnomad_sv"], 1);
-        assert_eq!(e.counts.0["evidence_links:gnomad_sv"], 2);
+        assert_eq!(e.counts.0["evidence_entries:gnomad_sv"], 2);
+        assert_eq!(e.counts.0["evidence_links:gnomad_sv"], 4);
     }
 
     #[test]

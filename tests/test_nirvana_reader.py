@@ -457,7 +457,8 @@ LINKS = [["variant_id", "chrom", "pos", "end", "variant_type", "source",
         ("DUP_1", ["onekg_sv", "esv1", "1", "1", "."]),
         # a breakend: no overlap shares
         ("BND_1", ["gnomad_sv", "gnomAD-SV_DUP_1", ".", ".", "."]),
-        ("BND_1", ["gnomad_sv", "gnomAD-SV_DEL_9", ".", ".", "."]),
+        # the site came back with another frequency: its second version
+        ("BND_1", ["gnomad_sv", "gnomAD-SV_DEL_9#2", ".", ".", "."]),
         ("BND_1", ["mitomap", "MT:5-50:deletion", ".", ".", "."])]]
 ENTRY_HEADER = [
     "source", "entry_id", "entry_type", "chrom", "begin", "end",
@@ -468,7 +469,8 @@ ENTRY_HEADER = [
     "haploinsufficiency", "triplosensitivity", "deletion_frequency",
     "deletions", "duplication_frequency", "duplications"]
 NAMES = "Made-up disease|Other, type 2"
-# each entry once: the two gnomAD-SV sites are listed by two records
+# each entry once: the two gnomAD-SV sites are listed by two records, and
+# the second site came back with another frequency (its version #2)
 ENTRIES = rows(ENTRY_HEADER, """
 clinvar ; VCV000000011.2 ; deletion ; . ; . ; . ; Likely benign ; criteria provided, multiple submitters, no conflicts ; 2 ; 2025-01-02 ; 2026-09-01 ; %(n)s ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
 clinvar ; VCV000000012.1 ; SNV ; . ; . ; . ; Pathogenic ; no assertion criteria provided ; 0 ; 2025-01-02 ; 2026-09-01 ; %(n)s ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
@@ -480,6 +482,7 @@ gnomad_sv ; gnomAD-SV_DUP_1 ; tandem_duplication ; 7 ; 5001 ; 9100 ; . ; . ; . ;
 gnomad_sv ; gnomAD-SV_DEL_9 ; deletion ; 7 ; 100 ; 20000 ; . ; . ; . ; . ; . ; . ; alleles ; 1e-05 ; 100000 ; 1 ; 0 ; no ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
 gnomad_cnv ; variant_is_chr7_1_DUP ; copy_number_gain ; 7 ; 4000 ; 9500 ; . ; . ; . ; . ; . ; . ; people ; 0.0004 ; . ; . ; . ; no ; nfe=0.0006/././. ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
 onekg_sv ; esv1 ; copy_number_gain ; 7 ; 5001 ; 9000 ; . ; . ; . ; . ; . ; . ; alleles ; 0.3 ; 5008 ; 1502 ; . ; . ; eur=0.25/././. ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
+gnomad_sv ; gnomAD-SV_DEL_9#2 ; deletion ; 7 ; 100 ; 20000 ; . ; . ; . ; . ; . ; . ; alleles ; 2e-05 ; 100000 ; 1 ; 0 ; no ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
 mitomap ; MT:5-50:deletion ; deletion ; MT ; 5 ; 50 ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
 """ % {"n": NAMES})
 
@@ -613,9 +616,10 @@ class NirvanaReaderTests(unittest.TestCase):
             c = dict(l.rstrip("\n").split("\t") for l in handle)
         for name, n in {
                 "evidence_links:gnomad_sv": "4",
-                "evidence_entries:gnomad_sv": "2",
+                "evidence_entries:gnomad_sv": "3",
                 "evidence_records:gnomad_sv": "2",
-                # the second listing of a site gave another frequency
+                # the second listing of a site gave another frequency:
+                # written as a second version of the entry
                 "evidence_same_id_other_values:gnomad_sv": "1",
                 "evidence_links:clinvar": "3",
                 "evidence_records:clinvar": "2",

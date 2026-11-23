@@ -15,8 +15,8 @@ import sys
 import tempfile
 import unittest
 
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                   "..", "bin")
+# the Rust program of the steps (variant_judge on PATH, or its path)
+JUDGE = os.environ.get("VARIANT_JUDGE", "variant_judge")
 HEADER = {
     "annotator": "Illumina Connected Annotations 3.25.1",
     "creationTime": "2026-01-01 00:00:00", "genomeAssembly": "GRCh38",
@@ -263,16 +263,14 @@ def read_plain(path):
 def make_list(gtf, out, coding_out=None):
     more = ["--protein-coding-out", coding_out] if coding_out else []
     return subprocess.run(
-        [sys.executable, "-B",
-         os.path.join(BIN, "mane_select_list.py"), "--annotation", gtf,
-         "--out", out] + more, capture_output=True, text=True)
+        [JUDGE, "transcript-lists", "--annotation", gtf, "--out", out]
+        + more, capture_output=True, text=True)
 
 
 def run(json_path, stem, *more):
     return subprocess.run(
-        [sys.executable, "-B", os.path.join(BIN, "nirvana_reader.py"),
-         "--json", json_path, "--stem", stem] + list(more),
-        capture_output=True, text=True)
+        [JUDGE, "nirvana-reader", "--json", json_path, "--stem", stem]
+        + list(more), capture_output=True, text=True)
 
 
 class NirvanaReaderTests(unittest.TestCase):

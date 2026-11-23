@@ -2,8 +2,9 @@
 #   micromamba create -p PREFIX -f Environment.yml
 # PREFIX must not contain a space (the Nextflow launcher
 # breaks on one). Tested versions (osx-arm64, 2026-11-15).
-# The Rust program history_matcher is not a conda package: build it
-# with cargo and install it into PREFIX (see history_matcher/README.md).
+# The Rust programs variant_judge and history_matcher are not conda
+# packages: build them with cargo and install them into PREFIX (see their
+# READMEs). Python and pyBigWig are for the tests only; no step needs them.
 name: nirvana_priva_pipeline
 channels:
   - conda-forge

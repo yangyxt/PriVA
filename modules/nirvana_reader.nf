@@ -1,4 +1,5 @@
-// Tasks that read a Nirvana JSON file into flat tables.
+// Tasks that read a Nirvana JSON file into flat tables. Both run the
+// Rust program variant_judge (folder variant_judge/), which must be on PATH.
 
 // Two transcript lists from the annotation: MANE Select (Nirvana marks
 // it on RefSeq entries only) and the transcripts typed protein_coding
@@ -16,7 +17,7 @@ process MANE_SELECT_LIST {
 
     script:
     """
-    mane_select_list.py \\
+    variant_judge transcript-lists \\
         --annotation "${annotation}" \\
         --out MANE_Select_Transcripts.txt \\
         --protein-coding-out Protein_Coding_Transcripts.txt
@@ -47,7 +48,7 @@ process NIRVANA_READER {
     def mane_arg = mane_select_ids ? "--mane-select-ids \"${mane_select_ids}\"" : ''
     def coding_arg = protein_coding_ids ? "--protein-coding-ids \"${protein_coding_ids}\"" : ''
     """
-    nirvana_reader.py \\
+    variant_judge nirvana-reader \\
         --json "${nirvana_json}" \\
         --stem "${stem}" \\
         --transcript-set "${transcript_set}" \\

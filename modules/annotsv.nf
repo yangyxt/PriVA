@@ -27,7 +27,7 @@ process BUILD_GNOMAD_SV_USER_FILES {
 
     script:
     """
-    build_gnomad_sv_user_files.py --bed "${gnomad_bed}" \\
+    variant_judge gnomad-sv-files --bed "${gnomad_bed}" \\
         --header "${gnomad_header}" --prefix "${prefix}" \\
         --insertion-distance ${insertion_distance} \\
         --out-dir gnomAD_SV_User_Files \\
@@ -49,7 +49,7 @@ process RECORDS_TO_ANNOTSV_VCF {
 
     script:
     """
-    records_to_annotsv_vcf.py --records "${records}" \\
+    variant_judge annotsv-input --records "${records}" \\
         --min-size ${min_size} \\
         --out "${stem}_AnnotSV_Input.vcf" \\
         --counts "${stem}_AnnotSV_Input_Counts.tsv"
@@ -136,7 +136,7 @@ process COLLECT_ANNOTSV {
 
     script:
     """
-    collect_annotsv.py --annotsv "${table}" --records "${records}" \\
+    variant_judge annotsv-collect --annotsv "${table}" --records "${records}" \\
         --min-size ${min_size} --gnomad-prefix "${prefix}" \\
         --min-overlap ${min_overlap} \\
         --min-size-similarity ${min_size_similarity} \\

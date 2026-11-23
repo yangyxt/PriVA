@@ -8,17 +8,17 @@ table, for the Nextflow run in Run_Tests.sh.
 """
 import csv
 import gzip
-import importlib.util
 import json
 import os
-import pickle
 import subprocess
 import sys
 import tempfile
 import unittest
 
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                   "..", "bin")
+from cache_lines import write_lines, write_stand_in
+
+# the Rust program of the steps (variant_judge on PATH, or its path)
+JUDGE = os.environ.get("VARIANT_JUDGE", "variant_judge")
 N = "\\N"
 
 
@@ -251,16 +251,16 @@ def write_fixture(folder):
         sums.append("%s %s %s.txt.gz" % (checksum, blocks, name))
     with open(os.path.join(tables, "CHECKSUMS"), "w") as out:
         out.write("\n".join(sums) + "\n")
-    with open(os.path.join(folder, "intolerant.pkl"), "wb") as out:
-        pickle.dump(set(INTOLERANT), out)
+    write_lines(os.path.join(folder, "intolerant.rkyv"),
+                set(INTOLERANT))
+    write_stand_in(os.path.join(folder, "stand_in_bin"))
     interpro = os.path.join(folder, "interpro")
     os.makedirs(interpro)
     with open(os.path.join(interpro, "InterPro_domain_norm_map.json"),
               "w") as out:
         json.dump(NORM_MAP, out)
-    with gzip.open(os.path.join(
-            interpro, "Interpro_entry_mapping.pkl.gz"), "wb") as out:
-        pickle.dump(INTERPRO_MAPPING, out)
+    write_lines(os.path.join(interpro, "Interpro_entry_mapping.v1.rkyv"),
+                INTERPRO_MAPPING)
     with gzip.open(os.path.join(
             interpro, "curated_InterPro_func_domains.tsv.gz"), "wt",
             encoding="utf-8", newline="") as out:
@@ -273,9 +273,19 @@ def write_fixture(folder):
         out.write(expected_lookup())
 
 
-def run(script, *args):
-    subprocess.run([sys.executable, "-B", os.path.join(BIN, script)]
-                   + list(args), check=True)
+def run(step, *args):
+    subprocess.run([JUDGE, step] + list(args), check=True)
+
+
+def judge_domains(fixture, spans, out):
+    interpro = os.path.join(fixture, "interpro")
+    run("domain-function", "--spans", spans, "--norm-map",
+        os.path.join(interpro, "InterPro_domain_norm_map.json"),
+        "--interpro-lines",
+        os.path.join(interpro, "Interpro_entry_mapping.v1.rkyv"),
+        "--curated",
+        os.path.join(interpro, "curated_InterPro_func_domains.tsv.gz"),
+        "--out", out, "--counts", out + ".counts")
 
 
 class DomainTaskTests(unittest.TestCase):
@@ -287,23 +297,14 @@ class DomainTaskTests(unittest.TestCase):
         cls.fix = os.path.join(cls.dir, "fixture")
         cls.spans = os.path.join(cls.dir, "spans.tsv.gz")
         cls.counts = os.path.join(cls.dir, "spans_counts.tsv")
-        run("build_ensembl_domain_spans.py", "--tables",
+        run("domain-spans", "--tables",
             os.path.join(cls.fix, "core_tables"), "--out", cls.spans,
             "--counts", cls.counts)
         cls.list = os.path.join(cls.dir, "intolerant.txt.gz")
-        run("export_priva_intolerant_list.py", "--pickle",
-            os.path.join(cls.fix, "intolerant.pkl"), "--out", cls.list)
-        cls.interpro = os.path.join(cls.fix, "interpro")
+        run("priva-intolerant-list", "--lines",
+            os.path.join(cls.fix, "intolerant.rkyv"), "--out", cls.list)
         cls.judgement = os.path.join(cls.dir, "judgement.tsv.gz")
-        run("judge_domain_function.py", "--spans", cls.spans,
-            "--norm-map", os.path.join(
-                cls.interpro, "InterPro_domain_norm_map.json"),
-            "--interpro-mapping", os.path.join(
-                cls.interpro, "Interpro_entry_mapping.pkl.gz"),
-            "--curated", os.path.join(
-                cls.interpro, "curated_InterPro_func_domains.tsv.gz"),
-            "--out", cls.judgement, "--counts",
-            os.path.join(cls.dir, "judgement_counts.tsv"))
+        judge_domains(cls.fix, cls.spans, cls.judgement)
 
     @classmethod
     def tearDownClass(cls):
@@ -340,7 +341,7 @@ class DomainTaskTests(unittest.TestCase):
 
     def test_same_input_same_bytes(self):
         again = os.path.join(self.dir, "spans_again.tsv.gz")
-        run("build_ensembl_domain_spans.py", "--tables",
+        run("domain-spans", "--tables",
             os.path.join(self.fix, "core_tables"), "--out", again,
             "--counts", os.path.join(self.dir, "c2.tsv"))
         with open(self.spans, "rb") as a, open(again, "rb") as b:
@@ -356,18 +357,25 @@ class DomainTaskTests(unittest.TestCase):
         self.assertEqual(got, EXPECTED_JUDGEMENT)
 
     def test_judgement_rules(self):
-        spec = importlib.util.spec_from_file_location(
-            "judge", os.path.join(BIN, "judge_domain_function.py"))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        names = NORM_MAP["database_name_mappings"]["vep_to_interpro"]
-        rules = NORM_MAP["accession_id_normalization"][
-            "vep_to_interpro_key"]
-        curated = {row[0]: row[8] for row in CURATED}
+        labels = ["Pfam:PF00010", "Pfam:PF00011", "Pfam:PF00012",
+                  "Pfam:PF00013", "Pfam:PF00014", "PANTHER:PTHR123:SF4",
+                  "Gene3D:1.10.10.10", "PANTHER:XYZ", "Pfam:PF00404",
+                  "Phobius:TRANSMEMBRANE",
+                  "Cleavage_site_(Signalp):SignalP-TM"]
+        spans = os.path.join(self.dir, "labels.tsv")
+        with open(spans, "w") as out:
+            out.write("source\tdomain_id\n")
+            for label in labels:
+                out.write("\t".join(label.split(":", 1)) + "\n")
+        table = os.path.join(self.dir, "labels_judged.tsv.gz")
+        judge_domains(self.fix, spans, table)
+        with gzip.open(table, "rt") as handle:
+            rows = [l.rstrip("\n").split("\t") for l in handle]
+        self.assertEqual(len(rows) - 1, len(labels))
+        found = {r[0]: (r[1], r[2]) for r in rows[1:]}
 
         def judge(label):
-            return module.judge(label, names, rules, INTERPRO_MAPPING,
-                                curated)[:2]
+            return found[label]
         # Entries outside the curated table: name, type, GO rules.
         self.assertEqual(judge("Pfam:PF00010"), ("functional", "name"))
         self.assertEqual(judge("Pfam:PF00011"),
@@ -396,7 +404,7 @@ class DomainTaskTests(unittest.TestCase):
     def test_lookup(self):
         out = os.path.join(self.dir, "lookup.tsv")
         counts = os.path.join(self.dir, "lookup_counts.tsv")
-        run("domain_lookup.py", "--nmd-table",
+        run("domain-lookup", "--nmd-table",
             os.path.join(self.fix, "Test_NMD.tsv"), "--spans",
             self.spans, "--intolerant", self.list, "--judgement",
             self.judgement, "--out", out, "--counts", counts)

@@ -14,8 +14,8 @@ import unittest
 
 import pyBigWig
 
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                   "..", "bin")
+# the Rust program of the steps (variant_judge on PATH, or its path)
+JUDGE = os.environ.get("VARIANT_JUDGE", "variant_judge")
 
 
 def f32(x):
@@ -161,9 +161,7 @@ class ExpressionLookupTests(unittest.TestCase):
             out = os.path.join(tmp, "out.tsv")
             counts = os.path.join(tmp, "counts.tsv")
             subprocess.run([
-                sys.executable, "-B",
-                os.path.join(BIN, "expression_lookup.py"),
-                "--nmd-table", os.path.join(fix, "Test_Rows.tsv"),
+                JUDGE, "expression-lookup", "--nmd-table", os.path.join(fix, "Test_Rows.tsv"),
                 "--annotation", os.path.join(fix, "Test.gtf"),
                 "--pext-mean", os.path.join(fix, "mean.bw"),
                 "--pext-tissue",

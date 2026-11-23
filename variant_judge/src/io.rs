@@ -1,5 +1,7 @@
 //! Text files (plain or gzip/BGZF), tab-separated tables, count files.
 use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
+use flate2::{Compression, GzBuilder};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -18,6 +20,16 @@ pub fn open(path: &str) -> Res<Box<dyn BufRead>> {
 pub fn create(path: &str) -> Res<BufWriter<File>> {
     let f = File::create(path).map_err(|e| format!("cannot write {}: {}", path, e))?;
     Ok(BufWriter::with_capacity(1 << 20, f))
+}
+
+/// A gzip file with no name and no time in its header, so that the same
+/// content gives the same bytes.
+pub fn create_gz(path: &str) -> Res<GzEncoder<BufWriter<File>>> {
+    Ok(GzBuilder::new().mtime(0).write(create(path)?, Compression::new(6)))
+}
+
+pub fn finish_gz(w: GzEncoder<BufWriter<File>>) -> Res<()> {
+    w.finish().and_then(|mut f| f.flush()).map_err(|e| e.to_string())
 }
 
 pub fn put<W: Write>(w: &mut W, fields: &[String]) -> Res<()> {

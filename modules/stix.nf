@@ -23,7 +23,7 @@ def stixRun() {
 }
 
 // STIX reloads its index for every site it queries (about 0.5 to 2
-// sites per second; 2026-11-17 on HGSC), so bin/stix_parallel.py
+// sites per second; 2026-11-17 on HGSC), so variant_judge stix-run
 // queries each distinct site once, in params.stix_jobs STIX processes at
 // once, and writes every record with its site's STIX fields.
 process STIX_ANNOTATE {
@@ -50,7 +50,7 @@ process STIX_ANNOTATE {
     def image = params.stix_container ? "--container \"${params.stix_container}\"" : ''
     def bind = params.stix_container_bind ? "--bind \"${params.stix_container_bind}\"" : ''
     """
-    stix_parallel.py --sites "${sites}" --out "${stem}_STIX.vcf" \\
+    variant_judge stix-run --sites "${sites}" --out "${stem}_STIX.vcf" \\
         --index stix_index --beds beds --database "${database}" \\
         --slop ${slop} --sample-column ${params.stix_sample_column} \\
         --jobs ${task.cpus} ${image} ${bind} \\

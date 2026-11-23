@@ -51,7 +51,7 @@ process BUILD_DOMAIN_SPANS {
 
     script:
     """
-    build_ensembl_domain_spans.py \\
+    variant_judge domain-spans \\
         --tables "${tables}" \\
         --out "Ensembl_${release}_Domain_Spans.tsv.gz" \\
         --counts "Ensembl_${release}_Domain_Spans_Counts.tsv" \\

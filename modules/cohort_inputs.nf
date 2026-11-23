@@ -70,24 +70,8 @@ process STRCHIVE_TABLE {
 
     script:
     """
-    python3 - "${loci_json}" > STRchive_Loci.tsv <<'PY'
-import json, sys
-cols = ["id", "gene", "chrom", "start_hg38", "stop_hg38", "motif_len",
-        "benign_max", "intermediate_min", "intermediate_max",
-        "pathogenic_min", "inheritance", "disease",
-        "reference_motif_reference_orientation",
-        "pathogenic_motif_reference_orientation"]
-print("\\t".join(cols))
-for r in json.load(open(sys.argv[1])):
-    def v(k):
-        x = r.get(k)
-        if x is None or x == "":
-            return "."
-        if isinstance(x, list):
-            return ",".join(str(y) for y in x) or "."
-        return str(x).replace("\\t", " ")
-    print("\\t".join(v(c) for c in cols))
-PY
+    variant_judge strchive-table --json "${loci_json}" \\
+        --out STRchive_Loci.tsv
     """
 }
 
@@ -105,38 +89,8 @@ process GENE_INHERITANCE_TABLE {
     // summed per gene: a flag is set when any retained condition of the
     // gene has it; scope review when any condition is kept for review
     """
-    python3 - "${cache}" > Gene_Inheritance.tsv <<'PY'
-import gzip, json, sys
-p = sys.argv[1]
-genes = json.load(gzip.open(p, "rt") if p.endswith(".gz") else open(p))["genes"]
-modes = {"has_dominant": {"autosomal_dominant", "autosomal_dominant_maternal_imprinting"},
-         "has_recessive": {"autosomal_recessive", "pseudoautosomal_recessive"},
-         "has_x_linked_recessive": {"x_linked_recessive"},
-         "has_x_linked_dominant": {"x_linked_dominant"},
-         "has_y_linked": {"y_linked"}, "has_mitochondrial": {"mitochondrial"},
-         "has_non_monogenic": {"polygenic", "digenic", "oligogenic"},
-         "has_non_mendelian": {"non_mendelian"}}
-mendelian = set().union(*[modes[k] for k in ["has_dominant", "has_recessive",
-    "has_x_linked_recessive", "has_x_linked_dominant", "has_y_linked",
-    "has_mitochondrial"]]) | {"x_linked"}
-cols = ["gene_name"] + list(modes) + ["has_mendelian",
-    "has_incomplete_penetrance", "has_complete_penetrance",
-    "scope_review_required", "conditions"]
-print("\\t".join(cols))
-for gene, v in sorted(genes.items()):
-    seen, pen, review, n = set(), set(), False, 0
-    for c in (v.get("conditions") or {}).values():
-        n += 1
-        seen |= set((c.get("inheritance") or {}).get("modes") or [])
-        pen |= set((c.get("penetrance") or {}).get("statuses") or [])
-        review |= (c.get("priva_scope") or {}).get("decision") == "review"
-    row = [gene] + ["yes" if seen & m else "no" for m in modes.values()]
-    row += ["yes" if seen & mendelian else "no",
-            "yes" if "incomplete" in pen else "no",
-            "yes" if "complete" in pen else "no",
-            "yes" if review else "no", str(n)]
-    print("\\t".join(row))
-PY
+    variant_judge gene-inheritance --json "${cache}" \\
+        --out Gene_Inheritance.tsv
     """
 }
 

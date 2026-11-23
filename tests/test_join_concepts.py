@@ -11,8 +11,8 @@ import sys
 import tempfile
 import unittest
 
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                   "..", "bin")
+# the Rust program of the steps (variant_judge on PATH, or its path)
+JUDGE = os.environ.get("VARIANT_JUDGE", "variant_judge")
 NMD_HEADER = [
     "record", "variant_id", "chrom", "pos", "end", "notation",
     "variant_class", "precision", "breakpoint_window_reaches_exon",
@@ -148,8 +148,7 @@ def write_fixture(folder, domain=DOMAIN):
 
 def run(folder, out):
     return subprocess.run([
-        sys.executable, "-B", os.path.join(BIN, "join_concepts.py"),
-        "--nmd-table", os.path.join(folder, "Join_Test.tsv"),
+        JUDGE, "join-concepts", "--nmd-table", os.path.join(folder, "Join_Test.tsv"),
         "--nirvana-rows",
         os.path.join(folder, "Join_Test_Nirvana_Rows.tsv.gz"),
         "--domain-lookup",

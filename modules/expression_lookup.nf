@@ -22,7 +22,7 @@ process EXPRESSION_LOOKUP {
             tissue_args+=(--pext-tissue "\$f")
         fi
     done
-    expression_lookup.py \\
+    variant_judge expression-lookup \\
         --nmd-table "${nmd_table}" \\
         --annotation "${annotation}" \\
         --pext-mean "${pext_mean}" \\

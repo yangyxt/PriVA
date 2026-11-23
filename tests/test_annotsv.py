@@ -13,7 +13,7 @@
 --check OUTDIR       checks the Nextflow outputs made from them
 (no option)          unit checks: the VCF writer, the gnomAD user files,
                      the collector, and the joins of the collected table
-                     into join_concepts.py and acmg_criteria.py
+                     into join-concepts and acmg-criteria
 """
 import argparse
 import csv
@@ -23,7 +23,8 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BIN = os.path.join(os.path.dirname(HERE), "bin")
+# the Rust program of the steps (variant_judge on PATH, or its path)
+JUDGE = os.environ.get("VARIANT_JUDGE", "variant_judge")
 
 RECORD_COLUMNS = ["variant_id", "chrom", "pos", "end", "variant_type",
                   "sv_length", "ref_length", "alt_length", "ci_pos",
@@ -328,6 +329,11 @@ def run(*cmd):
                    stdout=subprocess.DEVNULL)
 
 
+def step(*cmd):
+    subprocess.run([JUDGE] + list(cmd), check=True,
+                   stdout=subprocess.DEVNULL)
+
+
 def check_joins(tmp, coll):
     names = open(coll).readline().rstrip("\n").split("\t")
 
@@ -352,14 +358,14 @@ def check_joins(tmp, coll):
     first = rows(concepts)[0]["variant_id"]
     mine = os.path.join(tmp, "one.tsv")
     one_row(mine, first, **picked)
-    base = [os.path.join(BIN, "acmg_criteria.py"), "--concepts", concepts,
+    base = ["acmg-criteria", "--concepts", concepts,
             "--gene-gate", os.path.join(crit, "gate.tsv"),
             "--exon-af", os.path.join(crit, "exon_af.tsv.gz"),
             "--repeats", os.path.join(crit, "repeats.bed.gz")]
     plain, joined = os.path.join(tmp, "p.tsv"), os.path.join(tmp, "j.tsv")
-    run(*(base + ["--out", plain, "--counts", plain + ".c"]))
-    run(*(base + ["--annotsv", mine, "--out", joined, "--counts",
-                  joined + ".c"]))
+    step(*(base + ["--out", plain, "--counts", plain + ".c"]))
+    step(*(base + ["--annotsv", mine, "--out", joined, "--counts",
+                   joined + ".c"]))
     p, j = rows(plain), rows(joined)
     assert len(p) == len(j)
     for a, b in zip(p, j):
@@ -375,16 +381,16 @@ def check_joins(tmp, coll):
     nmd = os.path.join(join, "Join_Test.tsv")
     vid = rows(nmd)[0]["variant_id"]
     one_row(mine, vid, **picked)
-    base = [os.path.join(BIN, "join_concepts.py"), "--nmd-table", nmd,
+    base = ["join-concepts", "--nmd-table", nmd,
             "--nirvana-rows",
             os.path.join(join, "Join_Test_Nirvana_Rows.tsv.gz"),
             "--domain-lookup",
             os.path.join(join, "Join_Test_Domain_Lookup.tsv"),
             "--expression-lookup",
             os.path.join(join, "Join_Test_Expression_Lookup.tsv")]
-    run(*(base + ["--out", plain, "--counts", plain + ".c"]))
-    run(*(base + ["--annotsv", mine, "--out", joined, "--counts",
-                  joined + ".c"]))
+    step(*(base + ["--out", plain, "--counts", plain + ".c"]))
+    step(*(base + ["--annotsv", mine, "--out", joined, "--counts",
+                   joined + ".c"]))
     p, j = rows(plain), rows(joined)
     assert len(p) == len(j) and list(j[0])[-1] == "note"
     for a, b in zip(p, j):
@@ -400,15 +406,15 @@ def unit():
         write_fixture(tmp)
         rec = os.path.join(tmp, "Made_Up_Nirvana_Records.tsv")
         vcf, vcounts = os.path.join(tmp, "in.vcf"), os.path.join(tmp, "c.tsv")
-        run(os.path.join(BIN, "records_to_annotsv_vcf.py"), "--records", rec,
-            "--out", vcf, "--counts", vcounts)
+        step("annotsv-input", "--records", rec, "--out", vcf, "--counts",
+             vcounts)
         ann = os.path.join(tmp, "ann")
         users = os.path.join(ann, "Annotations_Human", "Users", "GRCh38")
         ucounts = os.path.join(tmp, "u.tsv")
-        run(os.path.join(BIN, "build_gnomad_sv_user_files.py"), "--bed",
-            os.path.join(tmp, "gnomad_sites.bed"), "--header",
-            os.path.join(tmp, "gnomad_sites.header.tsv"), "--out-dir",
-            users, "--counts", ucounts)
+        step("gnomad-sv-files", "--bed",
+             os.path.join(tmp, "gnomad_sites.bed"), "--header",
+             os.path.join(tmp, "gnomad_sites.header.tsv"), "--out-dir",
+             users, "--counts", ucounts)
         check_user_files(users, rows(ucounts))
         table = os.path.join(tmp, "annotsv.tsv")
         subprocess.run([os.path.join(tmp, "annotsv_env", "bin", "AnnotSV"),
@@ -416,9 +422,8 @@ def unit():
                         "-annotationsDir", ann, "-overlap", "80",
                         "-reciprocal", "1"], check=True)
         coll = os.path.join(tmp, "collected.tsv")
-        run(os.path.join(BIN, "collect_annotsv.py"), "--annotsv", table,
-            "--records", rec, "--out", coll, "--counts",
-            os.path.join(tmp, "cc.tsv"))
+        step("annotsv-collect", "--annotsv", table, "--records", rec,
+             "--out", coll, "--counts", os.path.join(tmp, "cc.tsv"))
         check_collected(rows(coll), rows(vcounts))
         # without --records, and without the user files: AnnotSV's records
         # only, population not assessed
@@ -427,8 +432,8 @@ def unit():
                         "-SVinputFile", vcf, "-outputFile", bare],
                        check=True)
         coll2 = os.path.join(tmp, "collected2.tsv")
-        run(os.path.join(BIN, "collect_annotsv.py"), "--annotsv", bare,
-            "--out", coll2, "--counts", os.path.join(tmp, "cc2.tsv"))
+        step("annotsv-collect", "--annotsv", bare, "--out", coll2,
+             "--counts", os.path.join(tmp, "cc2.tsv"))
         got = rows(coll2)
         assert len(got) == 7 and all(
             r["gnomad_sv_status"] == "not_assessed" and

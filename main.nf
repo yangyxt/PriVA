@@ -91,7 +91,7 @@ workflow {
     }
     else if( params.action == 'export_intolerant_list' ) {
         EXPORT_PRIVA_INTOLERANT_LIST(
-            file(need('intolerant_pickle'), checkIfExists: true))
+            file(need('intolerant_cache'), checkIfExists: true))
     }
     else if( params.action == 'judge_domain_function' ) {
         JUDGE_DOMAIN_FUNCTION(
@@ -126,9 +126,9 @@ workflow {
     }
     else if( params.action == 'export_clinvar_caches' ) {
         EXPORT_PRIVA_CLINVAR_CACHES(
-            file(need('clinvar_exon_af_pickle'), checkIfExists: true),
-            file(need('clinvar_aa_pickle'), checkIfExists: true),
-            file(need('clinvar_splice_pickle'), checkIfExists: true))
+            file(need('clinvar_exon_af_cache'), checkIfExists: true),
+            file(need('clinvar_aa_cache'), checkIfExists: true),
+            file(need('clinvar_splice_cache'), checkIfExists: true))
     }
     else if( params.action == 'build_gene_gate' ) {
         BUILD_GENE_GATE(

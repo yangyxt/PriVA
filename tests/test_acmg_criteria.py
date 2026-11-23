@@ -12,8 +12,8 @@ import sys
 import tempfile
 import unittest
 
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                   "..", "bin")
+# the Rust program of the steps (variant_judge on PATH, or its path)
+JUDGE = os.environ.get("VARIANT_JUDGE", "variant_judge")
 COLUMNS = ["record", "variant_id", "chrom", "pos", "end",
            "transcript_id", "gene_name", "decay", "frame",
            "stop_status", "start_codon", "ref_protein_length",
@@ -218,8 +218,7 @@ def write_fixture(folder):
 
 def run(folder, out):
     return subprocess.run([
-        sys.executable, "-B", os.path.join(BIN, "acmg_criteria.py"),
-        "--concepts", os.path.join(folder, "Made_Up_Concepts.tsv"),
+        JUDGE, "acmg-criteria", "--concepts", os.path.join(folder, "Made_Up_Concepts.tsv"),
         "--gene-gate", os.path.join(folder, "gate.tsv"),
         "--exon-af", os.path.join(folder, "exon_af.tsv.gz"),
         "--repeats", os.path.join(folder, "repeats.bed.gz"),

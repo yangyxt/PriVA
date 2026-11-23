@@ -2,18 +2,34 @@
 # Runs the unit tests, then the actions and the cohort workflows
 # (sv_workflow; cnv_workflow and tr_workflow where bcftools is on PATH)
 # through Nextflow on
-# the made-up inputs. Needs python3 (with pyBigWig), nextflow and
-# history_matcher (or cargo, to build it) on PATH.
+# the made-up inputs. Needs nextflow, python3 (with pyBigWig; it only makes
+# the made-up inputs and checks the outputs), and history_matcher and
+# variant_judge (or cargo, to build them) on PATH. A stand-in answers for
+# PriVA's program priva.
 # Run: bash tests/Run_Tests.sh
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+if ! command -v variant_judge >/dev/null; then
+    cargo build --release --manifest-path "$repo/variant_judge/Cargo.toml" \
+        --target-dir "$tmp/cargo_judge"
+    export PATH="$tmp/cargo_judge/release:$PATH"
+fi
+if command -v cargo >/dev/null; then
+    cargo test -q --release --manifest-path "$repo/variant_judge/Cargo.toml" \
+        --target-dir "$tmp/cargo_judge"
+else
+    echo "note: cargo not on PATH, Rust unit tests skipped"
+fi
+
 python3 -B "$repo/tests/test_domain_tasks.py"
 
 python3 -B "$repo/tests/test_domain_tasks.py" \
     --write-fixture "$tmp/fixture"
+# the stand-in for PriVA's program
+export PATH="$tmp/fixture/stand_in_bin:$PATH"
 cd "$tmp"
 nf() {
     nextflow -q run "$repo/main.nf" -work-dir "$tmp/work" \
@@ -22,7 +38,7 @@ nf() {
 nf --action build_domain_spans --ensembl_release test \
     --ensembl_core_url "file://$tmp/fixture/core_tables"
 nf --action export_intolerant_list \
-    --intolerant_pickle "$tmp/fixture/intolerant.pkl"
+    --intolerant_cache "$tmp/fixture/intolerant.rkyv"
 nf --action judge_domain_function \
     --domain_spans "$tmp/out/Ensembl_test_Domain_Spans.tsv.gz" \
     --priva_interpro_dir "$tmp/fixture/interpro"
@@ -67,9 +83,9 @@ diff "$tmp/join/expected_concepts.tsv" \
 python3 -B "$repo/tests/test_gene_gate.py"
 python3 -B "$repo/tests/test_gene_gate.py" --write-fixture "$tmp/gate"
 nf --action export_clinvar_caches --clinvar_export_memory '1 GB' \
-    --clinvar_exon_af_pickle "$tmp/gate/exons.pkl" \
-    --clinvar_aa_pickle "$tmp/gate/aa.pkl" \
-    --clinvar_splice_pickle "$tmp/gate/splice.pkl"
+    --clinvar_exon_af_cache "$tmp/gate/exons.rkyv" \
+    --clinvar_aa_cache "$tmp/gate/aa.rkyv" \
+    --clinvar_splice_cache "$tmp/gate/splice.rkyv"
 nf --action build_gene_gate --annotation "$tmp/gate/Gate.gtf" \
     --clinvar_transcripts \
         "$tmp/out/PriVA_ClinVar_Pathogenic_Transcripts.tsv" \
@@ -79,7 +95,7 @@ test "$(awk -F'\t' '$NF == "yes"' "$tmp/out/Gene_Gate.tsv" | wc -l)" -eq 5
 python3 -B "$repo/tests/test_acmg_criteria.py"
 python3 -B "$repo/tests/test_acmg_criteria.py" \
     --write-fixture "$tmp/criteria"
-"$repo/bin/acmg_criteria.py" \
+variant_judge acmg-criteria \
     --concepts "$tmp/criteria/Made_Up_Concepts.tsv" \
     --gene-gate "$tmp/criteria/gate.tsv" \
     --exon-af "$tmp/criteria/exon_af.tsv.gz" \
@@ -136,15 +152,6 @@ nf --action annotsv \
     --annotsv_user_files "$tmp/out/gnomAD_SV_User_Files"
 python3 -B "$repo/tests/test_annotsv.py" --check "$tmp/out"
 echo "PASS: unit tests and Nextflow run"
-if ! command -v variant_judge >/dev/null; then
-    cargo build --release --manifest-path "$repo/variant_judge/Cargo.toml" \
-        --target-dir "$tmp/cargo_judge"
-    export PATH="$tmp/cargo_judge/release:$PATH"
-fi
-if command -v cargo >/dev/null; then
-    cargo test -q --manifest-path "$repo/variant_judge/Cargo.toml" \
-        --target-dir "$tmp/cargo_judge"
-fi
 python3 -B "$repo/tests/test_cohort_workflows.py" --write-fixture "$tmp/cohort"
 nf --action sv_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
     --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \

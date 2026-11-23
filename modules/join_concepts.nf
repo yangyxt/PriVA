@@ -18,7 +18,7 @@ process JOIN_CONCEPTS {
     script:
     def population = annotsv ? "--annotsv \"${annotsv}\"" : ''
     """
-    join_concepts.py ${population} \\
+    variant_judge join-concepts ${population} \\
         --nmd-table "${nmd_table}" \\
         --nirvana-rows "${nirvana_rows}" \\
         --domain-lookup "${domain_lookup}" \\

@@ -1,12 +1,23 @@
 [package]
 name = "variant_judge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Sample checks, coding and pedigree filters, frequency filter and class rules of the TruPath SV, CNV and TR workflows"
+description = "The steps of the TruPath SV, CNV and TR workflows: Nirvana reader, concept tables, filters, criteria and classes"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1.1"
+# JSON (Nirvana, PriVA and STRchive files); floats read exactly
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+# bigWig files (expression lookup), reading only
+bigtools = { version = "0.5.8", default-features = false, features = ["read"] }
+# the accession rules of PriVA's domain name map
+regex = "1"
+# PriVA's tab-separated data files, quoted fields as Python's csv reads them
+csv = "1.3"
+# checksums of the Ensembl tables
+sha2 = "0.10"
 
 [profile.release]
 opt-level = 3

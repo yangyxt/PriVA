@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of the ClinVar cache export and the gene gate on made-up data.
+"""Tests of the ClinVar cache tables and the gene gate on made-up data.
 
 Run: python3 -B tests/test_gene_gate.py
      python3 -B tests/test_gene_gate.py --write-fixture FOLDER
@@ -10,14 +10,15 @@ import csv
 import gzip
 import json
 import os
-import pickle
 import subprocess
 import sys
 import tempfile
 import unittest
 
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                   "..", "bin")
+from cache_lines import write_lines
+
+# the Rust program of the steps (variant_judge on PATH, or its path)
+JUDGE = os.environ.get("VARIANT_JUDGE", "variant_judge")
 TWO_STARS = "criteria_provided,_multiple_submitters,_no_conflicts"
 ONE_STAR = "criteria_provided,_single_submitter"
 # Seven genes, one transcript each: ENST0000000000N in gene GENEN.
@@ -92,10 +93,9 @@ def write_fixture(folder):
         os.makedirs(os.path.join(data, sub))
     with open(os.path.join(folder, "Gate.gtf"), "w") as out:
         out.write(gtf())
-    for name, obj in (("aa.pkl", AA), ("splice.pkl", SPLICE),
-                      ("exons.pkl", EXONS)):
-        with open(os.path.join(folder, name), "wb") as out:
-            pickle.dump(obj, out)
+    for name, obj in (("aa.rkyv", AA), ("splice.rkyv", SPLICE),
+                      ("exons.rkyv", EXONS)):
+        write_lines(os.path.join(folder, name), obj)
     with gzip.open(os.path.join(
             data, "loeuf", "loeuf_dataset_hg38.tsv.gz"), "wt") as out:
         out.write("#gene\ttranscript\toe_lof_upper\n"
@@ -137,10 +137,9 @@ EXPECTED_GATE = {
 }
 
 
-def run(script, *args):
-    return subprocess.run(
-        [sys.executable, "-B", os.path.join(BIN, script)] + list(args),
-        capture_output=True, text=True)
+def run(step, *args):
+    return subprocess.run([JUDGE, step] + list(args),
+                          capture_output=True, text=True)
 
 
 class GateTests(unittest.TestCase):
@@ -151,13 +150,20 @@ class GateTests(unittest.TestCase):
         write_fixture(cls.fix)
         cls.transcripts = os.path.join(cls.tmp.name, "tx.tsv")
         cls.exons = os.path.join(cls.tmp.name, "exons.tsv.gz")
-        r = run("export_priva_clinvar_caches.py",
-                "--exon-af-pickle", os.path.join(cls.fix, "exons.pkl"),
-                "--aa-pickle", os.path.join(cls.fix, "aa.pkl"),
-                "--splice-pickle", os.path.join(cls.fix, "splice.pkl"),
-                "--out-transcripts", cls.transcripts,
-                "--out-exon-af", cls.exons)
+        r = run("priva-clinvar-exons", "--lines",
+                os.path.join(cls.fix, "exons.rkyv"), "--out", cls.exons)
         assert r.returncode == 0, r.stderr
+        lines = []
+        for source in ("aa", "splice"):
+            out = os.path.join(cls.tmp.name, source + ".tsv")
+            r = run("priva-clinvar-transcripts", "--source", source,
+                    "--lines", os.path.join(cls.fix, source + ".rkyv"),
+                    "--out", out)
+            assert r.returncode == 0, r.stderr
+            with open(out) as handle:
+                lines += handle.readlines()
+        with open(cls.transcripts, "w") as out:
+            out.writelines(sorted(lines))
 
     @classmethod
     def tearDownClass(cls):
@@ -171,25 +177,19 @@ class GateTests(unittest.TestCase):
             got = [l.rstrip("\n").split("\t") for l in handle]
         self.assertEqual(got, EXPECTED_EXONS)
 
-    def test_export_exons_alone(self):
-        out = os.path.join(self.tmp.name, "exons_alone.tsv.gz")
-        r = run("export_priva_clinvar_caches.py", "--exon-af-pickle",
-                os.path.join(self.fix, "exons.pkl"),
-                "--out-exon-af", out)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        with open(out, "rb") as a, open(self.exons, "rb") as b:
-            self.assertEqual(a.read(), b.read())
-        r = run("export_priva_clinvar_caches.py", "--exon-af-pickle",
-                os.path.join(self.fix, "exons.pkl"),
-                "--aa-pickle", os.path.join(self.fix, "aa.pkl"),
-                "--out-exon-af", out)
+    def test_lines_that_are_not_an_export_stop(self):
+        bad = os.path.join(self.tmp.name, "bad.rkyv")
+        with open(bad, "w") as out:
+            out.write('{"not": "a tagged line"}\n')
+        r = run("priva-clinvar-exons", "--lines", bad, "--out",
+                os.path.join(self.tmp.name, "bad.tsv.gz"))
         self.assertNotEqual(r.returncode, 0)
 
     def test_gate(self):
         data = os.path.join(self.fix, "data")
         out = os.path.join(self.tmp.name, "gate.tsv")
         m = os.path.join(data, "patho_mechanism")
-        r = run("build_gene_gate.py",
+        r = run("gene-gate",
                 "--annotation", os.path.join(self.fix, "Gate.gtf"),
                 "--clinvar-transcripts", self.transcripts,
                 "--loeuf", os.path.join(

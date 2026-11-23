@@ -46,7 +46,8 @@ pub struct Args {
     pub counts: String,
 }
 
-// ---- binomial tails, as scipy's binom.sf and binom.cdf ----
+// ---- binomial tails, as scipy's binom.sf and binom.cdf; exact also for large
+// allele numbers, where the probability of one count underflows ----
 fn ln_gamma(x: f64) -> f64 {
     const G: [f64; 9] = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313,
         -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7];
@@ -67,41 +68,64 @@ fn ln_pmf(k: u64, n: u64, p: f64) -> f64 {
     ln_gamma(nf + 1.0) - ln_gamma(k + 1.0) - ln_gamma(nf - k + 1.0) + k * p.ln() + (nf - k) * (1.0 - p).ln()
 }
 
-/// P(X >= k), X ~ Binomial(n, p).
-pub fn upper(k: u64, n: u64, p: f64) -> f64 {
-    if k == 0 { return 1.0; }
-    if k > n { return 0.0; }
-    if p <= 0.0 { return 0.0; }
-    if p >= 1.0 { return 1.0; }
-    let mut term = ln_pmf(k, n, p).exp();
-    let mut sum = term;
+/// Sum of the probabilities of the counts k, k+1, ..., relative to the
+/// probability of k itself, so that nothing can underflow. From k at or
+/// above the mode the terms fall, so the sum stays finite.
+fn relative_up(k: u64, n: u64, p: f64) -> f64 {
     let ratio = p / (1.0 - p);
-    let mut i = k;
+    let (mut term, mut sum, mut i) = (1.0, 1.0, k);
     while i < n {
         term *= (n - i) as f64 / (i + 1) as f64 * ratio;
         sum += term;
         i += 1;
         if term < sum * 1e-17 && (i as f64) > n as f64 * p { break; }
     }
-    sum.min(1.0)
+    sum
 }
 
-/// P(X <= k), X ~ Binomial(n, p).
-pub fn lower(k: u64, n: u64, p: f64) -> f64 {
-    if k >= n { return 1.0; }
-    if p <= 0.0 { return 1.0; }
-    if p >= 1.0 { return 0.0; }
-    let mut term = ln_pmf(k, n, p).exp();
-    let mut sum = term;
+/// Sum of the probabilities of the counts k, k-1, ..., relative to the
+/// probability of k itself; from k at or below the mode the terms fall.
+fn relative_down(k: u64, n: u64, p: f64) -> f64 {
     let inv = (1.0 - p) / p;
-    let mut i = k;
+    let (mut term, mut sum, mut i) = (1.0, 1.0, k);
     while i > 0 {
         term *= i as f64 / (n - i + 1) as f64 * inv;
         sum += term;
         i -= 1;
         if term < sum * 1e-17 && (i as f64) < n as f64 * p { break; }
     }
-    sum.min(1.0)
+    sum
+}
+
+/// P(X >= k), X ~ Binomial(n, p). Computed from the side away from the
+/// mode, or as one minus the other side, so that the sum never starts
+/// from a probability too small to store.
+pub fn upper(k: u64, n: u64, p: f64) -> f64 {
+    if k == 0 { return 1.0; }
+    if k > n { return 0.0; }
+    if p <= 0.0 { return 0.0; }
+    if p >= 1.0 { return 1.0; }
+    let mode = ((n + 1) as f64 * p).floor();
+    if k as f64 > mode {
+        (ln_pmf(k, n, p) + relative_up(k, n, p).ln()).exp().min(1.0)
+    } else {
+        let below = (ln_pmf(k - 1, n, p) + relative_down(k - 1, n, p).ln()).exp();
+        (1.0 - below).max(0.0)
+    }
+}
+
+/// P(X <= k), X ~ Binomial(n, p), the same way.
+pub fn lower(k: u64, n: u64, p: f64) -> f64 {
+    if k >= n { return 1.0; }
+    if p <= 0.0 { return 1.0; }
+    if p >= 1.0 { return 0.0; }
+    let mode = ((n + 1) as f64 * p).floor();
+    if (k as f64) < mode {
+        (ln_pmf(k, n, p) + relative_down(k, n, p).ln()).exp().min(1.0)
+    } else {
+        let above = (ln_pmf(k + 1, n, p) + relative_up(k + 1, n, p).ln()).exp();
+        (1.0 - above).max(0.0)
+    }
 }
 
 fn ac(af: f64, an: u64) -> u64 {
@@ -417,6 +441,42 @@ mod tests {
         assert!(!tlow(Some(0.0), Some(1000.0), 1e-4, 0.01).unwrap());
         assert!(tup(Some(0.2), Some(10000.0), 0.05, 0.01).unwrap());
         assert!(tup(None, Some(1.0), 0.05, 0.01).is_none());
+    }
+    #[test]
+    fn exact_tails_match_scipy() {
+        // (upper?, k, n, p, scipy's value): binom.sf(k - 1, n, p) or binom.cdf(k, n, p)
+        let cases: [(bool, u64, u64, f64, f64); 18] = [
+            (true, 250, 50000, 0.05, 1.0), (true, 2600, 50000, 0.05, 0.021070081571607648), (true, 500, 100000, 0.05, 1.0),
+            (true, 60, 120000, 0.05, 1.0), (true, 30, 100000, 0.0001, 2.505077167296915e-07), (true, 7, 50000, 0.0001, 0.2378092252164098),
+            (true, 12000, 100000, 0.05, 0.0), (true, 1, 10, 0.1, 0.6513215599000001), (true, 3, 2000, 0.001, 0.3233235612384794),
+            (true, 60, 1000, 0.05, 0.08673217838486141), (false, 2400, 50000, 0.05, 0.020102001377658406),
+            (false, 3, 100000, 0.0001, 0.010333402489842509), (false, 1500, 100000, 0.05, 0.0),
+            (false, 40, 100000, 0.0001, 0.9999999999998231), (false, 0, 120000, 0.0001, 6.1405266860137706e-06),
+            (false, 5000, 100000, 0.05, 0.5037624048046629), (false, 2, 1000, 0.01, 0.00267943199379151), (true, 950, 1000, 0.95, 0.5375290408014255),
+        ];
+        for (is_upper, k, n, p, want) in cases {
+            let got = if is_upper { upper(k, n, p) } else { lower(k, n, p) };
+            assert!((got - want).abs() < 1e-9 || (want > 0.0 && ((got - want) / want).abs() < 1e-6),
+                "{} k={} n={} p={}: {} against {}", if is_upper { "upper" } else { "lower" }, k, n, p, got, want);
+            assert!((0.0..=1.0).contains(&got));
+        }
+        assert_eq!(lower(50000, 50000, 0.5), 1.0);
+    }
+    #[test]
+    fn large_allele_numbers_do_not_make_rare_variants_common() {
+        // 0.5% of 100,000 alleles is far below 5%: no BA1; the naive sum gave 0 here
+        assert_eq!(tup(Some(0.005), Some(100000.0), 0.05, 0.01), Some(false));
+        assert_eq!(tup(Some(0.10), Some(100000.0), 0.05, 0.01), Some(true));
+        // 0.5% of 100,000 is far above 1e-4: not rare; the naive sum gave 0 here
+        assert_eq!(tlow(Some(0.005), Some(100000.0), 1e-4, 0.01), Some(false));
+        assert_eq!(tlow(Some(1e-6), Some(100000.0), 1e-4, 0.01), Some(true));
+        let dominant = Inh { dominant: true, mendelian: true, known: true, ..Default::default() };
+        let seen = Freq { status: "matched".into(), af: Some(0.005), an: Some(100000.0), grp_af: Some(0.006), grp_an: Some(50000.0), hom: Some(0.0) };
+        let (pm2, ba1, bs1, bs2, _) = frequency_criteria(&seen, &dominant, "AUTOSOMAL");
+        assert_eq!((pm2, ba1, bs1, bs2), (0, 0, 3, 3));
+        let rare = Freq { status: "matched".into(), af: Some(1e-5), an: Some(100000.0), grp_af: Some(2e-5), grp_an: Some(50000.0), hom: Some(0.0) };
+        let (pm2, ba1, bs1, _, _) = frequency_criteria(&rare, &dominant, "AUTOSOMAL");
+        assert_eq!((pm2, ba1, bs1), (1, 0, 0));
     }
     #[test]
     fn de_novo_rules() {

@@ -45,6 +45,8 @@ include { STIX_SAMPLE_DATABASE } from './modules/stix'
 include { STIX_TRUTH_SUBSET } from './modules/stix'
 include { STIX_TRUTH_CHECK } from './modules/stix'
 include { STIX_ANNOTATE as STIX_ANNOTATE_TRUTH } from './modules/stix'
+include { STIX_SETS } from './modules/stix_sets'
+include { stixSetRows } from './modules/stix_sets'
 
 def need(name) {
     if( !params[name] ) {
@@ -252,14 +254,27 @@ workflow {
             error "--filter_a_source must be nirvana or annotation"
         }
         fb = PEDIGREE_FILTER(vcfs.join(fa.ids), ped, 'sv')
+        setRows = stixSetRows()
+        if( params.stix_index || setRows ) {
+            stixSites = STIX_SITES(vcfs.join(fb.ids), 'stix').vcf
+        }
         if( params.stix_index ) {
-            st = STIX_ANNOTATE(STIX_SITES(vcfs.join(fb.ids), 'stix').vcf,
+            st = STIX_ANNOTATE(stixSites,
                 file(params.stix_index, checkIfExists: true),
                 file(need('stix_database'), checkIfExists: true),
                 stixBeds(), params.stix_slop).vcf
         }
         else {
             st = fb.ids.map { s, _i -> tuple(s, []) }
+        }
+        if( setRows ) {
+            setResults = STIX_SETS(stixSites, setRows)
+            stSets = setResults.bundle
+            stSetCounts = setResults.counts
+        }
+        else {
+            stSets = fb.ids.map { s, _i -> tuple(s, [], '') }
+            stSetCounts = channel.empty()
         }
         // population frequency: gnomAD-SV v4.1 through AnnotSV on the
         // records Filter B kept (or a ready table); STIX above
@@ -279,16 +294,17 @@ workflow {
             pop = coll.collected.map { x -> tuple(
                 x.name.replaceAll(/_AnnotSV_Collected\.tsv$/, ''), x) }
             freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(pop)
-                .join(st), ped)
+                .join(st).join(stSets), ped)
             counts = fa.counts.mix(fb.counts, sites.counts, coll.counts,
-                freq.counts)
+                stSetCounts, freq.counts)
         }
         else {
             ready = params.population_table
                 ? file(params.population_table, checkIfExists: true) : []
             freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(st)
-                .map { s, c, i, x -> tuple(s, c, i, ready, x) }, ped)
-            counts = fa.counts.mix(fb.counts, freq.counts)
+                .join(stSets).map { s, c, i, x, v, l ->
+                    tuple(s, c, i, ready, x, v, l) }, ped)
+            counts = fa.counts.mix(fb.counts, stSetCounts, freq.counts)
         }
         // class: needs the criteria table of acmg_criteria for the records
         // the frequency filter kept (run the concept steps on those, then
@@ -330,8 +346,12 @@ workflow {
             params.same_allele_insertion_distance, params.gnomad_sv_prefix)
         collected = coll.collected.map { x -> tuple(
             x.name.replaceAll(/_AnnotSV_Collected\.tsv$/, ''), x) }
+        setRows = stixSetRows()
+        if( params.stix_index || setRows ) {
+            stixSites = STIX_SITES(cat.vcf.join(fb.ids), 'stix').vcf
+        }
         if( params.stix_index ) {
-            st = STIX_ANNOTATE(STIX_SITES(cat.vcf.join(fb.ids), 'stix').vcf,
+            st = STIX_ANNOTATE(stixSites,
                 file(params.stix_index, checkIfExists: true),
                 file(need('stix_database'), checkIfExists: true),
                 stixBeds(), params.stix_slop).vcf
@@ -339,13 +359,23 @@ workflow {
         else {
             st = fb.ids.map { s, _i -> tuple(s, []) }
         }
+        if( setRows ) {
+            setResults = STIX_SETS(stixSites, setRows)
+            stSets = setResults.bundle
+            stSetCounts = setResults.counts
+        }
+        else {
+            stSets = fb.ids.map { s, _i -> tuple(s, [], '') }
+            stSetCounts = channel.empty()
+        }
         freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(collected)
-            .join(st), ped)
+            .join(st).join(stSets), ped)
         gate = params.gene_gate
             ? file(params.gene_gate, checkIfExists: true) : []
         cls = CNV_CLASSIFY(collected.join(fb.evidence).join(freq.ids), gate)
         WORKFLOW_REPORT(cat.counts.mix(fa.counts, fb.counts, sites.counts,
-            coll.counts, freq.counts, cls.counts).collect(), params.cnv_stem)
+            coll.counts, stSetCounts, freq.counts, cls.counts).collect(),
+            params.cnv_stem)
     }
     else if( params.action == 'tr_workflow' ) {
         // TR records: one merged cohort repeat VCF, sample check, STRchive

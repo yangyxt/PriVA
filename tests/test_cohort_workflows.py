@@ -263,10 +263,16 @@ STIX_STAND_IN = r"""#!/usr/bin/env python3
 # Stand-in for stix -f -v in the tests. SV8 has evidence in half of 100
 # samples: 30 with 1 read, 20 with 4 (common at 1 read, not at 5). The
 # truth-check sites T1 and T2 have 4 samples. Every other record has no
-# evidence (breakends are never sent).
+# evidence (breakends are never sent). An index folder with a file named
+# part (a part of a sample set) answers for that part: 60 and 40 samples,
+# the read counts of the long-read samples (names end in .lr), and for
+# SV1 evidence in two samples of one person.
+import os
 import sys
 a = sys.argv[1:]
 vcf = a[a.index("-f") + 1]
+part = os.path.join(a[a.index("-i") + 1], "part")
+PART = open(part).read().strip() if os.path.exists(part) else None
 SV8 = ["R%d|1" % i for i in range(30)] + ["R%d|4" % i for i in range(30, 50)]
 DEPTH = {"SV8": (100, SV8), "T1": (4, ["S1|6"]),
          "T2": (4, ["S1|5", "S2|3", "S3|7", "S4|1"])}
@@ -282,6 +288,10 @@ for line in open(vcf):
         continue
     f = line.rstrip("\n").split("\t")
     n, d = DEPTH.get(f[2], (100, []))
+    if PART == "00":
+        n, d = 60, {"SV8": ["L%d.lr|9" % i for i in range(8)] + ["Q.lr|2"], "SV1": ["M1.lr|6", "M2.lr|8"]}.get(f[2], [])
+    if PART == "01":
+        n, d = 40, {"SV8": ["L%d.lr|7" % i for i in range(60, 63)]}.get(f[2], [])
     f[7] += ";STIX_ZERO=%d;STIX_ONE=%d;STIX_ONE_MIN_READS=1" % (n - len(d), len(d))
     if d:
         f[7] += ";STIX_SAMPLE_DEPTH=" + ",".join(d)
@@ -316,10 +326,39 @@ def write_stix_stand_in(d):
     os.makedirs(os.path.join(d, "beds"), exist_ok=True)
     open(os.path.join(d, "beds", "made_up.bed.gz"), "w").close()
     open(os.path.join(d, "stix_samples.ped.db"), "w").close()
+    # two parts of one made-up long-read set, the first without write
+    # permission (copied by stix-run); its evidence sits beside it
+    for part in ("00", "01"):
+        os.makedirs(os.path.join(d, "long_index_" + part), exist_ok=True)
+        with open(os.path.join(d, "long_index_" + part, "part"), "w") as o:
+            o.write(part + "\n")
+        os.makedirs(os.path.join(d, "long_beds_" + part), exist_ok=True)
+        open(os.path.join(d, "long_beds_" + part, "made_up.bed.gz"), "w").close()
+        open(os.path.join(d, "long_%s.ped.db" % part), "w").close()
+    os.chmod(os.path.join(d, "long_index_00", "part"), 0o444)
+    with open(os.path.join(d, "long_people.tsv"), "w") as o:
+        # 100 samples: L0 to L56, Q, M1 and M2 in part 00, L60 to L99 in
+        # part 01; M1 and M2 are one person, L5 is a relative that does not
+        # count: 98 people
+        o.write("sample\tperson\tcounted\n")
+        for i in list(range(57)) + list(range(60, 100)):
+            o.write("L%d.lr\tPL%d\t%s\n" % (i, i, "no" if i == 5 else "yes"))
+        o.write("Q.lr\tPQ\tyes\nM1.lr\tPM\tyes\nM2.lr\tPM\tyes\n")
+    with open(os.path.join(d, "stix_sets.tsv"), "w") as o:
+        o.write("set\trole\tmin_reads\ttypes\tpeople\tpart\tindex\tevidence\tevidence_name\tdatabase\tsample_column\tslop\tcopy_index\n")
+        for part, copy in (("00", "yes"), ("01", "no")):
+            o.write("long\treport\t5\tDEL,DUP,INV,INS\t%s\t%s\t%s\t%s\tlong_beds_%s\t%s\tSample\t100\t%s\n" % (
+                os.path.join(d, "long_people.tsv"), part, os.path.join(d, "long_index_" + part),
+                os.path.join(d, "long_beds_" + part), part, os.path.join(d, "long_%s.ped.db" % part), copy))
     tool = os.path.join(d, "stand_in_bin", "stix")
     with open(tool, "w") as o:
         o.write(STIX_STAND_IN)
     os.chmod(tool, 0o755)
+
+
+def open_text(out, name):
+    with open(os.path.join(out, name)) as h:
+        return h.read()
 
 
 def table(path):
@@ -394,6 +433,26 @@ def check_sv_stix(out):
     print("sv_workflow with STIX: the duplication common in STIX was dropped")
 
 
+def check_sv_stix_sets(out):
+    f = counts(os.path.join(out, "Made_Up_SV_Frequency_Counts.tsv"))
+    assert f["stix_long_role"] == "report" and f["stix_long_min_reads"] == "5", f
+    # 100 samples, minus the relative, with M1 and M2 as one person
+    assert f["stix_long_people"] == "98", f
+    rows = {r["variant_id"]: r for r in table(os.path.join(out, "Made_Up_SV_Frequency.tsv.gz"))}
+    r = rows["SV8"]
+    # 8 samples with 9 reads (one is the relative L5) and 3 with 7; Q has 2
+    assert r["stix_long_people_with_evidence"] == "10", r
+    assert r["stix_long_status"] == "assessed" and r["stix_long_share"] == "0.1020", r
+    assert 0 < float(r["stix_long_p_above_limit"]) < 1e-6, r
+    # two samples of one person are one person
+    assert rows["SV1"]["stix_long_people_with_evidence"] == "1", rows["SV1"]
+    # nothing the long-read set shows drops a record
+    assert "common_in_stix_long" not in open_text(out, "Made_Up_SV_Frequency_Counts.tsv"), f
+    m = counts(os.path.join(out, "Made_Up_SV_long_STIX_Merge_Counts.tsv"))
+    assert m["parts"] == "2" and m["samples_in_all_parts"] == "100", m
+    print("sv_workflow with STIX sets: two parts joined, people counted once, report only")
+
+
 def check_sv_stix_reads(out):
     f = counts(os.path.join(out, "Made_Up_SV_Frequency_Counts.tsv"))
     assert f["stix_min_reads"] == "5" and "dropped:common_in_stix" not in f, f
@@ -429,6 +488,13 @@ def check_cnv(out):
     print("cnv_workflow: expected section 5 points and classes")
 
 
+def check_cnv_stix_sets(out):
+    rows = table(os.path.join(out, "TruPath_127_CNV_Cohort_Frequency.tsv.gz"))
+    assert rows and all((r["stix_long_status"], r["stix_long_people"], r["stix_long_people_with_evidence"]) ==
+                        ("assessed", "98", "0") for r in rows), rows
+    print("cnv_workflow with STIX sets: the set's columns are there, the classes are the same")
+
+
 def check_tr(out):
     rows = {(r["gene"], r["family"]): r for r in table(os.path.join(out, "Made_Up_TR_Cohort_TR_Class.tsv"))}
     counts = {r["count"]: r["value"] for r in table(os.path.join(out, "Made_Up_TR_Cohort_TR_Class_Counts.tsv"))}
@@ -450,10 +516,14 @@ def main():
         check_sv_annotation(a[1])
     elif a[:1] == ["--check-sv-stix"]:
         check_sv_stix(a[1])
+    elif a[:1] == ["--check-sv-stix-sets"]:
+        check_sv_stix_sets(a[1])
     elif a[:1] == ["--check-sv-stix-reads"]:
         check_sv_stix_reads(a[1])
     elif a[:1] == ["--check-stix-truth"]:
         check_stix_truth(a[1])
+    elif a[:1] == ["--check-cnv-stix-sets"]:
+        check_cnv_stix_sets(a[1])
     elif a[:1] == ["--check-cnv"]:
         check_cnv(a[1])
     elif a[:1] == ["--check-tr"]:

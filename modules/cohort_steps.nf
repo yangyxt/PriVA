@@ -138,7 +138,8 @@ process FREQUENCY_FILTER {
     time params.judge_time
 
     input:
-    tuple val(stem), path(cohort), path(ids), path(population), path(stix)
+    tuple val(stem), path(cohort), path(ids), path(population), path(stix),
+        path(set_vcfs, stageAs: 'sets/*'), val(set_lines)
     path ped
 
     output:
@@ -149,9 +150,11 @@ process FREQUENCY_FILTER {
     script:
     def pop = population ? "--population \"${population}\"" : ''
     def sx = stix ? "--stix \"${stix}\"" : ''
+    def ss = set_lines ? '--stix-sets sets.tsv' : ''
     """
+    printf '%s\\n' 'set\trole\tmin_reads\ttypes\tpeople\tvcf' '${set_lines}' > sets.tsv
     variant_judge frequency --cohort "${cohort}" --keep-ids "${ids}" \\
-        ${pop} ${sx} --ped "${ped}" \\
+        ${pop} ${sx} ${ss} --ped "${ped}" \\
         --max-population-af ${params.max_population_af} \\
         --min-group-an ${params.min_group_an} \\
         --max-stix-share ${params.max_stix_share} \\

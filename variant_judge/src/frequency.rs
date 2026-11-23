@@ -7,6 +7,14 @@
 //!   gnomAD-SV   the same-allele gnomAD-SV v4.1 site from AnnotSV's user
 //!               files (gnomad_sv_* columns of the collected AnnotSV table)
 //!   cohort      unrelated families of this cohort carrying the record
+//! More STIX sample sets (--stix-sets, 23 November 2026) can be given
+//! beside --stix, one STIX VCF per set: each has its own read limit, the
+//! SV types its evidence can judge, the people its samples stand for (a
+//! person with two entries counts once; only counted people enter) and a
+//! role. A set with role "filter" drops a record like --stix does; a set
+//! with role "report" only adds its columns: the people assessed, those
+//! with evidence, their share, and the chance (binomial upper tail, as
+//! PriVA's tests) of at least that many if the true share were the limit.
 //! STIX is not used for insertions: in the truth check of 17 November
 //! 2026 it showed evidence for 0.17% of insertion carrier calls, so its
 //! silence there says nothing about frequency (at 1 read or more).
@@ -15,6 +23,7 @@
 //! it is not a reason to drop either).
 use crate::io::{create, field, put, put_str, read_ids, write_counts, Res, Tsv};
 use crate::ped::Ped;
+use crate::sv::upper;
 use crate::vcf::{Rec, Vcf};
 use clap::Args as ClapArgs;
 use std::collections::{HashMap, HashSet};
@@ -34,6 +43,12 @@ pub struct Args {
     /// STIX-annotated sites VCF
     #[arg(long)]
     pub stix: Option<String>,
+    /// More STIX sample sets: table with the columns set, role (filter or
+    /// report), min_reads, types (for example DEL,DUP,INV,INS), people
+    /// (table with the columns sample, person, counted, or "." when every
+    /// sample is its own person and counts) and vcf
+    #[arg(long)]
+    pub stix_sets: Option<String>,
     /// Pedigree table: its number of families is the cohort share's
     /// denominator
     #[arg(long)]
@@ -118,6 +133,132 @@ fn num(s: &str) -> Option<f64> {
     if s.is_empty() || s == "." { None } else { s.parse().ok() }
 }
 
+/// Columns each STIX set adds to the table.
+pub const SET_COLUMNS: [&str; 5] = ["status", "people", "people_with_evidence", "share", "p_above_limit"];
+
+/// One extra STIX sample set.
+struct StixSet {
+    name: String,
+    drops: bool,
+    min_reads: u64,
+    /// record ID: people assessed and people with evidence
+    counts: HashMap<String, (u64, u64)>,
+    other_types: u64,
+}
+
+/// The people the samples of a set stand for.
+pub struct People {
+    /// sample to person; None: the person does not count
+    of: HashMap<String, Option<String>>,
+    /// people that count
+    counted: u64,
+}
+
+impl People {
+    fn new(rows: Vec<(String, String, bool)>) -> Res<People> {
+        let mut of = HashMap::new();
+        let mut counted = HashSet::new();
+        for (sample, person, counts) in rows {
+            if counts {
+                counted.insert(person.clone());
+            }
+            if of.insert(sample.clone(), counts.then_some(person)).is_some() {
+                return Err(format!("sample {} is in the people table twice", sample));
+            }
+        }
+        Ok(People { of, counted: counted.len() as u64 })
+    }
+}
+
+fn people_of(path: &str) -> Res<Option<People>> {
+    if path == "." {
+        return Ok(None);
+    }
+    let mut t = Tsv::open(path)?;
+    let (s, p, c) = (t.col("sample")?, t.col("person")?, t.col("counted")?);
+    let mut rows = Vec::new();
+    while let Some(r) = t.row()? {
+        let counts = match field(&r, c) {
+            "yes" => true,
+            "no" => false,
+            x => return Err(format!("{}: counted must be yes or no, not '{}'", path, x)),
+        };
+        rows.push((field(&r, s).to_string(), field(&r, p).to_string(), counts));
+    }
+    People::new(rows).map(Some).map_err(|e| format!("{}: {}", path, e))
+}
+
+/// People assessed and people with at least min_reads reads. A person
+/// with several samples (entries) is assessed once, by any of them. The
+/// people table must list exactly the samples of the set: with another
+/// table the evidence would silently be read as none.
+pub fn people_counts(r: &Rec, min_reads: u64, people: &Option<People>) -> Res<Option<(u64, u64)>> {
+    let people = match people {
+        None => return stix_counts(r, min_reads),
+        Some(p) => p,
+    };
+    let (total, depth) = match stix_reads(r)? {
+        Some(x) => x,
+        None => return Ok(None),
+    };
+    let used = r.info_u64("STIX_ONE_MIN_READS").unwrap_or(1);
+    let depth = depth.unwrap_or_default();
+    if depth.is_empty() && r.info_u64("STIX_ONE").unwrap_or(0) > 0 {
+        return Err(format!("{}: a STIX set with a people table needs STIX_SAMPLE_DEPTH (stix -v)", r.id()));
+    }
+    if min_reads < used {
+        return Err(format!("{}: min_reads {} is below STIX's own limit {}", r.id(), min_reads, used));
+    }
+    if total as usize != people.of.len() {
+        return Err(format!("{}: {} STIX samples, but the people table lists {}", r.id(), total, people.of.len()));
+    }
+    let mut with: HashSet<&String> = HashSet::new();
+    for (sample, reads) in &depth {
+        match people.of.get(sample) {
+            None => return Err(format!("{}: STIX sample {} is not in the people table", r.id(), sample)),
+            Some(Some(person)) if *reads >= min_reads => {
+                with.insert(person);
+            }
+            _ => {}
+        }
+    }
+    Ok(Some((people.counted, with.len() as u64)))
+}
+
+fn read_sets(path: &str) -> Res<Vec<StixSet>> {
+    let mut t = Tsv::open(path)?;
+    let ix: Vec<usize> = ["set", "role", "min_reads", "types", "people", "vcf"]
+        .iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
+    let mut sets: Vec<StixSet> = Vec::new();
+    while let Some(row) = t.row()? {
+        let f = |i: usize| field(&row, ix[i]).to_string();
+        let (name, role) = (f(0), f(1));
+        if sets.iter().any(|x| x.name == name) || name.is_empty() || name.contains(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            return Err(format!("{}: STIX set name '{}' is empty, repeated or has other characters than letters, digits and _", path, name));
+        }
+        if role != "filter" && role != "report" {
+            return Err(format!("{}: role of {} must be filter or report, not '{}'", path, name, role));
+        }
+        let min_reads: u64 = f(2).parse().map_err(|_| format!("{}: min_reads of {} is not a number", path, name))?;
+        let types: HashSet<String> = f(3).split(',').map(|x| x.trim().to_string()).collect();
+        let people = people_of(&f(4))?;
+        let mut v = Vcf::open(&f(5))?;
+        let mut set = StixSet { name, drops: role == "filter", min_reads, counts: HashMap::new(), other_types: 0 };
+        while let Some(line) = v.next_line()? {
+            let r = Rec::parse(&line)?;
+            if !types.contains(r.sv_type().as_str()) {
+                set.other_types += 1;
+                continue;
+            }
+            if let Some(c) = people_counts(&r, min_reads, &people)? {
+                set.counts.insert(r.id(), c);
+            }
+        }
+        sets.push(set);
+    }
+    Ok(sets)
+}
+
 pub fn run(a: Args) -> Res<()> {
     let keep: Option<HashSet<String>> = match &a.keep_ids { Some(p) => Some(read_ids(p)?), None => None };
     let families = Ped::read(&a.ped)?.families.len() as u64;
@@ -152,10 +293,15 @@ pub fn run(a: Args) -> Res<()> {
             }
         }
     }
+    let sets: Vec<StixSet> = match &a.stix_sets { Some(p) => read_sets(p)?, None => Vec::new() };
     let mut t = Tsv::open(&a.cohort)?;
     let (vi, fi) = (t.col("variant_id")?, t.col("families_with_record")?);
     let mut out = create(&a.out_table)?;
-    put_str(&mut out, &COLUMNS)?;
+    let set_columns: Vec<String> = sets.iter()
+        .flat_map(|s| SET_COLUMNS.iter().map(move |c| format!("stix_{}_{}", s.name, c)))
+        .collect();
+    let columns: Vec<&str> = COLUMNS.iter().copied().chain(set_columns.iter().map(String::as_str)).collect();
+    put_str(&mut out, &columns)?;
     let mut ids = create(&a.out_ids)?;
     let mut tally: HashMap<String, u64> = HashMap::new();
     let mut judged = 0u64;
@@ -178,29 +324,47 @@ pub fn run(a: Args) -> Res<()> {
         let g_max = match (g_af, g_grp) { (Some(x), Some(y)) => Some(x.max(y)), (x, y) => x.or(y) };
         let mut reasons = Vec::new();
         if g_status == "matched" && g_max.map_or(false, |x| x > a.max_population_af) {
-            reasons.push("common_in_gnomad_sv");
+            reasons.push("common_in_gnomad_sv".to_string());
         }
         if st_status == "assessed" && st_share > a.max_stix_share {
-            reasons.push("common_in_stix");
+            reasons.push("common_in_stix".to_string());
+        }
+        let mut set_values: Vec<String> = Vec::new();
+        for s in &sets {
+            match s.counts.get(&id) {
+                Some((n, k)) if *n > 0 => {
+                    let share = *k as f64 / *n as f64;
+                    set_values.extend(["assessed".to_string(), n.to_string(), k.to_string(), format!("{:.4}", share),
+                        format!("{:.4e}", upper(*k, *n, a.max_stix_share))]);
+                    if s.drops && share > a.max_stix_share {
+                        reasons.push(format!("common_in_stix_{}", s.name));
+                    }
+                }
+                _ => set_values.extend(["not_assessed".to_string(), ".".into(), ".".into(), ".".into(), ".".into()]),
+            }
         }
         if fams > a.max_cohort_families {
-            reasons.push("recurrent_in_cohort");
+            reasons.push("recurrent_in_cohort".to_string());
         }
-        let assessed: Vec<&str> = [
+        let mut assessed: Vec<String> = [
             (st_status == "assessed", "stix"),
             (g_status != "not_assessed", "gnomad_sv"),
-            (true, "cohort"),
-        ].iter().filter(|x| x.0).map(|x| x.1).collect();
+        ].iter().filter(|x| x.0).map(|x| x.1.to_string()).collect();
+        assessed.extend(sets.iter().filter(|s| s.drops && s.counts.get(&id).is_some_and(|c| c.0 > 0))
+            .map(|s| format!("stix_{}", s.name)));
+        assessed.push("cohort".to_string());
         let verdict = if reasons.is_empty() { "kept" } else { "dropped" };
         *tally.entry(if reasons.is_empty() { "kept".to_string() } else { format!("dropped:{}", reasons.join("+")) }).or_default() += 1;
         if reasons.is_empty() {
             writeln!(ids, "{}", id).map_err(|e| e.to_string())?;
         }
         let share = if st_share.is_nan() { ".".to_string() } else { format!("{:.4}", st_share) };
-        put(&mut out, &[id, st_status.into(), st_n, st_with, share, g_status,
+        let mut row = vec![id, st_status.into(), st_n, st_with, share, g_status,
             p[1].clone(), p[2].clone(), p[3].clone(), p[4].clone(), p[5].clone(),
             fams.to_string(), format!("{:.4}", fam_share), verdict.into(),
-            if reasons.is_empty() { format!("assessed_by:{}", assessed.join("+")) } else { reasons.join("+") }])?;
+            if reasons.is_empty() { format!("assessed_by:{}", assessed.join("+")) } else { reasons.join("+") }];
+        row.extend(set_values);
+        put(&mut out, &row)?;
     }
     out.flush().map_err(|e| e.to_string())?;
     ids.flush().map_err(|e| e.to_string())?;
@@ -214,6 +378,16 @@ pub fn run(a: Args) -> Res<()> {
         ("stix_min_reads".to_string(), a.stix_min_reads.to_string()),
         ("max_cohort_families".to_string(), a.max_cohort_families.to_string()),
     ];
+    for s in &sets {
+        let people = s.counts.values().next().map_or(0, |c| c.0);
+        counts.extend([
+            (format!("stix_{}_role", s.name), if s.drops { "filter" } else { "report" }.to_string()),
+            (format!("stix_{}_min_reads", s.name), s.min_reads.to_string()),
+            (format!("stix_{}_people", s.name), people.to_string()),
+            (format!("stix_{}_records_in_file", s.name), s.counts.len().to_string()),
+            (format!("stix_{}_records_of_other_types", s.name), s.other_types.to_string()),
+        ]);
+    }
     let mut v: Vec<_> = tally.into_iter().collect();
     v.sort();
     counts.extend(v.into_iter().map(|(k, n)| (k, n.to_string())));
@@ -247,5 +421,52 @@ mod tests {
         assert!(stix_counts(&r, 2).is_err());
         let not = "chr1\t100\tSV1\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=900";
         assert_eq!(stix_counts(&Rec::parse(not).unwrap(), 1).unwrap(), None);
+    }
+
+    #[test]
+    fn a_person_with_two_samples_counts_once_and_uncounted_people_do_not() {
+        // P1 has two samples, P3 (sample C) is a relative that does not count
+        let table = |rows: &[(&str, &str, bool)]| {
+            People::new(rows.iter().map(|x| (x.0.to_string(), x.1.to_string(), x.2)).collect())
+        };
+        let people = Some(table(&[("A", "P1", true), ("A2", "P1", true), ("B", "P2", true), ("C", "P3", false)]).unwrap());
+        let l = rec("STIX_ZERO=0;STIX_ONE=4;STIX_SAMPLE_DEPTH=A|6,A2|9,C|8,B|2");
+        let r = Rec::parse(&l).unwrap();
+        // samples A and A2 both have evidence: one person
+        assert_eq!(people_counts(&r, 5, &people).unwrap(), Some((2, 1)));
+        assert_eq!(people_counts(&r, 2, &people).unwrap(), Some((2, 2)));
+        // no evidence at all
+        let none = rec("STIX_ZERO=4;STIX_ONE=0");
+        assert_eq!(people_counts(&Rec::parse(&none).unwrap(), 5, &people).unwrap(), Some((2, 0)));
+        // the wrong table: another number of samples, or a sample it lacks
+        let few = rec("STIX_ZERO=1;STIX_ONE=0");
+        assert!(people_counts(&Rec::parse(&few).unwrap(), 5, &people).is_err());
+        let other = rec("STIX_ZERO=3;STIX_ONE=1;STIX_SAMPLE_DEPTH=Z|9");
+        assert!(people_counts(&Rec::parse(&other).unwrap(), 5, &people).is_err());
+        // a sample listed twice
+        assert!(table(&[("A", "P1", true), ("A", "P2", true)]).is_err());
+        // without a table every sample is its own person
+        assert_eq!(people_counts(&r, 5, &None).unwrap(), Some((4, 3)));
+    }
+
+    #[test]
+    fn stix_sets_are_read_and_checked() {
+        let dir = std::env::temp_dir().join(format!("stix_sets_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |n: &str| dir.join(n).display().to_string();
+        std::fs::write(at("long.vcf"), format!("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n{}\n{}\n",
+            rec("STIX_ZERO=1;STIX_ONE=1;STIX_SAMPLE_DEPTH=A|7"),
+            rec("STIX_ZERO=2;STIX_ONE=0").replace("SVTYPE=DEL", "SVTYPE=INS"))).unwrap();
+        std::fs::write(at("people.tsv"), "sample\tperson\tcounted\nA\tP1\tyes\nB\tP2\tno\n").unwrap();
+        let head = "set\trole\tmin_reads\ttypes\tpeople\tvcf\n";
+        std::fs::write(at("sets.tsv"), format!("{}long\treport\t5\tDEL,DUP\t{}\t{}\n", head, at("people.tsv"), at("long.vcf"))).unwrap();
+        let sets = read_sets(&at("sets.tsv")).unwrap();
+        assert_eq!((sets[0].name.as_str(), sets[0].drops, sets[0].other_types), ("long", false, 1));
+        assert_eq!(sets[0].counts.get("SV1"), Some(&(1, 1)));
+        for bad in ["long\tkeep\t5\tDEL\t.\tx", "lo-ng\tfilter\t5\tDEL\t.\tx", "long\tfilter\tmany\tDEL\t.\tx"] {
+            std::fs::write(at("bad.tsv"), format!("{}{}\n", head, bad)).unwrap();
+            assert!(read_sets(&at("bad.tsv")).is_err(), "{}", bad);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

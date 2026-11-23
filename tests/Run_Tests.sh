@@ -215,6 +215,55 @@ PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
     --stix_database "$tmp/cohort/stix_samples.ped.db" --judge_memory '1 GB' \
     --stix_jobs 2 --stix_memory '1 GB'
 python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-stix-reads "$tmp/out"
+# a long-read sample set in two parts beside the stand-in STIX: the parts
+# are joined, a person with two samples counts once, the set only reports
+PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
+    --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
+    --nirvana_json "$tmp/cohort/Made_Up_SV.json.gz" \
+    --annotation "$tmp/cohort/Made_Up.gtf" \
+    --population_table "$tmp/cohort/Made_Up_Population.tsv" \
+    --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
+    --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --stix_index "$tmp/cohort/stix_index" \
+    --stix_database "$tmp/cohort/stix_samples.ped.db" \
+    --stix_sets "$tmp/cohort/stix_sets.tsv" --stix_copy_index_to "$tmp" \
+    --judge_memory '1 GB' --stix_jobs 2 --stix_memory '1 GB'
+python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-stix-sets "$tmp/out"
+# the private copy of the read-only part is gone
+if ls -d "$tmp"/stix_index_copy_* > /dev/null 2>&1; then
+    echo "a private copy of a STIX index was left behind" >&2
+    exit 1
+fi
+# a people table that lacks one sample of the set stops the step
+grep -v '^Q.lr' "$tmp/cohort/long_people.tsv" > "$tmp/cohort/long_people_short.tsv"
+sed "s#$tmp/cohort/long_people.tsv#$tmp/cohort/long_people_short.tsv#" \
+    "$tmp/cohort/stix_sets.tsv" > "$tmp/cohort/stix_sets_short.tsv"
+if PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
+    --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
+    --nirvana_json "$tmp/cohort/Made_Up_SV.json.gz" \
+    --annotation "$tmp/cohort/Made_Up.gtf" \
+    --population_table "$tmp/cohort/Made_Up_Population.tsv" \
+    --stix_sets "$tmp/cohort/stix_sets_short.tsv" \
+    --stix_copy_index_to "$tmp" --judge_memory '1 GB' --stix_jobs 2 \
+    --stix_memory '1 GB' > "$tmp/cohort/short_people.txt" 2>&1; then
+    echo "the frequency step accepted a people table that lacks a sample" >&2
+    exit 1
+fi
+grep -q "the people table lists 99" "$tmp/cohort/short_people.txt"
+# a sets table that lists a part twice is refused
+{ cat "$tmp/cohort/stix_sets.tsv"; tail -n 1 "$tmp/cohort/stix_sets.tsv"; } \
+    > "$tmp/cohort/stix_sets_twice.tsv"
+if PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
+    --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
+    --nirvana_json "$tmp/cohort/Made_Up_SV.json.gz" \
+    --annotation "$tmp/cohort/Made_Up.gtf" \
+    --population_table "$tmp/cohort/Made_Up_Population.tsv" \
+    --stix_sets "$tmp/cohort/stix_sets_twice.tsv" \
+    --stix_copy_index_to "$tmp" > "$tmp/cohort/twice_sets.txt" 2>&1; then
+    echo "sv_workflow accepted a sets table that lists a part twice" >&2
+    exit 1
+fi
+grep -q "listed twice" "$tmp/cohort/twice_sets.txt"
 nf --action tr_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
     --tr_vcf "$tmp/cohort/Made_Up_TR_Cohort.vcf.gz" \
     --strchive_json "$tmp/cohort/Made_Up_STRchive_Loci.json"
@@ -240,6 +289,16 @@ if command -v bcftools >/dev/null; then
         --annotsv_env "$tmp/annotsv/annotsv_env" --annotsv_memory '1 GB' \
         --judge_memory '1 GB'
     python3 -B "$repo/tests/test_cohort_workflows.py" --check-cnv "$tmp/out"
+    # with the long-read sample set: columns added, the classes the same
+    PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action cnv_workflow \
+        --ped "$tmp/cohort/Made_Up_Cohort.ped" \
+        --cnv_vcf "$tmp/cohort/Made_Up_CNV_*.vcf.gz" \
+        --annotation "$tmp/cohort/Made_Up.gtf" \
+        --annotsv_env "$tmp/annotsv/annotsv_env" --annotsv_memory '1 GB' \
+        --stix_sets "$tmp/cohort/stix_sets.tsv" --stix_copy_index_to "$tmp" \
+        --judge_memory '1 GB' --stix_jobs 2 --stix_memory '1 GB'
+    python3 -B "$repo/tests/test_cohort_workflows.py" --check-cnv "$tmp/out"
+    python3 -B "$repo/tests/test_cohort_workflows.py" --check-cnv-stix-sets "$tmp/out"
     PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action stix_check \
         --stix_truth_vcf "$tmp/cohort/stix_truth.vcf" \
         --stix_samples "$tmp/cohort/stix_truth_samples.tsv" \

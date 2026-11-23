@@ -24,6 +24,7 @@ mod priva_cache;
 mod sites;
 mod spans;
 mod stix_check;
+mod stix_merge;
 mod stix_run;
 mod sv;
 mod tables;
@@ -86,6 +87,8 @@ enum Cmd {
     AnnotsvCollect(annotsv::CollectArgs),
     /// STIX on a sites VCF, several processes at once
     StixRun(stix_run::Args),
+    /// One STIX VCF from the STIX VCFs of the parts of a sample set
+    StixMerge(stix_merge::Args),
     /// Sites-only VCF of kept records, for STIX or AnnotSV
     Sites(sites::Args),
     /// Criteria and class of SV records by PriVA's rules
@@ -122,6 +125,7 @@ fn main() {
         Cmd::AnnotsvInput(a) => annotsv::input(a),
         Cmd::AnnotsvCollect(a) => annotsv::collect(a),
         Cmd::StixRun(a) => stix_run::run(a),
+        Cmd::StixMerge(a) => stix_merge::run(a),
         Cmd::Sites(a) => sites::run(a),
         Cmd::SvClass(a) => sv::run(a),
         Cmd::CnvClass(a) => cnv::run(a),

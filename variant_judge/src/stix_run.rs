@@ -20,6 +20,12 @@
 //!      sites it could query) are left out, as STIX leaves them out; the
 //!      frequency step reads both as not assessed.
 //!
+//! STIX opens its GIGGLE index for writing even when it only queries it,
+//! so an index the user may only read cannot be queried in place (HGSC,
+//! 2026-11-23: "Permission denied" on cache.0.idx). --copy-index-to makes a
+//! private writable copy of the index folder there first and removes it
+//! after. The evidence files are only read and stay where they are.
+//!
 //! STIX prints one line per query, with coordinates, to its error stream.
 //! Those lines are kept out of the task log; on a failure only the other
 //! lines of that part are shown.
@@ -48,6 +54,14 @@ pub struct Args {
     /// The index's evidence files (beds/)
     #[arg(long)]
     pub beds: String,
+    /// Name of the evidence folder the index recorded (its evidence files
+    /// are opened as NAME/<file> from the folder STIX runs in)
+    #[arg(long, default_value = "beds")]
+    pub beds_name: String,
+    /// Copy the index to a private folder in this folder, query the copy
+    /// and remove it (for an index that may only be read)
+    #[arg(long)]
+    pub copy_index_to: Option<String>,
     /// STIX sample database
     #[arg(long)]
     pub database: String,
@@ -132,15 +146,27 @@ fn stix_command(a: &Args, part: &Path, run_dir: &Path) -> Command {
         let mut binds: Vec<String> = a.bind.split(',').filter(|b| !b.is_empty()).map(String::from).collect();
         // STIX reads the parts and the index from run_dir; add it unless a
         // listed host folder already holds it
-        let held = |b: &String| fs::canonicalize(b).is_ok_and(|b| run_dir.starts_with(b));
-        if !binds.iter().any(held) {
-            binds.push(run_dir.display().to_string());
+        let held = |d: &Path, binds: &[String]| {
+            binds.iter().any(|b| fs::canonicalize(b).is_ok_and(|b| d.starts_with(b)))
+        };
+        let mut needed: Vec<PathBuf> = vec![run_dir.to_path_buf()];
+        if let Some(dir) = &a.copy_index_to {
+            needed.push(fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir)));
+        }
+        for d in &needed {
+            if !held(d, &binds) {
+                binds.push(d.display().to_string());
+            }
         }
         words.extend(["apptainer", "exec", "-B"].map(String::from));
         words.extend([binds.join(","), image.clone()]);
     }
     let database = Path::new(&a.database).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    words.extend(["stix", "-i", "stix_index", "-d"].map(String::from));
+    let index = match &a.copy_index_to {
+        Some(_) => a.index.clone(),
+        None => "stix_index".to_string(),
+    };
+    words.extend(["stix".to_string(), "-i".into(), index, "-d".into()]);
     words.extend([database, "-s".into(), a.slop.to_string(), "-v".into(), a.sample_column.clone(), "-f".into(),
         part.display().to_string()]);
     let mut c = Command::new(&words[0]);
@@ -239,16 +265,87 @@ pub fn run(a: Args) -> Res<()> {
     let here = std::env::current_dir().and_then(fs::canonicalize).map_err(|e| e.to_string())?;
     // the index records its evidence files as beds/<Sample>.bed.gz, relative
     // to the folder STIX runs in
-    for (name, path) in [("stix_index", &a.index), ("beds", &a.beds)] {
+    let mut a = a;
+    for (name, path) in [("stix_index", &a.index), (a.beds_name.as_str(), &a.beds)] {
         if fs::canonicalize(path).ok() != fs::canonicalize(here.join(name)).ok() {
             return Err(format!("{} must be ./{}", path, name));
         }
+    }
+    if first.is_empty() && a.copy_index_to.is_some() {
+        // nothing to ask (a file of breakends only): the index is not copied
+        return write_without_sites(&header, &a.out, a.counts.as_deref());
+    }
+    let copy = match &a.copy_index_to {
+        Some(dir) => Some(copy_index(Path::new(&a.index), Path::new(dir))?),
+        None => None,
+    };
+    if let Some(c) = &copy {
+        a.index = c.0.display().to_string();
     }
     let parts = here.join(format!("stix_parts_{}", std::process::id()));
     fs::create_dir(&parts).map_err(|e| format!("{}: {}", parts.display(), e))?;
     let outcome = query(&a, &header, &records, &first, &site_of, jobs, &here, &parts);
     let _ = fs::remove_dir_all(&parts);
     outcome
+}
+
+/// The output of a sites VCF without records: its header and zero counts.
+fn write_without_sites(header: &[String], out: &str, counts: Option<&str>) -> Res<()> {
+    let mut w = create(out)?;
+    for h in header {
+        writeln!(w, "{}", h).map_err(|e| e.to_string())?;
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    match counts {
+        Some(path) => write_counts(path, 0, 0, 0, 0, 0, 0, 0),
+        None => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_counts(path: &str, read: usize, distinct: usize, processes: usize, queried: usize, retried: usize,
+    failed: usize, written: usize) -> Res<()> {
+    let rows = [("records_read", read), ("distinct_sites", distinct), ("stix_processes", processes),
+        ("distinct_sites_queried", queried), ("parts_retried_site_by_site", retried),
+        ("distinct_sites_stix_failed_on", failed), ("records_written", written),
+        ("records_skipped_by_stix", read - written)];
+    crate::io::write_counts(path, &rows.map(|(k, v)| (k.to_string(), v.to_string())))
+}
+
+/// A private copy of an index folder; removed when it goes out of use. (A
+/// killed process cannot remove it: the Nextflow task gives a folder of its
+/// own, which it removes itself.)
+struct IndexCopy(PathBuf);
+
+impl Drop for IndexCopy {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A writable copy of an index folder (its files only) in a new folder in
+/// dir.
+fn copy_index(index: &Path, dir: &Path) -> Res<IndexCopy> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let copy = IndexCopy(dir.join(format!("stix_index_copy_{}_{}", std::process::id(), now)));
+    fs::create_dir(&copy.0).map_err(|e| format!("{}: {}", copy.0.display(), e))?;
+    for entry in fs::read_dir(index).map_err(|e| format!("{}: {}", index.display(), e))? {
+        let from = entry.map_err(|e| format!("{}: {}", index.display(), e))?.path();
+        if !from.is_file() {
+            return Err(format!("{} is not a file", from.display()));
+        }
+        let name = from.file_name().ok_or("an index file without a name")?;
+        let target = copy.0.join(name);
+        fs::copy(&from, &target).map_err(|e| format!("{}: {}", from.display(), e))?;
+        let mut rights = fs::metadata(&target).map_err(|e| e.to_string())?.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            rights.set_mode(rights.mode() | 0o200);
+        }
+        fs::set_permissions(&target, rights).map_err(|e| format!("{}: {}", target.display(), e))?;
+    }
+    Ok(copy)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,11 +410,7 @@ fn query(a: &Args, header: &[String], records: &[Vec<String>], first: &[usize], 
     }
     w.flush().map_err(|e| e.to_string())?;
     if let Some(path) = &a.counts {
-        let rows = [("records_read", records.len()), ("distinct_sites", first.len()), ("stix_processes", jobs),
-            ("distinct_sites_queried", results.len()), ("parts_retried_site_by_site", retried),
-            ("distinct_sites_stix_failed_on", failed.len()), ("records_written", written),
-            ("records_skipped_by_stix", records.len() - written)];
-        crate::io::write_counts(path, &rows.map(|(k, v)| (k.to_string(), v.to_string())))?;
+        write_counts(path, records.len(), first.len(), jobs, results.len(), retried, failed.len(), written)?;
     }
     Ok(())
 }
@@ -328,6 +421,47 @@ mod tests {
 
     fn record(text: &str) -> Vec<String> {
         text.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn a_read_only_index_is_copied_writable_and_only_files_are_allowed() {
+        let base = std::env::temp_dir().join(format!("stix_copy_test_{}", std::process::id()));
+        let (index, dir) = (base.join("index"), base.join("local"));
+        fs::create_dir_all(&index).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(index.join("cache.0.idx"), "x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(index.join("cache.0.idx"), fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let copy = copy_index(&index, &dir).unwrap();
+        assert_eq!(fs::read(copy.0.join("cache.0.idx")).unwrap(), b"x");
+        assert!(!fs::metadata(copy.0.join("cache.0.idx")).unwrap().permissions().readonly());
+        // a second copy at the same time has its own folder
+        let other = copy_index(&index, &dir).unwrap();
+        assert_ne!(copy.0, other.0);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        drop(other);
+        fs::create_dir(index.join("folder")).unwrap();
+        assert!(copy_index(&index, &dir).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        drop(copy);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_file_without_sites_gives_its_header_and_zero_counts() {
+        let dir = std::env::temp_dir().join(format!("stix_empty_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (out, counts) = (dir.join("out.vcf").display().to_string(), dir.join("counts.tsv").display().to_string());
+        let header = ["##fileformat=VCFv4.2".to_string(), "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO".to_string()];
+        write_without_sites(&header, &out, Some(&counts)).unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap().lines().count(), 2);
+        let c = fs::read_to_string(&counts).unwrap();
+        assert!(c.contains("records_read\t0") && c.contains("records_skipped_by_stix\t0"), "{}", c);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

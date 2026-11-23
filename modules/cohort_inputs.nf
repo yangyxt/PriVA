@@ -1,7 +1,8 @@
-// Cohort inputs of the CNV and TR workflows, with bcftools: the
-// per-chromosome CNV files joined into one cohort VCF, the per-person
-// repeat VCFs merged into one cohort VCF; and the STRchive loci file
-// written as a table (Python standard library only).
+// Cohort inputs of the CNV and TR workflows: the per-chromosome CNV files
+// joined into one cohort VCF (bcftools), and the STRchive loci file and
+// PriVA's condition cache written as tables (variant_judge). The cohort
+// repeat VCF is merged before this pipeline (user, 23 November 2026: "the
+// per-person repeat file merge should not happen inside the annotation").
 
 process CNV_CONCAT {
     tag "${stem}"
@@ -22,40 +23,6 @@ process CNV_CONCAT {
     printf 'count\\tvalue\\nparts\\t%s\\nrecords\\t%s\\n' \\
         "\$(wc -l < parts.txt)" \\
         "\$(bcftools view -H "${stem}.vcf.gz" | wc -l)" > "${stem}_Concat_Counts.tsv"
-    """
-}
-
-process TR_MERGE {
-    tag "${stem}"
-    publishDir params.outdir, mode: 'copy'
-
-    input:
-    path people, stageAs: 'people/*'
-    val stem
-    tuple val(check_stem), path(check)
-
-    output:
-    tuple val(stem), path("${stem}.vcf.gz"), emit: vcf
-    path "${stem}_Merge_Counts.tsv", emit: counts
-
-    script:
-    """
-    : > list.txt
-    mkdir -p bgzf
-    for f in people/*.vcf.gz; do
-        b="bgzf/\$(basename "\$f")"
-        # FILTER is the default verdict: a locus a person's call failed
-        # becomes a missing genotype for that person after the merge
-        bcftools view -f PASS,. -Oz -o "\$b" "\$f"
-        bcftools index -t "\$b"
-        echo "\$b" >> list.txt
-    done
-    # -m all: one record per locus, whatever repeat alleles each person has
-    bcftools merge -m all --file-list list.txt -Oz -o "${stem}.vcf.gz"
-    printf 'count\\tvalue\\npeople_files\\t%s\\nloci\\t%s\\nsamples\\t%s\\n' \\
-        "\$(wc -l < list.txt)" \\
-        "\$(bcftools view -H "${stem}.vcf.gz" | wc -l)" \\
-        "\$(bcftools query -l "${stem}.vcf.gz" | wc -l)" > "${stem}_Merge_Counts.tsv"
     """
 }
 

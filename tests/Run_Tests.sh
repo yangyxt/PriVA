@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the unit tests, then the actions and the cohort workflows
-# (sv_workflow; cnv_workflow and tr_workflow where bcftools is on PATH)
+# (sv_workflow and tr_workflow; cnv_workflow where bcftools is on PATH)
 # through Nextflow on
 # the made-up inputs. Needs nextflow, python3 (with pyBigWig; it only makes
 # the made-up inputs and checks the outputs), and history_matcher and
@@ -174,6 +174,17 @@ nf --action keep_rows --keep_rows_table "$tmp/cohort/Made_Up_Criteria.tsv" \
     --keep_rows_ids "$tmp/out/Made_Up_SV_Frequency_Kept_IDs.txt" \
     --judge_memory '1 GB'
 test "$(tail -n +2 "$tmp/out/Made_Up_Criteria_Kept.tsv" | cut -f1 | sort | tr '\n' ' ')" = "SV1 SV8 "
+# the same from a gzip table; an empty ID list keeps the header line only
+gzip -c "$tmp/cohort/Made_Up_Criteria.tsv" > "$tmp/cohort/Made_Up_Criteria_Gz.tsv.gz"
+nf --action keep_rows --keep_rows_table "$tmp/cohort/Made_Up_Criteria_Gz.tsv.gz" \
+    --keep_rows_ids "$tmp/out/Made_Up_SV_Frequency_Kept_IDs.txt" \
+    --judge_memory '1 GB'
+cmp "$tmp/out/Made_Up_Criteria_Kept.tsv" "$tmp/out/Made_Up_Criteria_Gz_Kept.tsv"
+cp "$tmp/cohort/Made_Up_Criteria.tsv" "$tmp/cohort/Made_Up_Criteria_None.tsv"
+: > "$tmp/cohort/no_ids.txt"
+nf --action keep_rows --keep_rows_table "$tmp/cohort/Made_Up_Criteria_None.tsv" \
+    --keep_rows_ids "$tmp/cohort/no_ids.txt" --judge_memory '1 GB'
+cmp <(head -1 "$tmp/cohort/Made_Up_Criteria.tsv") "$tmp/out/Made_Up_Criteria_None_Kept.tsv"
 nf --action sv_class --sv_class_stem Made_Up_SV_Again \
     --family_evidence "$tmp/out/Made_Up_SV_Family_Evidence.tsv.gz" \
     --frequency_table "$tmp/out/Made_Up_SV_Frequency.tsv.gz" \
@@ -204,6 +215,24 @@ PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
     --stix_database "$tmp/cohort/stix_samples.ped.db" --judge_memory '1 GB' \
     --stix_jobs 2 --stix_memory '1 GB'
 python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-stix-reads "$tmp/out"
+nf --action tr_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
+    --tr_vcf "$tmp/cohort/Made_Up_TR_Cohort.vcf.gz" \
+    --strchive_json "$tmp/cohort/Made_Up_STRchive_Loci.json"
+python3 -B "$repo/tests/test_cohort_workflows.py" --check-tr "$tmp/out"
+# a merged repeat VCF with two records for one locus is refused
+gzip -dc "$tmp/cohort/Made_Up_TR_Cohort.vcf.gz" > "$tmp/cohort/Made_Up_TR_Once.vcf"
+{ cat "$tmp/cohort/Made_Up_TR_Once.vcf"
+  grep -m 1 -v '^#' "$tmp/cohort/Made_Up_TR_Once.vcf"
+} > "$tmp/cohort/Made_Up_TR_Twice.vcf"
+if variant_judge tr-class --vcf "$tmp/cohort/Made_Up_TR_Twice.vcf" \
+    --ped "$tmp/cohort/Made_Up_Cohort.ped" \
+    --strchive "$tmp/out/STRchive_Loci.tsv" --out "$tmp/cohort/twice_class.tsv" \
+    --out-loci "$tmp/cohort/twice_loci.tsv" \
+    --counts "$tmp/cohort/twice_counts.tsv" 2> "$tmp/cohort/twice_error.txt"; then
+    echo "tr-class accepted two records for one locus" >&2
+    exit 1
+fi
+grep -q "one record per locus" "$tmp/cohort/twice_error.txt"
 if command -v bcftools >/dev/null; then
     nf --action cnv_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
         --cnv_vcf "$tmp/cohort/Made_Up_CNV_*.vcf.gz" \
@@ -211,10 +240,6 @@ if command -v bcftools >/dev/null; then
         --annotsv_env "$tmp/annotsv/annotsv_env" --annotsv_memory '1 GB' \
         --judge_memory '1 GB'
     python3 -B "$repo/tests/test_cohort_workflows.py" --check-cnv "$tmp/out"
-    nf --action tr_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
-        --tr_vcf "$tmp/cohort/Made_Up_TR_*.repeats.vcf.gz" \
-        --strchive_json "$tmp/cohort/Made_Up_STRchive_Loci.json"
-    python3 -B "$repo/tests/test_cohort_workflows.py" --check-tr "$tmp/out"
     PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action stix_check \
         --stix_truth_vcf "$tmp/cohort/stix_truth.vcf" \
         --stix_samples "$tmp/cohort/stix_truth_samples.tsv" \
@@ -223,5 +248,5 @@ if command -v bcftools >/dev/null; then
         --stix_jobs 2 --stix_memory '1 GB'
     python3 -B "$repo/tests/test_cohort_workflows.py" --check-stix-truth "$tmp/out"
 else
-    echo "note: bcftools not on PATH, cnv_workflow, tr_workflow and stix_check tests skipped"
+    echo "note: bcftools not on PATH, cnv_workflow and stix_check tests skipped"
 fi

@@ -12,17 +12,15 @@ process CHECK_SAMPLES {
     publishDir params.outdir, mode: 'copy'
 
     input:
-    tuple val(stem), path(vcfs, stageAs: 'vcf/*')
+    tuple val(stem), path(vcf)
     path ped
-    val per_person
 
     output:
     tuple val(stem), path("${stem}_Sample_Check.tsv"), emit: report
 
     script:
-    def union = per_person ? '--union' : ''
     """
-    variant_judge check-samples --ped "${ped}" --vcf vcf/* ${union} \\
+    variant_judge check-samples --ped "${ped}" --vcf "${vcf}" \\
         --out "${stem}_Sample_Check.tsv"
     """
 }
@@ -236,7 +234,13 @@ process TR_CLASSIFY {
 
 process KEEP_ROWS {
     // the rows of a header-led table (plain or gzip) whose column
-    // params.keep_rows_column holds one of the listed IDs, with awk
+    // params.keep_rows_column holds one of the listed IDs, in the table's
+    // order, with mawk (user, 23 November 2026: "use mawk, instead of
+    // awk"). Each line is cut only up to the ID column: on 799,119 rows of
+    // 38 columns mawk takes 1.0 s this way, GNU awk splitting every column
+    // 2.6 s (HGSC job 1561513). The ID list is read before the table, so an
+    // empty list keeps the header only; mawk 1.3.4 for macOS aborts on
+    // FILENAME == ARGV[1], the usual test for the first file.
     tag "${table.simpleName}"
     publishDir params.outdir, mode: 'copy'
     memory params.judge_memory
@@ -252,14 +256,39 @@ process KEEP_ROWS {
 
     script:
     """
-    gzip -dcf "${table}" | awk -F'\\t' -v col="${column}" '
-        NR == FNR { keep[\$1]; next }
-        FNR == 1 {
-            for (i = 1; i <= NF; i++) if (\$i == col) c = i
-            if (!c) { print "no column " col > "/dev/stderr"; exit 2 }
-            print; next
-        }
-        (\$c in keep)' "${ids}" - > "${table.simpleName}_Kept.tsv"
+    keep_rows() {
+        mawk -v ids="${ids}" -v col="${column}" '
+            BEGIN {
+                FS = "\\n"
+                while ((got = (getline id < ids)) > 0) {
+                    n = index(id, "\\t")
+                    keep[n ? substr(id, 1, n - 1) : id]
+                }
+                if (got < 0) { print "cannot read " ids > "/dev/stderr"; exit 2 }
+            }
+            FNR == 1 {
+                n = split(\$0, name, "\\t")
+                for (i = 1; i <= n; i++) if (name[i] == col) c = i
+                if (!c) { print "no column " col > "/dev/stderr"; exit 2 }
+                print; next
+            }
+            {
+                id = \$0
+                for (i = 1; i < c; i++) {
+                    n = index(id, "\\t")
+                    if (!n) { id = ""; break }
+                    id = substr(id, n + 1)
+                }
+                n = index(id, "\\t")
+                if (n) id = substr(id, 1, n - 1)
+                if (id in keep) print
+            }' "\$1"
+    }
+    if [[ "${table}" == *.gz ]]; then
+        gzip -dc "${table}" | keep_rows -
+    else
+        keep_rows "${table}"
+    fi > "${table.simpleName}_Kept.tsv"
     """
 }
 

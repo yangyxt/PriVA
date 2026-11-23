@@ -1,4 +1,5 @@
-//! TR records (DRAGEN repeat genotyper, 77 disease loci): each allele's
+//! TR records (DRAGEN repeat genotyper, 77 disease loci) of one merged cohort
+//! repeat VCF, merged before this pipeline: each allele's
 //! repeat count (FORMAT/REPCN) against the STRchive ranges of its locus
 //! (benign_max, intermediate_min..intermediate_max, pathogenic_min), and
 //! the genotype under the locus' inheritance: dominant (AD, XD) needs one
@@ -8,6 +9,11 @@
 //! cannot classify a locus whose pathogenic motif differs from its
 //! reference motif (for example RFC1), nor one whose DRAGEN repeat unit
 //! is not as long as STRchive's motif: such loci are not assessed.
+//! FILTER is the default verdict (user, 2026-10-29): a person's failed call
+//! must be missing in the merged file, or is read as missing from FORMAT
+//! TP_FILTER, else FT. The record's FILTER is not read: in a merged file it
+//! joins the filters of every person. Each locus must have one record: a file
+//! with two records for a locus stops the run.
 //! Class, per family with an affected member outside the normal range:
 //!   Pathogenic              the proband's genotype is in the pathogenic
 //!                           range and no unaffected member has it
@@ -19,12 +25,12 @@ use crate::io::{create, field, put, put_str, write_counts, Res, Tsv};
 use crate::ped::Ped;
 use crate::vcf::{Rec, Vcf};
 use clap::Args as ClapArgs;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 #[derive(ClapArgs)]
 pub struct Args {
-    /// Cohort TR VCF (bcftools merge of the per-person repeat VCFs)
+    /// Merged cohort repeat VCF
     #[arg(long)]
     pub vcf: String,
     #[arg(long)]
@@ -211,10 +217,14 @@ pub fn run(a: Args) -> Res<()> {
         "people_intermediate", "people_called"])?;
     let mut tally: HashMap<String, u64> = HashMap::new();
     let (mut read, mut matched) = (0u64, 0u64);
+    let mut seen: HashSet<(String, u64, String)> = HashSet::new();
     while let Some(line) = vcf.next_line()? {
         let r = Rec::parse(&line)?;
         read += 1;
         let repid = r.info("REPID").unwrap_or("").to_string();
+        if !seen.insert((r.chrom().to_string(), r.pos(), repid.clone())) {
+            return Err(format!("record {} of the repeat VCF: its locus has an earlier record; merge the people into one record per locus (bcftools merge -m all)", read));
+        }
         let lid = if r.raw_id() == "." || r.raw_id().is_empty() { repid.clone() } else { r.raw_id().to_string() };
         let Some(l) = find_locus(&loci, r.chrom(), r.pos(), r.end(), &repid) else {
             *tally.entry("loci_without_strchive_match".into()).or_default() += 1;
@@ -233,7 +243,16 @@ pub fn run(a: Args) -> Res<()> {
             continue;
         }
         let ri = r.format_index("REPCN");
+        let fti = r.format_index("TP_FILTER").or_else(|| r.format_index("FT"));
+        let failed = |i: usize| fti.and_then(|k| r.sample_value(i, k)).is_some_and(|v| !matches!(v, "" | "." | "PASS"));
+        let n_failed = (0..vcf.samples.len()).filter(|i| failed(*i)).count() as u64;
+        if n_failed > 0 {
+            *tally.entry("calls_failed_their_filter_read_as_missing".into()).or_default() += n_failed;
+        }
         let counts_of = |i: usize| -> Vec<u32> {
+            if failed(i) {
+                return Vec::new();
+            }
             ri.and_then(|k| r.sample_value(i, k))
                 .map(|v| v.split(|c| c == '/' || c == '|').filter_map(|x| x.parse().ok()).collect())
                 .unwrap_or_default()

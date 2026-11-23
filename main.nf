@@ -36,7 +36,6 @@ include { TR_CLASSIFY } from './modules/cohort_steps'
 include { WORKFLOW_REPORT } from './modules/cohort_steps'
 include { KEEP_ROWS } from './modules/cohort_steps'
 include { CNV_CONCAT } from './modules/cohort_inputs'
-include { TR_MERGE } from './modules/cohort_inputs'
 include { STRCHIVE_TABLE } from './modules/cohort_inputs'
 include { GENE_INHERITANCE_TABLE } from './modules/cohort_inputs'
 include { STIX_ANNOTATE } from './modules/stix'
@@ -228,8 +227,7 @@ workflow {
         hist = params.history_ids
             ? file(params.history_ids, checkIfExists: true) : []
         gtf = file(need('annotation'), checkIfExists: true)
-        check = CHECK_SAMPLES(vcfs.map { s, x -> tuple(s, [x]) },
-            ped, false).report
+        check = CHECK_SAMPLES(vcfs, ped).report
         if( params.filter_a_source == 'nirvana' ) {
             // Nirvana first (user, 20 November 2026): each VCF needs
             // Nirvana's JSON of the same name (<stem>.json.gz); its
@@ -315,8 +313,7 @@ workflow {
         cat = CNV_CONCAT(channel.fromPath(need('cnv_vcf'),
             checkIfExists: true).collect(), params.cnv_stem)
         ped = file(need('ped'), checkIfExists: true)
-        check = CHECK_SAMPLES(cat.vcf.map { s, x -> tuple(s, [x]) },
-            ped, false).report
+        check = CHECK_SAMPLES(cat.vcf, ped).report
         fa = CODING_FILTER(cat.vcf.join(check),
             file(need('annotation'), checkIfExists: true), [])
         fb = PEDIGREE_FILTER(cat.vcf.join(fa.ids), ped, 'cnv')
@@ -351,19 +348,18 @@ workflow {
             coll.counts, freq.counts, cls.counts).collect(), params.cnv_stem)
     }
     else if( params.action == 'tr_workflow' ) {
-        // TR records: sample check over the per-person files, merge,
-        // STRchive ranges, class per family
-        people = channel.fromPath(need('tr_vcf'), checkIfExists: true)
-            .collect()
+        // TR records: one merged cohort repeat VCF, sample check, STRchive
+        // ranges, class per family
+        tr = file(need('tr_vcf'), checkIfExists: true)
+        stem = tr.name.replaceAll(/\.vcf(\.gz)?$/, '')
+        vcf = channel.of(tuple(stem, tr))
         ped = file(need('ped'), checkIfExists: true)
-        check = CHECK_SAMPLES(people.map { fs -> tuple(params.tr_stem, fs) },
-            ped, true).report
-        merged = TR_MERGE(people, params.tr_stem, check)
+        check = CHECK_SAMPLES(vcf, ped).report
         strchive = STRCHIVE_TABLE(file(need('strchive_json'),
             checkIfExists: true)).table
-        cls = TR_CLASSIFY(merged.vcf, ped, strchive)
-        WORKFLOW_REPORT(merged.counts.mix(cls.counts).collect(),
-            params.tr_stem)
+        cls = TR_CLASSIFY(vcf.join(check).map { s, x, _r -> tuple(s, x) },
+            ped, strchive)
+        WORKFLOW_REPORT(cls.counts.collect(), stem)
     }
     else if( params.action == 'keep_rows' ) {
         // the rows of one table whose ID column is in a list, for

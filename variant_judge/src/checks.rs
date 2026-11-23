@@ -5,7 +5,7 @@ use crate::io::{create, put_str, Res};
 use crate::ped::Ped;
 use crate::vcf::Vcf;
 use clap::Args as ClapArgs;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 
 #[derive(ClapArgs)]
@@ -16,9 +16,6 @@ pub struct Args {
     /// VCF files to check
     #[arg(long, num_args = 1.., required = true)]
     pub vcf: Vec<String>,
-    /// The files are per-person files: each person must be in exactly one
-    #[arg(long)]
-    pub union: bool,
     /// Problem table (file, person, problem); empty when all agree
     #[arg(long)]
     pub out: String,
@@ -31,7 +28,6 @@ pub fn run(a: Args) -> Res<()> {
     if people.len() != ped.persons.len() {
         problems.push((a.ped.clone(), "-".into(), "a person is listed twice in the pedigree"));
     }
-    let mut seen: HashMap<String, usize> = HashMap::new();
     for v in &a.vcf {
         let vcf = Vcf::open(v)?;
         let mut here = HashSet::new();
@@ -42,22 +38,10 @@ pub fn run(a: Args) -> Res<()> {
             if !people.contains(s.as_str()) {
                 problems.push((v.clone(), s.clone(), "sample not in the pedigree"));
             }
-            *seen.entry(s.clone()).or_default() += 1;
         }
-        if !a.union {
-            for p in &people {
-                if !here.contains(*p) {
-                    problems.push((v.clone(), p.to_string(), "pedigree person missing from the file"));
-                }
-            }
-        }
-    }
-    if a.union {
         for p in &people {
-            match seen.get(*p) {
-                None => problems.push(("all files".into(), p.to_string(), "person missing from every file")),
-                Some(n) if *n > 1 => problems.push(("all files".into(), p.to_string(), "person in more than one file")),
-                _ => {}
+            if !here.contains(*p) {
+                problems.push((v.clone(), p.to_string(), "pedigree person missing from the file"));
             }
         }
     }

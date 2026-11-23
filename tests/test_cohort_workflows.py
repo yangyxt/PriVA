@@ -3,7 +3,7 @@
 
 Three families (a trio, a quartet with an affected mother, a singleton
 affected woman), eight SV records, four CNV records over two chromosome
-files, and two repeat loci in eight per-person files. Each record is
+files, and two repeat loci in one merged cohort file. Each record is
 built to hit one rule:
 
   SV1  de novo deletion in a dominant gene, absent from gnomAD-SV:
@@ -38,7 +38,8 @@ built to hit one rule:
   CNV5 loss whose carrier has GT but no CN (as in merged files): GT
        decides, singleton, 1.00 + 5F 0, pathogenic
   HTT  40 repeats in the trio's proband (dominant): pathogenic; 30 in
-       the singleton: uncertain (intermediate)
+       the singleton: uncertain (intermediate); 44 in the quartet's
+       proband, but the call failed its own filter (FT): read as missing
   FMR1 60 repeats in the quartet's proband: between ranges, uncertain
 
 The SV records also come with a made-up Nirvana JSON (Made_Up_SV.json.gz)
@@ -118,7 +119,7 @@ CNV = [  # id, chrom, pos, alt, end, copy numbers (everyone else normal)
 ]
 TR_COUNTS = {  # person: (HTT, FMR1)
     "F1_1": ("18/40", "30/31"), "F1_2": ("17/20", "29/30"), "F1_3": ("18/19", "30"),
-    "F2_1": ("19/20", "60"), "F2_2": ("18/22", "31/32"), "F2_3": ("20/21", "29"),
+    "F2_1": ("19/44", "60"), "F2_2": ("18/22", "31/32"), "F2_3": ("20/21", "29"),
     "F2_4": ("19/22", "30/32"), "F3_1": ("20/30", "28/30"),
 }
 GTF = [
@@ -225,18 +226,21 @@ def write_fixture(d):
                         cells.append("%s:%d" % ("./." if v != normal else "0/0", v))
                 o.write("\t".join([c, str(p), i, "N", a, ".", "PASS",
                                    "SVTYPE=%s;END=%d" % (a.strip("<>"), e), "GT:CN"] + cells) + "\n")
-    for n, (htt, fmr1) in TR_COUNTS.items():
-        with gzip.open(os.path.join(d, "Made_Up_TR_%s.repeats.vcf.gz" % n), "wt") as o:
-            o.write('##fileformat=VCFv4.1\n##contig=<ID=chr4,length=190214555>\n'
-                    '##contig=<ID=chrX,length=156040895>\n'
-                    '##INFO=<ID=END,Number=1,Type=Integer,Description="End">\n'
-                    '##INFO=<ID=REPID,Number=1,Type=String,Description="Repeat id">\n'
-                    '##INFO=<ID=RU,Number=1,Type=String,Description="Repeat unit">\n'
-                    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
-                    '##FORMAT=<ID=REPCN,Number=1,Type=String,Description="Repeat counts">\n')
-            o.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t%s\n" % n)
-            o.write("chr4\t3074877\t.\tC\t.\t.\tPASS\tEND=3074940;REPID=HTT;RU=CAG\tGT:REPCN\t./.:%s\n" % htt)
-            o.write("chrX\t147912051\t.\tC\t.\t.\tPASS\tEND=147912110;REPID=FMR1;RU=CGG\tGT:REPCN\t./.:%s\n" % fmr1)
+    with gzip.open(os.path.join(d, "Made_Up_TR_Cohort.vcf.gz"), "wt") as o:
+        o.write('##fileformat=VCFv4.1\n##contig=<ID=chr4,length=190214555>\n'
+                '##contig=<ID=chrX,length=156040895>\n'
+                '##INFO=<ID=END,Number=1,Type=Integer,Description="End">\n'
+                '##INFO=<ID=REPID,Number=1,Type=String,Description="Repeat id">\n'
+                '##INFO=<ID=RU,Number=1,Type=String,Description="Repeat unit">\n'
+                '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+                '##FORMAT=<ID=REPCN,Number=1,Type=String,Description="Repeat counts">\n'
+                '##FORMAT=<ID=FT,Number=1,Type=String,Description="Call filter">\n')
+        o.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(TR_COUNTS) + "\n")
+        # the record's FILTER of a merged file joins every person's filter
+        o.write("chr4\t3074877\t.\tC\t.\t.\tLowDepth\tEND=3074940;REPID=HTT;RU=CAG\tGT:REPCN:FT\t" + "\t".join(
+            "./.:%s:%s" % (v[0], "LowDepth" if n == "F2_1" else "PASS") for n, v in TR_COUNTS.items()) + "\n")
+        o.write("chrX\t147912051\t.\tC\t.\t.\tPASS\tEND=147912110;REPID=FMR1;RU=CGG\tGT:REPCN\t" + "\t".join(
+            "./.:%s" % v[1] for v in TR_COUNTS.values()) + "\n")
     loci = [
         dict(id="HD_HTT", gene="HTT", chrom="chr4", start_hg38=3074876, stop_hg38=3074940, motif_len=3,
              benign_max=26, intermediate_min=27, intermediate_max=35, pathogenic_min=36,
@@ -426,7 +430,9 @@ def check_cnv(out):
 
 
 def check_tr(out):
-    rows = {(r["gene"], r["family"]): r for r in table(os.path.join(out, "TruPath_127_TR_Cohort_TR_Class.tsv"))}
+    rows = {(r["gene"], r["family"]): r for r in table(os.path.join(out, "Made_Up_TR_Cohort_TR_Class.tsv"))}
+    counts = {r["count"]: r["value"] for r in table(os.path.join(out, "Made_Up_TR_Cohort_TR_Class_Counts.tsv"))}
+    assert counts["calls_failed_their_filter_read_as_missing"] == "1", counts
     assert rows[("HTT", "FAM1")]["class"] == "Pathogenic", rows
     assert rows[("HTT", "FAM3")]["class"] == "Uncertain significance", rows
     assert rows[("FMR1", "FAM2")]["proband_allele_status"] == "between_ranges", rows

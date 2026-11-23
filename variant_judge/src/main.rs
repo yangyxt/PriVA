@@ -8,6 +8,7 @@ mod coding;
 mod criteria;
 mod domain_function;
 mod domains;
+mod evidence;
 mod expression;
 mod family;
 mod frequency;

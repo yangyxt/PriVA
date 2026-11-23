@@ -41,6 +41,11 @@ process NIRVANA_READER {
     path "${stem}_Nirvana_Records.tsv.gz", emit: records
     path "${stem}_Nirvana_Rows.tsv.gz", emit: rows
     path "${stem}_Nirvana_Genes.tsv", emit: genes
+    // what Nirvana's data sources say about each record: one row per
+    // record, one per record and source entry, one per distinct entry
+    path "${stem}_Nirvana_Evidence.tsv.gz", emit: evidence
+    path "${stem}_Nirvana_Evidence_Links.tsv.gz", emit: evidence_links
+    path "${stem}_Nirvana_Evidence_Entries.tsv.gz", emit: evidence_entries
     path "${stem}_Transcripts.txt", emit: transcripts
     path "${stem}_Nirvana_Reader_Counts.tsv", emit: counts
 

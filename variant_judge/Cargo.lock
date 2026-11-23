@@ -444,6 +444,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -562,7 +572,7 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "variant_judge"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bigtools",
  "clap",
@@ -570,6 +580,7 @@ dependencies = [
  "flate2",
  "regex",
  "serde",
+ "serde_ignored",
  "serde_json",
  "sha2",
 ]

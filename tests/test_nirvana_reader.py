@@ -64,16 +64,88 @@ CODING_LIST = ["ENST00000000011.1", "ENST00000000012.1",
                "ENST00000000031.2", "ENST00000000041.3",
                "ENST00000000051.1"]
 
-SAMPLES = [{"genotype": "0/1"}, {"genotype": "0/0"}]
+SAMPLES = [{"genotype": "0/1", "genotypeQuality": 50},
+           {"genotype": "0/0"}]
+
+
+def clinvar(accession, version, kind, classification, review, **more):
+    entry = {"accession": accession, "version": version,
+             "variantType": kind, "recordType": "classified",
+             "dateLastUpdated": "2026-09-01",
+             "classifications": {"germlineClassification": {
+                 "classification": classification,
+                 "reviewStatus": review,
+                 "dateLastEvaluated": "2025-01-02",
+                 "pubMedIds": ["1"],
+                 "conditions": [{"type": "Disease", "traits": [
+                     {"id": "1", "name": {"value": "Made-up disease"}},
+                     {"id": "2", "name": {"value": "Other, type 2"}}]}]}},
+             "rcvs": [{"accession": "RCV000000001"}]}
+    entry.update(more)
+    return entry
+
+
+# One gnomAD-SV site, listed by two records; and one whose values
+# differ between the two listings.
+SITE_DUP = {"variantId": "gnomAD-SV_DUP_1", "chromosome": "7",
+            "begin": 5001, "end": 9100,
+            "variantType": "tandem_duplication", "allAf": 0.02,
+            "allAn": 126000, "allAc": 2520, "allHc": 30,
+            "afrAf": 0.05, "afrAn": 33000, "afrAc": 1650, "afrHc": 25,
+            "othAf": 0, "othAn": 1500, "othAc": 0, "othHc": 0,
+            "femaleAf": 0.02, "femaleAn": 65000, "femaleAc": 1300,
+            "femaleHc": 14, "failedFilter": True}
+SITE_DEL = {"variantId": "gnomAD-SV_DEL_9", "chromosome": "7",
+            "begin": 100, "end": 20000, "variantType": "deletion",
+            "allAf": 1e-05, "allAn": 100000, "allAc": 1, "allHc": 0}
 POSITIONS = [
     # A written-out deletion with five transcript entries.
     {"chromosome": "chr7", "position": 1000, "id": "DEL_1",
      "refAllele": "ACGTACGTAC", "altAlleles": ["A"], "quality": 500,
      "filters": ["PASS"], "svLength": 9, "ciPos": [0, 5],
-     "samples": SAMPLES,
+     "cytogeneticBand": "7p22.3", "samples": SAMPLES,
      "variants": [{
          "vid": "7-1000-ACGTACGTAC-A", "chromosome": "chr7",
          "begin": 1001, "end": 1009, "variantType": "deletion",
+         "hgvsg": "NC_000007.14:g.1001_1009del",
+         "inLowComplexityRegion": True, "dbsnp": ["rs11", "rs22"],
+         "regulatoryRegions": [
+             {"id": "ENSR1", "type": "promoter",
+              "consequence": ["regulatory_region_variant"]},
+             {"id": "ENSR2", "type": "enhancer",
+              "consequence": ["regulatory_region_variant",
+                              "regulatory_region_ablation"]},
+             {"id": "ENSR3", "type": "enhancer",
+              "consequence": ["regulatory_region_variant"]}],
+         "gnomad": {"coverage": 30, "allAf": 0.001, "allAn": 152000,
+                    "allAc": 152, "allHc": 1, "afrAf": 0.002,
+                    "afrAn": 41000, "afrAc": 82, "afrHc": 1,
+                    "remainingAf": 0, "remainingAn": 2000,
+                    "remainingAc": 0, "remainingHc": 0,
+                    "maleAf": 0.001, "maleAn": 74000, "maleAc": 74,
+                    "maleHc": 0, "failedFilter": True},
+         "gnomad-exome": {"coverage": 40, "allAf": 0.0005,
+                          "allAn": 1400000, "allAc": 700, "allHc": 0},
+         "topmed": {"allAf": 0.002, "allAn": 125568, "allAc": 251,
+                    "allHc": 2, "failedFilter": True},
+         "oneKg": {"allAf": 0.01, "allAn": 5008, "allAc": 50,
+                   "eurAf": 0.02, "eurAn": 1006, "eurAc": 20,
+                   "ancestralAllele": "A"},
+         "clinvar": [
+             clinvar("VCV000000011", "2", "deletion", "Likely benign",
+                     "criteria provided, multiple submitters, "
+                     "no conflicts", isAlleleSpecific=True,
+                     refAllele="CGTACGTAC", altAllele="-"),
+             clinvar("VCV000000012", "1", "SNV", "Pathogenic",
+                     "no assertion criteria provided",
+                     refAllele="C", altAllele="T")],
+         "spliceAI": [
+             {"geneId": "ENSG00000000101", "donorLossScore0": 0.83,
+              "donorLossDistance0": -12, "acceptorGainScore0": 0.06,
+              "acceptorGainDistance0": 40},
+             {"geneId": "ENSG00000000103", "donorGainScore0": 0.1,
+              "donorGainDistance0": 7}],
+         "cosmic": [{"id": "COSV1", "numSamples": 2}],
          "transcripts": [
              tx("ENST00000000011.1",
                 terms=["frameshift_variant", "splice_region_variant"],
@@ -81,7 +153,9 @@ POSITIONS = [
                 cdsPos="150-159/1212", proteinPos="50-53/403",
                 hgvsc="ENST00000000011.1:c.150_159del",
                 hgvsp="ENSP00000000011.1:p.(Gly50fs)",
-                proteinId="ENSP00000000011.1", isCanonical=True),
+                proteinId="ENSP00000000011.1", isCanonical=True,
+                isJunctionPreserving=True, codons="aCGt/at",
+                aminoAcidConservation={"scores": [0.5, 1]}),
              tx("NM_000001.1", source="RefSeq",
                 terms=["frameshift_variant"], isManeSelect=True),
              tx("ENST00000000021.1", biotype="lncRNA",
@@ -101,11 +175,59 @@ POSITIONS = [
      "svEnd": 9000, "refAllele": "N", "altAlleles": ["<DUP:TANDEM>"],
      "quality": 30, "filters": ["MinQUAL", "MLFail"],
      "svLength": 4000, "ciPos": [-10, 10], "ciEnd": [-20, 20],
+     "cytogeneticBand": "7p22.3",
      "samples": [{"genotype": "1|1"}, {"genotype": "./."}],
+     "gnomad": [dict(SITE_DUP, reciprocalOverlap=0.97561,
+                     annotationOverlap=0.97561),
+                dict(SITE_DEL, reciprocalOverlap=0.20101,
+                     annotationOverlap=0.20101)],
+     "gnomad-cnv": [{"variantId": "variant_is_chr7_1_DUP",
+                     "chromosome": "7", "begin": 4000, "end": 9500,
+                     "variantType": "copy_number_gain",
+                     "allSf": 0.0004, "nfeSf": 0.0006,
+                     "reciprocalOverlap": 0.72727,
+                     "annotationOverlap": 0.72727}],
+     "oneKg": [{"id": "esv1", "chromosome": "7", "begin": 5001,
+                "end": 9000, "variantType": "copy_number_gain",
+                "allAf": 0.3, "allAn": 5008, "allAc": 1502,
+                "eurAf": 0.25, "reciprocalOverlap": 1,
+                "annotationOverlap": 1}],
+     "decipher": [{"chromosome": "7", "begin": 4500, "end": 9900,
+                   "numDeletions": 0, "deletionFrequency": 0,
+                   "numDuplications": 3,
+                   "duplicationFrequency": 0.075, "sampleSize": 40,
+                   "reciprocalOverlap": 0.74074,
+                   "annotationOverlap": 0.74074}],
+     "clinvar": [clinvar("VCV000000021", "4", "copy_number_gain",
+                         "Pathogenic",
+                         "criteria provided, single submitter",
+                         chromosome="7", begin=1, end=90000,
+                         reciprocalOverlap=0.04444,
+                         annotationOverlap=0.04444)],
+     "clinvar-preview": [{"accession": "VCV000000021"}],
+     "clingen": [{"id": "nsv1", "chromosome": "7", "begin": 5500,
+                  "end": 8000, "variantType": "copy_number_gain",
+                  "clinicalInterpretation": "likely benign",
+                  "observedGains": 2, "validated": True,
+                  "phenotypes": ["Made-up finding", "Second|one"],
+                  "phenotypeIds": ["HP:1"],
+                  "reciprocalOverlap": 0.62525,
+                  "annotationOverlap": 1}],
+     "clingenDosageSensitivityMap": [
+         {"chromosome": "7", "begin": 6000, "end": 7000,
+          "haploinsufficiency": "dosage sensitivity unlikely",
+          "triplosensitivity": "Not yet evaluated",
+          "reciprocalOverlap": 0.25025, "annotationOverlap": 1}],
      "variants": [{
          "vid": "7-5000-9000-DUP", "begin": 5001, "end": 9000,
          "variantType": "tandem_duplication",
          "isStructuralVariant": True,
+         "fusionCatcher": [{
+             "genes": {"first": {"hgnc": "GENED", "isOncogene": True},
+                       "second": {"hgnc": "GENEX"},
+                       "isReadthrough": True},
+             "germlineSources": ["Healthy", "Made-up Body Map"],
+             "somaticSources": ["Made-up DB"]}],
          "transcripts": [
              tx("ENST00000000041.3",
                 terms=["transcript_amplification"], isCanonical=True,
@@ -117,6 +239,11 @@ POSITIONS = [
      "refAllele": "G", "altAlleles": ["G]chr12:777]"], "quality": 80,
      "filters": ["PASS"], "breakendEventId": "EVT1",
      "samples": [{"genotype": "0/0"}, {"isEmpty": True}],
+     # a breakend gets no overlap shares; the first site was written
+     # with DUP_1, the second comes back with another frequency
+     "gnomad": [SITE_DUP, dict(SITE_DEL, allAf=2e-05)],
+     "mitomap": [{"chromosome": "MT", "begin": 5, "end": 50,
+                  "variantType": "deletion"}],
      "variants": [{
          "vid": "9-300-G-G]chr12:777]", "begin": 300, "end": 300,
          "variantType": "translocation", "isStructuralVariant": True,
@@ -127,8 +254,11 @@ POSITIONS = [
                 introns="3/9",
                 geneId="ENSG00000000105", hgnc="GENEE",
                 geneFusions=[{"transcript": "ENST00000000061.1",
-                              "inFrame": True},
-                             {"transcript": "ENST00000000062.1"}])]}]},
+                              "inFrame": True, "hgnc": "GENEZ"},
+                             {"transcript": "ENST00000000063.1",
+                              "inFrame": True, "hgnc": "GENEY"},
+                             {"transcript": "ENST00000000062.1",
+                              "hgnc": "GENEW"}])]}]},
     # A record with no transcript at all.
     {"chromosome": "chr1", "position": 50, "id": "INS_1",
      "refAllele": "T", "altAlleles": ["T" + "A" * 60], "quality": 999,
@@ -140,13 +270,26 @@ GENES = [
     {"name": "GENEA", "ensemblGeneId": "ENSG00000000101", "hgncId": 5,
      "ncbiGeneId": "99",
      "gnomAD": {"pLi": 0.99, "loeuf": 0.12, "misZ": 3.1, "synZ": 0.2,
+                "pRec": 0.009, "pNull": 1e-06,
                 "transcriptId": "ENST00000000011"},
      "clingenDosageSensitivityMap": {
          "haploinsufficiency": "sufficient evidence",
          "triplosensitivity": "no evidence"},
-     "clingenGeneValidity": [{"classification": "limited"},
-                             {"classification": "definitive"}],
-     "omim": [{"mimNumber": 123456}]},
+     "clingenGeneValidity": [
+         {"classification": "limited", "diseaseId": "MONDO:1",
+          "disease": "made-up; disease", "inheritance": "X-linked",
+          "classificationDate": "2020-01-01"},
+         {"classification": "definitive"}],
+     "omim": [{"mimNumber": 123456, "description": "long text",
+               "phenotypes": [
+                   {"mimNumber": 600001, "phenotype": "Made-up, 1",
+                    "inheritances": ["Autosomal recessive",
+                                     "Autosomal dominant"],
+                    "mapping": "molecular basis known"},
+                   {"phenotype": "Second|phenotype",
+                    "inheritances": ["Autosomal dominant"]}]}],
+     "cosmic": {"roleInCancer": ["TSG", "fusion"], "tier": 1},
+     "madeUpKey": 1},
     {"name": "GENEB"},
 ]
 
@@ -178,32 +321,35 @@ ROW_HEADER = [
     "consequence", "impact", "exons", "introns", "cdna_position",
     "cds_position", "protein_position", "hgvsc", "hgvsp",
     "protein_id", "is_canonical", "is_mane_select",
-    "complete_overlap", "gene_fusion_count", "gene_fusion_in_frame"]
+    "complete_overlap", "gene_fusion_count", "gene_fusion_in_frame",
+    "is_junction_preserving", "amino_acid_conservation",
+    "gene_fusion_in_frame_partners"]
 DEL_KEY = ["DEL_1", "chr7", "1000", "1009", "deletion"]
 ROW_DEL_MANE = DEL_KEY + [
     "ENST00000000011.1", "ENSG00000000101", "GENEA", "mRNA",
     "Ensembl", "frameshift_variant&splice_region_variant", "high",
     "2/3", ".", "300-309/2000", "150-159/1212", "50-53/403",
     "ENST00000000011.1:c.150_159del", "ENSP00000000011.1:p.(Gly50fs)",
-    "ENSP00000000011.1", "yes", "yes", "no", "0", "."]
+    "ENSP00000000011.1", "yes", "yes", "no", "0", ".", "yes", "0.5,1",
+    "."]
 ROW_DEL_OTHER = DEL_KEY + [
     "ENST00000000012.1", "ENSG00000000101", "GENEA", "mRNA",
     "Ensembl", "intron_variant", "modifier", ".", "1/2", ".", ".",
-    ".", ".", ".", ".", "no", "no", "no", "0", "."]
+    ".", ".", ".", ".", "no", "no", "no", "0", ".", "no", ".", "."]
 ROW_DEL_NMD = DEL_KEY + [
     "ENST00000000013.1", "ENSG00000000101", "GENEA", "mRNA",
     "Ensembl", "intron_variant", "modifier", ".", "1/4", ".", ".",
-    ".", ".", ".", ".", "no", "no", "no", "0", "."]
+    ".", ".", ".", ".", "no", "no", "no", "0", ".", "no", ".", "."]
 ROW_DUP = ["DUP_1", "chr7", "5000", "9000", "tandem_duplication",
            "ENST00000000041.3", "ENSG00000000104", "GENED", "mRNA",
            "Ensembl", "transcript_amplification", "modifier", ".",
            ".", ".", ".", ".", ".", ".", "ENSP00000000041.2", "yes",
-           "yes", "yes", "0", "."]
+           "yes", "yes", "0", ".", "no", ".", "."]
 ROW_BND = ["BND_1", "chr9", "300", "300", "translocation",
            "ENST00000000051.1", "ENSG00000000105", "GENEE", "mRNA",
            "Ensembl", "transcript_variant&unidirectional_gene_fusion",
            "modifier", ".", "3/9", ".", ".", ".", ".", ".", ".", "no",
-           "yes", "no", "2", "yes"]
+           "yes", "no", "3", "yes", "no", ".", "GENEY,GENEZ"]
 ROWS_MANE = [ROW_HEADER, ROW_DEL_MANE, ROW_DUP, ROW_BND]
 ROWS_ALL = [ROW_HEADER, ROW_DEL_MANE, ROW_DEL_OTHER, ROW_DEL_NMD,
             ROW_DUP, ROW_BND]
@@ -211,14 +357,131 @@ GENE_TABLE = [
     ["gene_name", "ensembl_gene_id", "hgnc_id", "ncbi_gene_id",
      "gnomad_pli", "gnomad_loeuf", "gnomad_mis_z", "gnomad_syn_z",
      "clingen_haploinsufficiency", "clingen_triplosensitivity",
-     "clingen_gene_validity", "omim_mim_numbers"],
+     "clingen_gene_validity", "omim_mim_numbers", "gnomad_p_rec",
+     "gnomad_p_null", "gnomad_constraint_transcript",
+     "clingen_validity_details", "omim_phenotypes",
+     "omim_inheritances", "cosmic_role_in_cancer"],
     ["GENEA", "ENSG00000000101", "5", "99", "0.99", "0.12", "3.1",
      "0.2", "sufficient evidence", "no evidence",
-     "definitive,limited", "123456"],
-    ["GENEB"] + ["."] * 11,
+     "definitive,limited", "123456", "0.009", "1e-06",
+     "ENST00000000011",
+     "MONDO:1|made-up/ disease|limited|X-linked|2020-01-01;"
+     ".|.|definitive|.|.",
+     "600001|Made-up, 1|Autosomal recessive,Autosomal dominant|"
+     "molecular basis known;.|Second/phenotype|Autosomal dominant|.",
+     "Autosomal dominant,Autosomal recessive", "TSG,fusion"],
+    ["GENEB"] + ["."] * 18,
 ]
 TRANSCRIPTS_MANE = ["ENST00000000011.1", "ENST00000000041.3",
                     "ENST00000000051.1"]
+
+
+def rows(header, text):
+    """A table from lines of fields parted by ' ; ' (written short)."""
+    table = [header]
+    for line in text.strip().split("\n"):
+        table.append([f.strip() for f in line.split(" ; ")])
+        assert len(table[-1]) == len(header), line
+    return table
+
+
+KEYS = {"DEL_1": DEL_KEY,
+        "DUP_1": ["DUP_1", "chr7", "5000", "9000", "tandem_duplication"],
+        "BND_1": ["BND_1", "chr9", "300", "300", "translocation"],
+        "INS_1": ["INS_1", "chr1", "50", "50", "insertion"]}
+EVIDENCE_HEADER = [
+    "variant_id", "chrom", "pos", "end", "variant_type",
+    "annotated_as", "cytogenetic_band", "in_low_complexity_region",
+    "dbsnp_ids", "regulatory_regions", "regulatory_region_types",
+    "regulatory_consequences"] + [
+    "gnomad_%s_%s" % (kind, c) for kind in ("genome", "exome")
+    for c in ("af", "an", "ac", "hom", "failed_filter", "coverage",
+              "groups", "sexes")] + [
+    "topmed_af", "topmed_an", "topmed_ac", "topmed_hom",
+    "topmed_failed_filter", "onekg_af", "onekg_an", "onekg_ac",
+    "onekg_groups", "spliceai_genes", "spliceai_max_score", "spliceai",
+    "known_fusions", "known_fusion_details", "clinvar_entries",
+    "clinvar_same_allele_entries", "clingen_entries",
+    "clingen_dosage_entries", "decipher_entries", "gnomad_sv_entries",
+    "gnomad_cnv_entries", "onekg_sv_entries", "mitomap_entries"]
+NOTHING = ["."] * 25 + ["0", ".", "."]
+EVIDENCE = [
+    EVIDENCE_HEADER,
+    # the small-variant route: the values of the record's own allele
+    DEL_KEY + [
+        "small_variant", "7p22.3", "yes", "rs11,rs22", "3",
+        "enhancer:2,promoter:1",
+        "regulatory_region_ablation:1,regulatory_region_variant:3",
+        "0.001", "152000", "152", "1", "yes", "30",
+        "afr=0.002/41000/82/1;remaining=0/2000/0/0",
+        "male=0.001/74000/74/0",
+        "0.0005", "1400000", "700", "0", "no", "40", ".", ".",
+        "0.002", "125568", "251", "2", "yes",
+        "0.01", "5008", "50", "eur=0.02/1006/20/.",
+        "2", "0.83",
+        "ENSG00000000101|acceptor_gain=0.06@40|donor_loss=0.83@-12;"
+        "ENSG00000000103|donor_gain=0.1@7",
+        "0", ".", "2", "1", "0", "0", "0", "0", "0", "0", "0"],
+    # the structural-variant route: how many entries each source lists
+    KEYS["DUP_1"] + ["structural_variant", "7p22.3", "no", ".", "0",
+                     ".", "."] + NOTHING + [
+        "1", "GENED>GENEX|germline=Healthy,Made-up Body Map|"
+        "somatic=Made-up DB|readthrough|first_is_oncogene",
+        "1", ".", "1", "1", "1", "2", "1", "1", "0"],
+    KEYS["BND_1"] + ["structural_variant", ".", "no", ".", "0", ".",
+                     "."] + NOTHING + [
+        "0", ".", "0", ".", "0", "0", "0", "2", "0", "0", "1"],
+    KEYS["INS_1"] + ["small_variant", ".", "no", ".", "0", ".",
+                     "."] + NOTHING + [
+        "0", ".", "0", ".", "0", "0", "0", "0", "0", "0", "0"],
+]
+LINKS = [["variant_id", "chrom", "pos", "end", "variant_type", "source",
+          "entry_id", "mutual_overlap", "entry_share",
+          "allele_specific"]] + [
+    KEYS[record] + more for record, more in [
+        ("DEL_1", ["clinvar", "VCV000000011.2", ".", ".", "yes"]),
+        ("DEL_1", ["clinvar", "VCV000000012.1", ".", ".", "no"]),
+        ("DUP_1", ["clinvar", "VCV000000021.4", "0.04444", "0.04444",
+                   "."]),
+        ("DUP_1", ["clingen", "nsv1", "0.62525", "1", "."]),
+        ("DUP_1", ["clingen_dosage", "7:6000-7000", "0.25025", "1",
+                   "."]),
+        ("DUP_1", ["decipher", "7:4500-9900", "0.74074", "0.74074",
+                   "."]),
+        ("DUP_1", ["gnomad_sv", "gnomAD-SV_DUP_1", "0.97561",
+                   "0.97561", "."]),
+        ("DUP_1", ["gnomad_sv", "gnomAD-SV_DEL_9", "0.20101",
+                   "0.20101", "."]),
+        ("DUP_1", ["gnomad_cnv", "variant_is_chr7_1_DUP", "0.72727",
+                   "0.72727", "."]),
+        ("DUP_1", ["onekg_sv", "esv1", "1", "1", "."]),
+        # a breakend: no overlap shares
+        ("BND_1", ["gnomad_sv", "gnomAD-SV_DUP_1", ".", ".", "."]),
+        ("BND_1", ["gnomad_sv", "gnomAD-SV_DEL_9", ".", ".", "."]),
+        ("BND_1", ["mitomap", "MT:5-50:deletion", ".", ".", "."])]]
+ENTRY_HEADER = [
+    "source", "entry_id", "entry_type", "chrom", "begin", "end",
+    "classification", "review_status", "stars", "date_last_evaluated",
+    "last_updated", "conditions", "frequency_unit", "frequency",
+    "number", "count", "homozygotes", "failed_filter", "groups",
+    "sexes", "observed_gains", "observed_losses", "validated",
+    "haploinsufficiency", "triplosensitivity", "deletion_frequency",
+    "deletions", "duplication_frequency", "duplications"]
+NAMES = "Made-up disease|Other, type 2"
+# each entry once: the two gnomAD-SV sites are listed by two records
+ENTRIES = rows(ENTRY_HEADER, """
+clinvar ; VCV000000011.2 ; deletion ; . ; . ; . ; Likely benign ; criteria provided, multiple submitters, no conflicts ; 2 ; 2025-01-02 ; 2026-09-01 ; %(n)s ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
+clinvar ; VCV000000012.1 ; SNV ; . ; . ; . ; Pathogenic ; no assertion criteria provided ; 0 ; 2025-01-02 ; 2026-09-01 ; %(n)s ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
+clinvar ; VCV000000021.4 ; copy_number_gain ; 7 ; 1 ; 90000 ; Pathogenic ; criteria provided, single submitter ; 1 ; 2025-01-02 ; 2026-09-01 ; %(n)s ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
+clingen ; nsv1 ; copy_number_gain ; 7 ; 5500 ; 8000 ; likely benign ; . ; . ; . ; . ; Made-up finding|Second/one ; . ; . ; . ; . ; . ; . ; . ; . ; 2 ; . ; yes ; . ; . ; . ; . ; . ; .
+clingen_dosage ; 7:6000-7000 ; . ; 7 ; 6000 ; 7000 ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; dosage sensitivity unlikely ; Not yet evaluated ; . ; . ; . ; .
+decipher ; 7:4500-9900 ; . ; 7 ; 4500 ; 9900 ; . ; . ; . ; . ; . ; . ; people ; . ; 40 ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; 0 ; 0 ; 0.075 ; 3
+gnomad_sv ; gnomAD-SV_DUP_1 ; tandem_duplication ; 7 ; 5001 ; 9100 ; . ; . ; . ; . ; . ; . ; alleles ; 0.02 ; 126000 ; 2520 ; 30 ; yes ; afr=0.05/33000/1650/25;oth=0/1500/0/0 ; female=0.02/65000/1300/14 ; . ; . ; . ; . ; . ; . ; . ; . ; .
+gnomad_sv ; gnomAD-SV_DEL_9 ; deletion ; 7 ; 100 ; 20000 ; . ; . ; . ; . ; . ; . ; alleles ; 1e-05 ; 100000 ; 1 ; 0 ; no ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
+gnomad_cnv ; variant_is_chr7_1_DUP ; copy_number_gain ; 7 ; 4000 ; 9500 ; . ; . ; . ; . ; . ; . ; people ; 0.0004 ; . ; . ; . ; no ; nfe=0.0006/././. ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
+onekg_sv ; esv1 ; copy_number_gain ; 7 ; 5001 ; 9000 ; . ; . ; . ; . ; . ; . ; alleles ; 0.3 ; 5008 ; 1502 ; . ; . ; eur=0.25/././. ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
+mitomap ; MT:5-50:deletion ; deletion ; MT ; 5 ; 50 ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
+""" % {"n": NAMES})
 
 
 def write_json(path, header=HEADER, positions=POSITIONS):
@@ -332,6 +595,51 @@ class NirvanaReaderTests(unittest.TestCase):
         self.assertEqual(read_plain(self.stem + "_Nirvana_Genes.tsv"),
                          GENE_TABLE)
 
+    def test_evidence(self):
+        self.assertEqual(
+            read_gz(self.stem + "_Nirvana_Evidence.tsv.gz"), EVIDENCE)
+
+    def test_evidence_links(self):
+        self.assertEqual(
+            read_gz(self.stem + "_Nirvana_Evidence_Links.tsv.gz"), LINKS)
+
+    def test_evidence_entries(self):
+        self.assertEqual(
+            read_gz(self.stem + "_Nirvana_Evidence_Entries.tsv.gz"),
+            ENTRIES)
+
+    def test_what_is_read_and_what_is_left_out(self):
+        with open(self.stem + "_Nirvana_Reader_Counts.tsv") as handle:
+            c = dict(l.rstrip("\n").split("\t") for l in handle)
+        for name, n in {
+                "evidence_links:gnomad_sv": "4",
+                "evidence_entries:gnomad_sv": "2",
+                "evidence_records:gnomad_sv": "2",
+                # the second listing of a site gave another frequency
+                "evidence_same_id_other_values:gnomad_sv": "1",
+                "evidence_links:clinvar": "3",
+                "evidence_records:clinvar": "2",
+                "evidence_records:gnomad_genome": "1",
+                "evidence_records:gnomad_exome": "1",
+                "evidence_records:topmed": "1",
+                "evidence_records:onekg": "1",
+                "evidence_records:spliceai": "1",
+                # every key the reader does not read is counted
+                "left_out:variants.cosmic": "1",
+                "left_out:clinvar-preview": "1",
+                "left_out:variants.vid": "4",
+                "left_out:variants.hgvsg": "1",
+                "left_out:variants.transcripts.codons": "1",
+                "left_out:samples.genotypeQuality": "2",
+                "left_out:variants.oneKg.ancestralAllele": "1",
+                "left_out:variants.regulatoryRegions.id": "3",
+                "left_out:genes.madeUpKey": "1",
+                "left_out_of_entries:clinvar.rcvs": "3",
+                "left_out_of_entries:clinvar.refAllele": "2",
+                "left_out_of_entries:clingen.phenotypeIds": "1"}.items():
+            self.assertEqual(c.get(name), n, name)
+        self.assertNotIn("evidence_same_id_other_values:clinvar", c)
+
     def test_counts_and_no_sample_names(self):
         with open(self.stem + "_Nirvana_Reader_Counts.tsv") as handle:
             content = handle.read()
@@ -368,7 +676,10 @@ class NirvanaReaderTests(unittest.TestCase):
         self.assertEqual(run(self.json, stem, "--mane-select-ids",
                              self.mane, "--protein-coding-ids",
                              self.coding).returncode, 0)
-        for name in ("_Nirvana_Rows.tsv.gz", "_Nirvana_Records.tsv.gz"):
+        for name in ("_Nirvana_Rows.tsv.gz", "_Nirvana_Records.tsv.gz",
+                     "_Nirvana_Evidence.tsv.gz",
+                     "_Nirvana_Evidence_Links.tsv.gz",
+                     "_Nirvana_Evidence_Entries.tsv.gz"):
             with open(self.stem + name, "rb") as a, \
                     open(stem + name, "rb") as b:
                 self.assertEqual(a.read(), b.read())

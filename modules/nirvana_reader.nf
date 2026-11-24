@@ -29,7 +29,9 @@ process MANE_SELECT_LIST {
 // (variant_judge nirvana-query --index).
 process NIRVANA_INDEX {
     tag "${stem}"
-    publishDir params.outdir, mode: 'copy'
+    // the index and its counts only: the JSON goes on to later tasks but
+    // is not copied into the results
+    publishDir params.outdir, mode: 'copy', pattern: '*_Nirvana_Index*'
     memory params.judge_memory
     time params.judge_time
 

@@ -3,6 +3,9 @@
 
 include { MANE_SELECT_LIST } from './modules/nirvana_reader'
 include { NIRVANA_READER } from './modules/nirvana_reader'
+include { NIRVANA_INDEX } from './modules/nirvana_reader'
+include { NMD_PROJECTOR } from './modules/sv_annotation'
+include { PRIVA_CACHE_ANNOTATION } from './modules/sv_annotation'
 include { FETCH_ENSEMBL_CORE_TABLES } from './modules/domain_spans'
 include { BUILD_DOMAIN_SPANS } from './modules/domain_spans'
 include { EXPORT_PRIVA_INTOLERANT_LIST } from './modules/domain_lookup'
@@ -54,6 +57,18 @@ def need(name) {
         error "--${name} is required for --action ${params.action}"
     }
     return params[name]
+}
+
+// A cache the annotation tasks reuse: its own parameter when given, else
+// the file of that name in the bundle folder (--cache_bundle; README).
+def cache(name, in_bundle) {
+    if( params[name] ) {
+        return params[name]
+    }
+    if( !params.cache_bundle ) {
+        error "--${name} or --cache_bundle is required for --action ${params.action}"
+    }
+    return "${params.cache_bundle}/${in_bundle}"
 }
 
 // The evidence files of a STIX index: STIX opens them at query time by
@@ -225,9 +240,25 @@ workflow {
             params.same_allele_insertion_distance, params.gnomad_sv_prefix)
     }
     else if( params.action == 'sv_workflow' ) {
-        // SV records: sample check, Nirvana reader, Filter A from
-        // Nirvana's overlap, Filter B (pedigree), STIX when an index is
-        // given, frequency filter, class by PriVA's rules
+        // SV records, in this order (user, 23 November 2026):
+        //  1 sample check against the pedigree
+        //  2 index of the Nirvana JSON (records are then read by jumping)
+        //  3 Filter A: the reader takes the transcript entries from the
+        //    JSON, the filter decides the protein-coding overlap
+        //  4 Filter B: the pedigree filter, on the cohort VCF
+        //  5 AnnotSV, ending in the map from record ID to its population
+        //    frequency annotations
+        //  6 population filter: the reader takes Nirvana's population
+        //    values from the JSON for the kept records; with AnnotSV's
+        //    map, any value supporting a frequency above the limit drops
+        //  7 STIX on the kept records, with every sample set of
+        //    --stix_sets (long reads, and short reads of other people)
+        //  8 STIX filter: the people with evidence against the people
+        //    assessed, pooled over the sets, by the same binomial test
+        //  9 nmd_projector on the kept records
+        // 10 the annotations looked up in the PriVA cache bundle (domains,
+        //    expression, PVS1/PM4/BP3 criteria)
+        // 11 class by PriVA's rules
         vcfs = channel.fromPath(need('sv_vcf'), checkIfExists: true)
             .map { x -> tuple(x.name.replaceAll(/\.vcf(\.gz)?$/, ''), x) }
         ped = file(need('ped'), checkIfExists: true)
@@ -236,32 +267,32 @@ workflow {
         gtf = file(need('annotation'), checkIfExists: true)
         check = CHECK_SAMPLES(vcfs, ped).report
         if( params.filter_a_source == 'nirvana' ) {
-            // Nirvana first (user, 20 November 2026): each VCF needs
-            // Nirvana's JSON of the same name (<stem>.json.gz); its
-            // record table is published for the concept steps too
+            // each VCF needs Nirvana's JSON of the same name
+            // (<stem>.json.gz), block-compressed as Nirvana writes it
             jsons = channel
                 .fromPath(need('nirvana_json'), checkIfExists: true)
                 .map { f -> tuple(
                     f.name.replaceAll(/\.json(\.gz)?$/, ''), f) }
             lists = MANE_SELECT_LIST(gtf)
-            reader = NIRVANA_READER(jsons, lists.ids, lists.protein_coding,
-                params.transcript_set, params.biotypes,
-                params.outside_consequences, params.annotator_prefix)
-            records = reader.records.map { f -> tuple(
-                f.name.replaceAll(/_Nirvana_Records\.tsv\.gz$/, ''), f) }
+            ix = NIRVANA_INDEX(jsons, params.annotator_prefix)
+            indexed = ix.indexed
+            readerCounts = ix.counts
             fa = CODING_FILTER_NIRVANA(vcfs.join(check)
-                .join(records, failOnMismatch: true), hist)
+                .join(jsons, failOnMismatch: true), lists.protein_coding,
+                hist)
         }
         else if( params.filter_a_source == 'annotation' ) {
             fa = CODING_FILTER(vcfs.join(check), gtf, hist)
+            indexed = vcfs.map { s, _v -> tuple(s, [], []) }
+            readerCounts = channel.empty()
         }
         else {
             error "--filter_a_source must be nirvana or annotation"
         }
         fb = PEDIGREE_FILTER(vcfs.join(fa.ids), ped, 'sv')
-        // population frequency from the databases, before STIX: gnomAD-SV
-        // v4.1 and the benign layer through AnnotSV on the records Filter
-        // B kept (or a ready table), and the Nirvana reader's evidence
+        // AnnotSV on the records Filter B kept (gnomAD-SV v4.1 through
+        // its user files, and its benign layer); its last task writes the
+        // map from record ID to these frequency annotations
         if( params.annotsv_env ) {
             sites = ANNOTSV_SITES(vcfs.join(fb.ids), 'annotsv')
             users = params.annotsv_user_files
@@ -275,8 +306,7 @@ workflow {
                 params.same_allele_min_size_similarity,
                 params.same_allele_insertion_distance,
                 params.gnomad_sv_prefix)
-            pop = coll.collected.map { x -> tuple(
-                x.name.replaceAll(/_AnnotSV_Collected\.tsv$/, ''), x) }
+            pop = coll.frequencies
             popCounts = sites.counts.mix(coll.counts)
         }
         else {
@@ -285,21 +315,8 @@ workflow {
             pop = fb.ids.map { s, _i -> tuple(s, ready) }
             popCounts = channel.empty()
         }
-        if( params.filter_a_source == 'nirvana' ) {
-            nirvanaEvidence = reader.evidence
-                .map { f -> tuple(f.name.replaceAll(
-                    /_Nirvana_Evidence\.tsv\.gz$/, ''), f) }
-                .join(reader.evidence_links.map { f -> tuple(
-                    f.name.replaceAll(
-                        /_Nirvana_Evidence_Links\.tsv\.gz$/, ''), f) })
-                .join(reader.evidence_entries.map { f -> tuple(
-                    f.name.replaceAll(
-                        /_Nirvana_Evidence_Entries\.tsv\.gz$/, ''), f) })
-        }
-        else {
-            nirvanaEvidence = fb.ids.map { s, _i -> tuple(s, [], [], []) }
-        }
-        pf = POPULATION_FILTER(fb.ids.join(pop).join(nirvanaEvidence))
+        // the population filter: AnnotSV's map and the JSON's own values
+        pf = POPULATION_FILTER(fb.ids.join(pop).join(indexed))
         // STIX is asked about the records the population filter kept
         setRows = stixSetRows()
         if( params.stix_index || setRows ) {
@@ -323,21 +340,59 @@ workflow {
             stSets = fb.ids.map { s, _i -> tuple(s, [], '') }
             stSetCounts = channel.empty()
         }
-        // the frequency filter again, with STIX: every record Filter B
-        // kept gets a row
-        freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(pop).join(st)
-            .join(stSets).join(pf.table), ped)
-        counts = fa.counts.mix(fb.counts, popCounts, pf.counts, stSetCounts,
-            freq.counts)
-        // class: needs the criteria table of acmg_criteria for the records
-        // the frequency filter kept (run the concept steps on those, then
-        // this workflow again with -resume and --criteria_table)
-        if( params.criteria_table ) {
+        // the STIX filter: a row with the frequency evidence of every
+        // record the population filter kept; only the tests named by
+        // --frequency_decide_by (stix) drop a record
+        freq = FREQUENCY_FILTER(fb.cohort.join(pf.ids).join(pop).join(st)
+            .join(stSets).join(pf.table), ped, params.frequency_decide_by)
+        counts = readerCounts.mix(fa.counts, fb.counts, popCounts,
+            pf.counts, stSetCounts, freq.counts)
+        // nmd_projector, the PriVA cache annotations and the class, on the
+        // records the STIX filter kept. Without --nmd_repo the class step
+        // still takes ready criteria tables (--criteria_table).
+        inh = ((params.nmd_repo || params.criteria_table)
+                && (params.gene_inheritance_cache || params.cache_bundle))
+            ? GENE_INHERITANCE_TABLE(file(cache('gene_inheritance_cache',
+                'hpo_condition_mechanism_cache.json.gz'),
+                checkIfExists: true)).table : []
+        if( params.nmd_repo ) {
+            if( params.filter_a_source != 'nirvana' ) {
+                error "the annotation tasks read the Nirvana JSON: " +
+                    "--filter_a_source nirvana"
+            }
+            fasta = file(need('reference_fasta'), checkIfExists: true)
+            nmd = NMD_PROJECTOR(vcfs.join(freq.ids), fasta,
+                file("${fasta}.fai", checkIfExists: true), gtf,
+                need('nmd_env'), params.nmd_repo)
+            tissues = (params.pext_tissues || params.cache_bundle)
+                ? files(cache('pext_tissues', 'pext/tissues/*.bw')) : []
+            ann = PRIVA_CACHE_ANNOTATION(
+                nmd.table.join(freq.ids).join(indexed),
+                file(cache('domain_spans', 'Ensembl_Domain_Spans.tsv.gz'),
+                    checkIfExists: true),
+                file(cache('intolerant_list',
+                    'PriVA_Intolerant_Domains.txt.gz'), checkIfExists: true),
+                file(cache('domain_judgement',
+                    'Domain_Function_Judgement.tsv.gz'),
+                    checkIfExists: true),
+                gtf,
+                file(cache('pext_mean', 'pext/exp_prop_mean.bw'),
+                    checkIfExists: true),
+                tissues,
+                file(cache('gene_gate', 'Gene_Gate.tsv.gz'),
+                    checkIfExists: true),
+                file(cache('exon_af', 'PriVA_ClinVar_Exon_AF.tsv.gz'),
+                    checkIfExists: true),
+                file(cache('repeats', 'ucsc.hg38.fasta.repeat.bed.gz'),
+                    checkIfExists: true))
+            cls = SV_CLASSIFY(
+                fb.evidence.join(freq.table).join(freq.ids),
+                ann.criteria.map { _s, f -> f }.collect(), inh)
+            counts = counts.mix(nmd.counts, ann.counts.flatten(), cls.counts)
+        }
+        else if( params.criteria_table ) {
             criteria = channel.fromPath(params.criteria_table,
                 checkIfExists: true).collect()
-            inh = params.gene_inheritance_cache
-                ? GENE_INHERITANCE_TABLE(file(params.gene_inheritance_cache,
-                    checkIfExists: true)).table : []
             cls = SV_CLASSIFY(fb.evidence.join(freq.table).join(freq.ids),
                 criteria, inh)
             counts = counts.mix(cls.counts)
@@ -373,7 +428,7 @@ workflow {
         // this workflow has no Nirvana reader), then STIX on its kept
         // records
         pf = POPULATION_FILTER(fb.ids.join(collected)
-            .map { s, i, c -> tuple(s, i, c, [], [], []) })
+            .map { s, i, c -> tuple(s, i, c, [], []) })
         setRows = stixSetRows()
         if( params.stix_index || setRows ) {
             stixSites = STIX_SITES(cat.vcf.join(pf.ids), 'stix').vcf
@@ -396,8 +451,11 @@ workflow {
             stSets = fb.ids.map { s, _i -> tuple(s, [], '') }
             stSetCounts = channel.empty()
         }
+        // this workflow keeps every test: the population filter's
+        // verdict again, STIX and the cohort's own families
         freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(collected)
-            .join(st).join(stSets).join(pf.table), ped)
+            .join(st).join(stSets).join(pf.table), ped,
+            'stix,gnomad_sv,population_filter,cohort')
         gate = params.gene_gate
             ? file(params.gene_gate, checkIfExists: true) : []
         cls = CNV_CLASSIFY(collected.join(fb.evidence).join(freq.ids), gate)

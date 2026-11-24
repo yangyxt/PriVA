@@ -21,8 +21,21 @@ use std::io::{BufRead, Write};
 pub struct Args {
     #[arg(long)]
     pub nmd_table: String,
+    /// The Nirvana reader's rows table
+    #[arg(long, required_unless_present = "nirvana_transcripts", conflicts_with = "nirvana_transcripts")]
+    pub nirvana_rows: Option<String>,
+    /// The same values read from the Nirvana JSON itself: the table of
+    /// nirvana-query --per variants.transcripts --fields TRANSCRIPT_FIELDS
     #[arg(long)]
-    pub nirvana_rows: String,
+    pub nirvana_transcripts: Option<String>,
+    /// With --nirvana-transcripts: Nirvana bioType values that count, or 'all'
+    #[arg(long, default_value = "mRNA")]
+    pub biotypes: String,
+    /// With --nirvana-transcripts: a transcript whose consequence terms are
+    /// all in this list lies beside the record and gives no row; 'none'
+    /// keeps every one
+    #[arg(long, default_value = "upstream_gene_variant,downstream_gene_variant")]
+    pub outside_consequences: String,
     #[arg(long)]
     pub domain_lookup: String,
     #[arg(long)]
@@ -34,6 +47,45 @@ pub struct Args {
     pub out: String,
     #[arg(long)]
     pub counts: String,
+}
+
+/// The --fields of the nirvana-query call (--per variants.transcripts,
+/// --where .source=<source>) that writes --nirvana-transcripts:
+/// column=path in the Nirvana JSON.
+pub const TRANSCRIPT_FIELDS: &str = "variant_id=id,chrom=chromosome,pos=position,transcript_id=.transcript,\
+    biotype=.bioType,consequence=.consequence,impact=.impact,exons=.exons,introns=.introns,\
+    protein_position=.proteinPos,is_canonical=.isCanonical,complete_overlap=.completeOverlap,\
+    gene_fusions=.geneFusions";
+
+/// One row of the nirvana-query table as the rows table's NIRVANA values,
+/// or None when the transcript does not count.
+fn from_query(f: &[String], c: &[usize], biotypes: &Option<HashSet<&str>>, outside: &HashSet<&str>)
+    -> Res<Option<Vec<String>>> {
+    let at = |i: usize| f.get(c[i]).map(String::as_str).unwrap_or(".");
+    if biotypes.as_ref().is_some_and(|b| !b.contains(at(0))) {
+        return Ok(None);
+    }
+    let terms: Vec<String> = match at(1) {
+        "." => Vec::new(),
+        t if t.starts_with('[') => serde_json::from_str(t).map_err(|e| format!("consequence '{}': {}", t, e))?,
+        t => vec![t.to_string()],
+    };
+    if !outside.is_empty() && !terms.is_empty() && terms.iter().all(|t| outside.contains(t.as_str())) {
+        return Ok(None);
+    }
+    let fusions: Vec<serde_json::Value> = match at(8) {
+        "." => Vec::new(),
+        t => match serde_json::from_str(t).map_err(|e| format!("gene_fusions '{}': {}", t, e))? {
+            serde_json::Value::Array(a) => a,
+            one => vec![one],
+        },
+    };
+    let yes = |text: &str| if text == "true" { "yes" } else { "no" }.to_string();
+    let in_frame = if fusions.is_empty() { ".".to_string() } else {
+        yes(if fusions.iter().any(|x| x["inFrame"].as_bool().unwrap_or(false)) { "true" } else { "false" })
+    };
+    Ok(Some(vec![if terms.is_empty() { ".".into() } else { terms.join("&") }, at(2).into(), at(3).into(), at(4).into(),
+        at(5).into(), yes(at(6)), yes(at(7)), fusions.len().to_string(), in_frame]))
 }
 
 const KEY: [&str; 3] = ["record", "variant_id", "transcript_id"];
@@ -110,17 +162,33 @@ pub fn run(a: Args) -> Res<()> {
     }
     let mut nirvana: HashMap<Vec<String>, Vec<String>> = HashMap::new();
     let (mut total, mut unmatched, mut repeated) = (0u64, 0u64, 0u64);
-    let mut rows = Table::open(&a.nirvana_rows, &row_key.iter().chain(&NIRVANA).copied().collect::<Vec<_>>())?;
-    let (rkey, rvalues) = (rows.cols(&row_key), rows.cols(&NIRVANA));
+    let query_columns = ["biotype", "consequence", "impact", "exons", "introns", "protein_position", "is_canonical",
+        "complete_overlap", "gene_fusions"];
+    let from_json = a.nirvana_transcripts.is_some();
+    let value_columns: &[&str] = if from_json { &query_columns } else { &NIRVANA };
+    let rows_path = a.nirvana_transcripts.as_deref().or(a.nirvana_rows.as_deref()).unwrap_or_default();
+    let mut rows = Table::open(rows_path, &row_key.iter().chain(value_columns).copied().collect::<Vec<_>>())?;
+    let (rkey, rvalues) = (rows.cols(&row_key), rows.cols(value_columns));
+    let biotypes: Option<HashSet<&str>> = if a.biotypes == "all" { None } else { Some(a.biotypes.split(',').collect()) };
+    let outside: HashSet<&str> =
+        if a.outside_consequences == "none" { HashSet::new() } else { a.outside_consequences.split(',').collect() };
     while let Some(f) = rows.next()? {
         total += 1;
         let key = pick(&f, &rkey)?;
         if !wanted.contains(&key) {
             unmatched += 1;
-        } else if nirvana.contains_key(&key) {
-            repeated += 1;
+            continue;
+        }
+        let values = if from_json {
+            match from_query(&f, &rvalues, &biotypes, &outside).map_err(|e| format!("{}: {}", rows_path, e))? {
+                Some(v) => v,
+                None => continue,
+            }
         } else {
-            nirvana.insert(key, pick(&f, &rvalues)?);
+            pick(&f, &rvalues)?
+        };
+        if nirvana.insert(key, values).is_some() {
+            repeated += 1;
         }
     }
     if repeated > 0 {

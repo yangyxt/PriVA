@@ -40,6 +40,11 @@ use clap::Args as ClapArgs;
 use std::collections::HashMap;
 use std::io::Write;
 
+/// The --fields of the nirvana-query call (--per variants.transcripts
+/// --keep-empty) that writes --nirvana-transcripts: column=path in the
+/// Nirvana JSON.
+pub const TRANSCRIPT_FIELDS: &str = "variant_id=id,transcript=.transcript,source=.source,consequence=.consequence";
+
 #[derive(ClapArgs)]
 pub struct Args {
     /// Cohort VCF (genotypes are not read)

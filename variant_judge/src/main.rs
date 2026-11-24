@@ -54,6 +54,8 @@ enum Cmd {
     NirvanaIndex(query::IndexArgs),
     /// Any values of a Nirvana JSON as a table, named by their paths
     NirvanaQuery(query::QueryArgs),
+    /// The --fields a workflow step gives to nirvana-query
+    NirvanaFields(query::FieldsArgs),
     /// Protein domain spans from Ensembl core tables
     DomainSpans(spans::Args),
     /// PriVA's second check: which domains are functional
@@ -117,6 +119,7 @@ fn main() {
         Cmd::NirvanaReader(a) => nirvana::run(a),
         Cmd::NirvanaIndex(a) => query::index(a),
         Cmd::NirvanaQuery(a) => query::query(a),
+        Cmd::NirvanaFields(a) => query::fields(a),
         Cmd::DomainSpans(a) => spans::run(a),
         Cmd::DomainFunction(a) => domain_function::run(a),
         Cmd::PrivaIntolerantList(a) => priva_cache::intolerant_list(a),

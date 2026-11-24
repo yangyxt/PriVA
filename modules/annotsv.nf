@@ -132,6 +132,9 @@ process COLLECT_ANNOTSV {
 
     output:
     path "${stem}_AnnotSV_Collected.tsv", emit: collected
+    // the simple map from record ID to AnnotSV's population frequency
+    // annotations, which the population filter reads
+    tuple val(stem), path("${stem}_AnnotSV_Frequencies.tsv"), emit: frequencies
     path "${stem}_AnnotSV_Collected_Counts.tsv", emit: counts
 
     script:
@@ -142,6 +145,7 @@ process COLLECT_ANNOTSV {
         --min-size-similarity ${min_size_similarity} \\
         --insertion-distance ${insertion_distance} \\
         --out "${stem}_AnnotSV_Collected.tsv" \\
+        --frequencies-out "${stem}_AnnotSV_Frequencies.tsv" \\
         --counts "${stem}_AnnotSV_Collected_Counts.tsv"
     """
 }

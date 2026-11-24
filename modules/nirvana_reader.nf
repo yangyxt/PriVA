@@ -24,6 +24,32 @@ process MANE_SELECT_LIST {
     """
 }
 
+// The index of a Nirvana JSON: where each record's line starts, so that
+// later tasks read the records they need by jumping to them
+// (variant_judge nirvana-query --index).
+process NIRVANA_INDEX {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(nirvana_json)
+    val annotator_prefix
+
+    output:
+    tuple val(stem), path(nirvana_json), path("${stem}_Nirvana_Index.tsv.gz"), emit: indexed
+    path "${stem}_Nirvana_Index_Counts.tsv", emit: counts
+
+    script:
+    """
+    variant_judge nirvana-index --json "${nirvana_json}" \\
+        --annotator-prefix "${annotator_prefix}" \\
+        --out "${stem}_Nirvana_Index.tsv.gz" \\
+        --counts "${stem}_Nirvana_Index_Counts.tsv"
+    """
+}
+
 process NIRVANA_READER {
     tag "${stem}"
     publishDir params.outdir, mode: 'copy'

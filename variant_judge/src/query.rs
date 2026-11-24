@@ -100,6 +100,24 @@ pub struct QueryArgs {
     pub counts: Option<String>,
 }
 
+#[derive(ClapArgs)]
+pub struct FieldsArgs {
+    /// The step whose --fields to print
+    #[arg(long = "for", value_parser = ["coding_filter", "population_filter", "concepts"])]
+    pub step: String,
+}
+
+/// The --fields each workflow step gives to nirvana-query, kept beside the
+/// code that reads the resulting table.
+pub fn fields(a: FieldsArgs) -> Res<()> {
+    println!("{}", match a.step.as_str() {
+        "coding_filter" => crate::coding::TRANSCRIPT_FIELDS,
+        "population_filter" => crate::population::NIRVANA_FIELDS,
+        _ => crate::join::TRANSCRIPT_FIELDS,
+    });
+    Ok(())
+}
+
 // ---------------------------------------------------------------- paths
 #[derive(Clone, Debug, PartialEq)]
 pub struct Path {

@@ -62,7 +62,8 @@ process CODING_FILTER_NIRVANA {
     time params.judge_time
 
     input:
-    tuple val(stem), path(vcf), path(check), path(records)
+    tuple val(stem), path(vcf), path(check), path(nirvana_json)
+    path protein_coding_ids
     path history_ids
 
     output:
@@ -70,11 +71,23 @@ process CODING_FILTER_NIRVANA {
     path "${stem}_Filter_A.tsv.gz", emit: table
     path "${stem}_Filter_A_Counts.tsv", emit: counts
 
+    // The reader takes, for every record, the transcript entries of the
+    // JSON (variants[].transcripts[]: transcript, source, consequence);
+    // the filter decides from them. Nothing else of the JSON is built.
     script:
     def hist = history_ids ? "--history-ids \"${history_ids}\"" : ''
     """
-    variant_judge coding-filter --vcf "${vcf}" \\
-        --nirvana-records "${records}" ${hist} \\
+    set -o pipefail
+    variant_judge nirvana-query --json "${nirvana_json}" \\
+        --per variants.transcripts --keep-empty \\
+        --where ".source=${params.transcript_source}" \\
+        --fields "\$(variant_judge nirvana-fields --for coding_filter)" \\
+        --counts "${stem}_Filter_A_Reader_Counts.tsv" \\
+    | variant_judge coding-filter --vcf "${vcf}" \\
+        --nirvana-transcripts - \\
+        --protein-coding-ids "${protein_coding_ids}" \\
+        --source "${params.transcript_source}" \\
+        --outside-consequences "${params.outside_consequences}" ${hist} \\
         --out-ids "${stem}_Filter_A_Kept_IDs.txt" \\
         --out-table "${stem}_Filter_A.tsv" \\
         --counts "${stem}_Filter_A_Counts.tsv"
@@ -146,20 +159,33 @@ process POPULATION_FILTER {
     time params.judge_time
 
     input:
-    tuple val(stem), path(ids), path(annotsv), path(evidence), path(links),
-        path(entries)
+    tuple val(stem), path(ids), path(annotsv), path(nirvana_json),
+        path(nirvana_index)
 
     output:
     tuple val(stem), path("${stem}_Population_Filter_Kept_IDs.txt"), emit: ids
     tuple val(stem), path("${stem}_Population_Filter.tsv.gz"), emit: table
     path "${stem}_Population_Filter_Counts.tsv", emit: counts
 
+    // With a Nirvana JSON the reader first takes, for the records to judge
+    // only (read by jumping through the index), the JSON's population
+    // values: the record's own allele (variants[].gnomad, gnomad-exome,
+    // topmed, oneKg) and the entries listed for a symbolic record
+    // (gnomad[], oneKg[], gnomad-cnv[], decipher[]).
     script:
     def av = annotsv ? "--annotsv \"${annotsv}\"" : ''
-    def ev = evidence ? "--evidence \"${evidence}\"" : ''
-    def lk = links && entries ? "--links \"${links}\" --entries \"${entries}\"" : ''
+    def nv = nirvana_json ? '--nirvana-values nirvana_values.tsv.gz' : ''
+    def ix = nirvana_index ? "--index \"${nirvana_index}\"" : ''
+    def json = nirvana_json ?: ''
     """
-    variant_judge population-filter --keep-ids "${ids}" ${av} ${ev} ${lk} \\
+    if [ -n "${json}" ]; then
+        variant_judge nirvana-query --json "${json}" ${ix} --ids "${ids}" \\
+            --fields "\$(variant_judge nirvana-fields --for population_filter)" \\
+            --out nirvana_values.tsv.gz \\
+            --counts "${stem}_Population_Filter_Reader_Counts.tsv"
+    fi
+    variant_judge population-filter --keep-ids "${ids}" ${av} ${nv} \\
+        --test ${params.frequency_test} --alpha ${params.frequency_alpha} \\
         --max-af ${params.max_population_af} \\
         --min-alleles ${params.population_min_alleles} \\
         --min-group-an ${params.min_group_an} \\
@@ -177,9 +203,10 @@ process POPULATION_FILTER {
 
 // The frequency filter, after STIX (user, 23 November 2026: "after the
 // STIX annotations, we can perform the PAF based filtration again (5%),
-// this time include the STIX annotations"): every record Filter B kept
-// gets a row; the population filter's verdict is applied again, then STIX
-// and the cohort.
+// this time include the STIX annotations"; then: "secondary PAF filter is
+// only focused on the STIX annotations"): every record given gets a row
+// with its frequency evidence; decide_by names the tests that may drop a
+// record (the SV workflow: stix).
 process FREQUENCY_FILTER {
     tag "${stem}"
     publishDir params.outdir, mode: 'copy'
@@ -191,6 +218,7 @@ process FREQUENCY_FILTER {
         path(set_vcfs, stageAs: 'sets/*'), val(set_lines),
         path(population_filter)
     path ped
+    val decide_by
 
     output:
     tuple val(stem), path("${stem}_Frequency_Kept_IDs.txt"), emit: ids
@@ -212,6 +240,9 @@ process FREQUENCY_FILTER {
         --stix-frequency-unit ${params.stix_frequency_unit} \\
         --stix-min-reads ${params.stix_min_reads} \\
         --max-cohort-families ${params.max_cohort_families} \\
+        --decide-by "${decide_by}" \\
+        --stix-test ${params.frequency_test} \\
+        --stix-alpha ${params.frequency_alpha} \\
         --out-table "${stem}_Frequency.tsv" \\
         --out-ids "${stem}_Frequency_Kept_IDs.txt" \\
         --counts "${stem}_Frequency_Counts.tsv"

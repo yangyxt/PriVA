@@ -55,10 +55,12 @@ any database:
   SV1  three entries that must not count: a common duplication (another
        type), a common deletion that failed gnomAD's own filter, and a
        common deletion covering half of the record
-  SV8  a 1000 Genomes gain at 20% that wholly contains the record but is
-       ten times its size: it counts by AnnotSV's default (the entry
-       covers the whole record), but the reader keeps such an entry only
-       with --evidence_links all, so SV8 is dropped in that run only
+  SV8  a 1000 Genomes gain at 20% that covers half of the record: it
+       does not count (AnnotSV's default: the entry covers the whole
+       record)
+
+The JSON is block-compressed, as Nirvana writes it, in small blocks: the
+workflow indexes it and reads records by jumping to them.
 
 Use: --write-fixture DIR, then --check-sv / --check-sv-annotation /
 --check-cnv / --check-tr OUTDIR after the workflows ran.
@@ -141,7 +143,7 @@ NIRVANA_POPULATION = {
         listed("gnomAD-SV_DUP_1", "1", 1501, 2500, "duplication", 0.5, 1, 1),
         listed("gnomAD-SV_DEL_1F", "1", 1501, 2500, "deletion", 0.6, 1, 1, failedFilter=True),
         listed("gnomAD-SV_DEL_1H", "1", 2001, 2500, "deletion", 0.5, 0.5, 1)]},
-    "SV8": {"oneKg": [listed("esv8", "X", 100001, 200000, "copy_number_gain", 0.2, 0.1, 0.1,
+    "SV8": {"oneKg": [listed("esv8", "X", 125001, 200000, "copy_number_gain", 0.2, 0.07, 0.07,
                              onekg=True, allAn=5008, allAc=1002)]},
 }
 CNV = [  # id, chrom, pos, alt, end, copy numbers (everyone else normal)
@@ -173,6 +175,20 @@ HEADER = """##fileformat=VCFv4.2
 """
 
 
+def write_block_gzip(path, data, block=300):
+    """Block gzip (BGZF): gzip members that each record their own size, and
+    an empty one at the end."""
+    import struct
+    import zlib
+    with open(path, "wb") as o:
+        for start in list(range(0, len(data), block)) + [None]:
+            chunk = b"" if start is None else data[start:start + block]
+            c = zlib.compressobj(6, zlib.DEFLATED, -15)
+            body = c.compress(chunk) + c.flush()
+            o.write(struct.pack("<4BI2BH2BHH", 31, 139, 8, 4, 0, 0, 255, 6, 66, 67, 2, len(body) + 25))
+            o.write(body + struct.pack("<II", zlib.crc32(chunk), len(chunk)))
+
+
 def write_nirvana_json(path):
     """A made-up Nirvana JSON of Made_Up_SV.vcf, in the layout of
     Illumina Connected Annotations 3.25.1 (no samples section)."""
@@ -199,8 +215,7 @@ def write_nirvana_json(path):
                             "transcripts": txs}]
         lines.append(dump(pos) + ("," if n < len(SV) - 1 else ""))
     lines += ['],"genes":[', dump({"name": "GENEA"}), "]}"]
-    with gzip.open(path, "wt", encoding="utf-8") as o:
-        o.write("\n".join(lines) + "\n")
+    write_block_gzip(path, ("\n".join(lines) + "\n").encode("utf-8"))
 
 
 def write_fixture(d):
@@ -423,9 +438,13 @@ def check_sv(out):
     assert fa["SV5"]["other_end_touches_protein_coding"] == "not_a_record", fa["SV5"]
     with open(os.path.join(out, "Protein_Coding_Transcripts.txt")) as h:
         assert h.read().split() == ["T1", "T3"]
-    rec = {r["variant_id"]: r for r in table(os.path.join(out, "Made_Up_SV_Nirvana_Records.tsv.gz"))}
-    assert rec["SV10"]["protein_coding_transcripts"] == "0", rec["SV10"]
-    assert rec["SV1"]["protein_coding_transcripts"] == "1", rec["SV1"]
+    # the filter counted the JSON's own transcript entries
+    assert fa["SV10"]["protein_coding_transcripts"] == "0", fa["SV10"]
+    assert fa["SV1"]["protein_coding_transcripts"] == "1", fa["SV1"]
+    ix = counts(os.path.join(out, "Made_Up_SV_Nirvana_Index_Counts.tsv"))
+    assert ix["records"] == "13" and ix["genes"] == "1", ix
+    index = table(os.path.join(out, "Made_Up_SV_Nirvana_Index.tsv.gz"))
+    assert [r["section"] for r in index].count("position") == 13, index
     check_after_filter_a(out, no_affected_carrier="3")
     print("sv_workflow: Filter A from Nirvana; expected filters, criteria and classes")
 
@@ -439,34 +458,39 @@ def check_sv_annotation(out):
     print("sv_workflow: Filter A from the annotation file; same classes")
 
 
-def check_sv_all_links(out):
-    """--evidence_links all: the reader keeps the large 1000 Genomes gain
-    that wholly contains SV8, and the population filter counts it."""
-    check_population_filter(out, nirvana=True, all_links=True)
-    f = counts(os.path.join(out, "Made_Up_SV_Frequency_Counts.tsv"))
-    assert f["kept"] == "2" and f["dropped:common_in_databases"] == "2", f
-    rows = {(r["variant_id"], r["family"]) for r in table(os.path.join(out, "Made_Up_SV_SV_Class.tsv"))}
-    assert rows == {("SV1", "FAM1"), ("SV5", "FAM3")}, rows
-    print("sv_workflow with every listed entry: the containing 1000 Genomes gain drops SV8")
-
-
 def check_sv_stix_set_filters(out):
-    """A set with the role filter: 10 of 98 people is an allele frequency
-    of 5.24%, above 5%; STIX was asked only about the records the
-    population filter kept."""
+    """A set with the role filter and --frequency_test value: 10 of 98
+    people is an allele frequency of 5.24%, above 5%; STIX was asked only
+    about the records the population filter kept."""
     f = counts(os.path.join(out, "Made_Up_SV_Frequency_Counts.tsv"))
     assert f["stix_long_role"] == "filter" and f["stix_frequency_unit"] == "alleles", f
+    assert f["stix_test"] == "value" and f["decide_by"] == "stix", f
     assert f.get("dropped:common_in_stix_long") == "1", f
     rows = {r["variant_id"]: r for r in table(os.path.join(out, "Made_Up_SV_Frequency.tsv.gz"))}
     assert rows["SV8"]["frequency_basis"] == "common_in_stix_long", rows["SV8"]
-    # SV2 and SV7 were dropped before STIX: no STIX answer for them
-    assert rows["SV2"]["stix_long_status"] == "not_assessed", rows["SV2"]
-    assert rows["SV7"]["stix_long_status"] == "not_assessed", rows["SV7"]
+    # SV2 and SV7 were dropped before STIX: they have no row here
+    assert set(rows) == {"SV1", "SV5", "SV8"}, rows.keys()
     assert rows["SV1"]["stix_long_status"] == "assessed", rows["SV1"]
     # the set's file holds the two records sent (SV1, SV8), not the two
     # deletions dropped before STIX
     assert f["stix_long_records_in_file"] == "2", f
     print("sv_workflow with a filtering STIX set: dropped above 5% as an allele frequency")
+
+
+def check_sv_stix_binomial(out):
+    """The same set with the binomial test (the default): 10 of 98 people
+    is above the limit's 9.75% of people, but well within chance, so the
+    record stays; the test's numbers are in the pooled columns."""
+    f = counts(os.path.join(out, "Made_Up_SV_Frequency_Counts.tsv"))
+    assert f["stix_test"] == "binomial" and f["stix_alpha"] == "0.01", f
+    assert "dropped:common_in_stix_long" not in f and f["kept"] == "3", f
+    rows = {r["variant_id"]: r for r in table(os.path.join(out, "Made_Up_SV_Frequency.tsv.gz"))}
+    r = rows["SV8"]
+    assert (r["stix_pooled_sets"], r["stix_pooled_people"], r["stix_pooled_people_with_evidence"]) == \
+        ("long", "98", "10"), r
+    assert 0.3 < float(r["stix_pooled_p_above_limit"]) < 0.7, r
+    assert r["frequency_verdict"] == "kept", r
+    print("sv_workflow with a filtering STIX set and the binomial test: 10 of 98 people is within chance")
 
 
 def check_sv_stix_people(out):
@@ -477,14 +501,15 @@ def check_sv_stix_people(out):
     print("sv_workflow with STIX compared as a share of people: kept below the limit")
 
 
-def check_population_filter(out, nirvana, all_links=False):
+def check_population_filter(out, nirvana):
     """The population filter: SV2 by gnomAD-SV through the ready table
-    (a group at 6%); with Nirvana's entries also SV7, and SV8 only when
-    the reader kept every listed entry."""
+    (a group at 6% of 20,000 alleles: far beyond chance at 5%); with the
+    JSON's entries also SV7."""
     p = counts(os.path.join(out, "Made_Up_SV_Population_Filter_Counts.tsv"))
     rows = {r["variant_id"]: r for r in table(os.path.join(out, "Made_Up_SV_Population_Filter.tsv.gz"))}
     assert set(rows) == {"SV1", "SV2", "SV5", "SV7", "SV8"}, rows.keys()
     assert p["max_af"] == "0.05" and p["min_record_share"] == "1" and p["reciprocal"] == "no", p
+    assert p["test"] == "binomial" and p["alpha"] == "0.01", p
     assert (rows["SV2"]["population_verdict"], rows["SV2"]["population_basis"]) == \
         ("dropped", "common_in:annotsv_gnomad_sv"), rows["SV2"]
     assert rows["SV2"]["population_max_af"] == "0.060000", rows["SV2"]
@@ -499,15 +524,13 @@ def check_population_filter(out, nirvana, all_links=False):
         assert rows["SV1"]["population_failed_filter_max_af"] == "0.600000", rows["SV1"]
         assert p["kept_though_above_limit_at_a_site_that_failed_its_filter"] == "1", p
         dropped.add("SV7")
-        if all_links:
-            assert rows["SV8"]["population_basis"] == "common_in:nirvana_onekg_sv", rows["SV8"]
-            assert int(p["links_marked_unrelated_by_the_reader"]) > 0, p
-            dropped.add("SV8")
-        else:
-            assert rows["SV8"]["population_verdict"] == "kept", rows["SV8"]
-            assert p["links_marked_unrelated_by_the_reader"] == "0", p
+        # SV8: the common gain covers half of the record only
+        assert rows["SV8"]["population_verdict"] == "kept", rows["SV8"]
+        assert p["entries_not_covering_the_record:nirvana_onekg_sv"] == "1", p
+        assert p["nirvana_values_given"] == "yes" and p["nirvana_records_read"] == "5", p
+        assert float(rows["SV7"]["population_min_p"]) < 1e-10, rows["SV7"]
     else:
-        assert p["nirvana_evidence_given"] == "no", p
+        assert p["nirvana_values_given"] == "no", p
     assert {i for i, r in rows.items() if r["population_verdict"] == "dropped"} == dropped, rows
     with open(os.path.join(out, "Made_Up_SV_Population_Filter_Kept_IDs.txt")) as h:
         assert set(h.read().split()) == set(rows) - dropped
@@ -521,17 +544,22 @@ def check_after_filter_a(out, no_affected_carrier, nirvana=True):
     assert b["dropped_unaffected_hom_or_hemi"] == "1", b
     assert b["carrier_calls_failed_filter_read_as_missing"] == "1", b
     check_population_filter(out, nirvana)
+    # after STIX only STIX decides: the records the population filter kept
+    # each get a row, and without STIX none is dropped
     f = counts(os.path.join(out, "Made_Up_SV_Frequency_Counts.tsv"))
-    assert f["kept"] == "3" and f["dropped:common_in_databases"] == "1", f
-    assert f["population_filter_table_given"] == "yes", f
-    # SV7: recurrent in the cohort, and with Nirvana's entries also common
-    seven = "dropped:common_in_databases+recurrent_in_cohort" if nirvana else "dropped:recurrent_in_cohort"
-    assert f[seven] == "1", f
+    kept = {"SV1", "SV5", "SV8"} if nirvana else {"SV1", "SV5", "SV7", "SV8"}
+    assert f["kept"] == str(len(kept)) and not [k for k in f if k.startswith("dropped:")], f
+    assert f["population_filter_table_given"] == "yes" and f["decide_by"] == "stix", f
     freq = {r["variant_id"]: r for r in table(os.path.join(out, "Made_Up_SV_Frequency.tsv.gz"))}
-    assert set(freq) == {"SV1", "SV2", "SV5", "SV7", "SV8"}, freq.keys()
-    assert (freq["SV2"]["population_max_af"], freq["SV2"]["population_max_source"]) == \
-        ("0.060000", "annotsv_gnomad_sv"), freq["SV2"]
+    assert set(freq) == kept, freq.keys()
+    assert (freq["SV1"]["population_basis"], freq["SV1"]["frequency_verdict"]) == ("no_source", "kept"), freq["SV1"]
     rows = {(r["variant_id"], r["family"]): r for r in table(os.path.join(out, "Made_Up_SV_SV_Class.tsv"))}
+    if not nirvana:
+        # SV7 (three families) is no longer dropped as recurrent: the
+        # cohort's families are reported, not judged
+        assert freq["SV7"]["cohort_families_with_record"] == "3", freq["SV7"]
+        assert {k[0] for k in rows} == {"SV1", "SV5", "SV7", "SV8"}, rows.keys()
+        rows = {k: r for k, r in rows.items() if k[0] != "SV7"}
     assert set(rows) == {("SV1", "FAM1"), ("SV5", "FAM3"), ("SV8", "FAM2")}, rows.keys()
     sv1 = rows[("SV1", "FAM1")]
     assert sv1["class"] == "Pathogenic" and sv1["source"] == "DENOVO", sv1
@@ -647,8 +675,8 @@ def main():
         check_sv(a[1])
     elif a[:1] == ["--check-sv-annotation"]:
         check_sv_annotation(a[1])
-    elif a[:1] == ["--check-sv-all-links"]:
-        check_sv_all_links(a[1])
+    elif a[:1] == ["--check-sv-stix-binomial"]:
+        check_sv_stix_binomial(a[1])
     elif a[:1] == ["--check-sv-stix-set-filters"]:
         check_sv_stix_set_filters(a[1])
     elif a[:1] == ["--check-sv-stix-people"]:

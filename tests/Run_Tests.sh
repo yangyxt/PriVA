@@ -234,17 +234,6 @@ if ls -d "$tmp"/stix_index_copy_* > /dev/null 2>&1; then
     echo "a private copy of a STIX index was left behind" >&2
     exit 1
 fi
-# the reader keeps every listed entry: the large 1000 Genomes gain that
-# wholly contains SV8 counts for the population filter (AnnotSV's default)
-nf --action sv_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
-    --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
-    --nirvana_json "$tmp/cohort/Made_Up_SV.json.gz" \
-    --annotation "$tmp/cohort/Made_Up.gtf" \
-    --population_table "$tmp/cohort/Made_Up_Population.tsv" \
-    --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
-    --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
-    --evidence_links all --judge_memory '1 GB'
-python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-all-links "$tmp/out"
 # a STIX set with the role filter drops above 5% as an allele frequency;
 # STIX is asked only about the records the population filter kept
 sed 's/\treport\t/\tfilter\t/' "$tmp/cohort/stix_sets.tsv" \
@@ -255,8 +244,19 @@ PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
     --annotation "$tmp/cohort/Made_Up.gtf" \
     --population_table "$tmp/cohort/Made_Up_Population.tsv" \
     --stix_sets "$tmp/cohort/stix_sets_filter.tsv" --stix_copy_index_to "$tmp" \
+    --frequency_test value \
     --judge_memory '1 GB' --stix_jobs 2 --stix_memory '1 GB'
 python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-stix-set-filters "$tmp/out"
+# the same with the binomial test (the default): 10 of 98 people is within
+# chance at the limit, so the record stays
+PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
+    --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
+    --nirvana_json "$tmp/cohort/Made_Up_SV.json.gz" \
+    --annotation "$tmp/cohort/Made_Up.gtf" \
+    --population_table "$tmp/cohort/Made_Up_Population.tsv" \
+    --stix_sets "$tmp/cohort/stix_sets_filter.tsv" --stix_copy_index_to "$tmp" \
+    --judge_memory '1 GB' --stix_jobs 2 --stix_memory '1 GB'
+python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-stix-binomial "$tmp/out"
 # the same compared as a share of people, with a limit above 10 of 98
 PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
     --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
@@ -265,6 +265,7 @@ PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
     --population_table "$tmp/cohort/Made_Up_Population.tsv" \
     --stix_sets "$tmp/cohort/stix_sets_filter.tsv" --stix_copy_index_to "$tmp" \
     --stix_frequency_unit people --max_stix_frequency 0.11 \
+    --frequency_test value \
     --judge_memory '1 GB' --stix_jobs 2 --stix_memory '1 GB'
 python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-stix-people "$tmp/out"
 # the limit's old name stops the run instead of being ignored

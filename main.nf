@@ -29,6 +29,7 @@ include { CODING_FILTER_NIRVANA } from './modules/cohort_steps'
 include { PEDIGREE_FILTER } from './modules/cohort_steps'
 include { SITES_VCF as STIX_SITES } from './modules/cohort_steps'
 include { SITES_VCF as ANNOTSV_SITES } from './modules/cohort_steps'
+include { POPULATION_FILTER } from './modules/cohort_steps'
 include { FREQUENCY_FILTER } from './modules/cohort_steps'
 include { SV_CLASSIFY } from './modules/cohort_steps'
 include { CNV_CLASSIFY } from './modules/cohort_steps'
@@ -63,6 +64,10 @@ def stixBeds() {
 }
 
 workflow {
+    if( params.max_stix_share != null ) {
+        error "--max_stix_share is now --max_stix_frequency (with " +
+            "--stix_frequency_unit people it is the share of people, as before)"
+    }
     need('outdir')
     if( params.action == 'nirvana_reader' ) {
         jsons = channel
@@ -254,9 +259,51 @@ workflow {
             error "--filter_a_source must be nirvana or annotation"
         }
         fb = PEDIGREE_FILTER(vcfs.join(fa.ids), ped, 'sv')
+        // population frequency from the databases, before STIX: gnomAD-SV
+        // v4.1 and the benign layer through AnnotSV on the records Filter
+        // B kept (or a ready table), and the Nirvana reader's evidence
+        if( params.annotsv_env ) {
+            sites = ANNOTSV_SITES(vcfs.join(fb.ids), 'annotsv')
+            users = params.annotsv_user_files
+                ? file(params.annotsv_user_files, checkIfExists: true) : []
+            table = RUN_ANNOTSV(sites.vcf, params.annotsv_env,
+                params.annotsv_annotations ?: '', params.annotsv_tx,
+                params.annotsv_min_size, users,
+                Math.round(params.same_allele_min_overlap * 100)).table
+            coll = COLLECT_ANNOTSV(table.join(sites.records),
+                params.annotsv_min_size, params.same_allele_min_overlap,
+                params.same_allele_min_size_similarity,
+                params.same_allele_insertion_distance,
+                params.gnomad_sv_prefix)
+            pop = coll.collected.map { x -> tuple(
+                x.name.replaceAll(/_AnnotSV_Collected\.tsv$/, ''), x) }
+            popCounts = sites.counts.mix(coll.counts)
+        }
+        else {
+            ready = params.population_table
+                ? file(params.population_table, checkIfExists: true) : []
+            pop = fb.ids.map { s, _i -> tuple(s, ready) }
+            popCounts = channel.empty()
+        }
+        if( params.filter_a_source == 'nirvana' ) {
+            nirvanaEvidence = reader.evidence
+                .map { f -> tuple(f.name.replaceAll(
+                    /_Nirvana_Evidence\.tsv\.gz$/, ''), f) }
+                .join(reader.evidence_links.map { f -> tuple(
+                    f.name.replaceAll(
+                        /_Nirvana_Evidence_Links\.tsv\.gz$/, ''), f) })
+                .join(reader.evidence_entries.map { f -> tuple(
+                    f.name.replaceAll(
+                        /_Nirvana_Evidence_Entries\.tsv\.gz$/, ''), f) })
+        }
+        else {
+            nirvanaEvidence = fb.ids.map { s, _i -> tuple(s, [], [], []) }
+        }
+        pf = POPULATION_FILTER(fb.ids.join(pop).join(nirvanaEvidence))
+        // STIX is asked about the records the population filter kept
         setRows = stixSetRows()
         if( params.stix_index || setRows ) {
-            stixSites = STIX_SITES(vcfs.join(fb.ids), 'stix').vcf
+            stixSites = STIX_SITES(vcfs.join(pf.ids), 'stix').vcf
         }
         if( params.stix_index ) {
             st = STIX_ANNOTATE(stixSites,
@@ -276,36 +323,12 @@ workflow {
             stSets = fb.ids.map { s, _i -> tuple(s, [], '') }
             stSetCounts = channel.empty()
         }
-        // population frequency: gnomAD-SV v4.1 through AnnotSV on the
-        // records Filter B kept (or a ready table); STIX above
-        if( params.annotsv_env ) {
-            sites = ANNOTSV_SITES(vcfs.join(fb.ids), 'annotsv')
-            users = params.annotsv_user_files
-                ? file(params.annotsv_user_files, checkIfExists: true) : []
-            table = RUN_ANNOTSV(sites.vcf, params.annotsv_env,
-                params.annotsv_annotations ?: '', params.annotsv_tx,
-                params.annotsv_min_size, users,
-                Math.round(params.same_allele_min_overlap * 100)).table
-            coll = COLLECT_ANNOTSV(table.join(sites.records),
-                params.annotsv_min_size, params.same_allele_min_overlap,
-                params.same_allele_min_size_similarity,
-                params.same_allele_insertion_distance,
-                params.gnomad_sv_prefix)
-            pop = coll.collected.map { x -> tuple(
-                x.name.replaceAll(/_AnnotSV_Collected\.tsv$/, ''), x) }
-            freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(pop)
-                .join(st).join(stSets), ped)
-            counts = fa.counts.mix(fb.counts, sites.counts, coll.counts,
-                stSetCounts, freq.counts)
-        }
-        else {
-            ready = params.population_table
-                ? file(params.population_table, checkIfExists: true) : []
-            freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(st)
-                .join(stSets).map { s, c, i, x, v, l ->
-                    tuple(s, c, i, ready, x, v, l) }, ped)
-            counts = fa.counts.mix(fb.counts, stSetCounts, freq.counts)
-        }
+        // the frequency filter again, with STIX: every record Filter B
+        // kept gets a row
+        freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(pop).join(st)
+            .join(stSets).join(pf.table), ped)
+        counts = fa.counts.mix(fb.counts, popCounts, pf.counts, stSetCounts,
+            freq.counts)
         // class: needs the criteria table of acmg_criteria for the records
         // the frequency filter kept (run the concept steps on those, then
         // this workflow again with -resume and --criteria_table)
@@ -346,9 +369,14 @@ workflow {
             params.same_allele_insertion_distance, params.gnomad_sv_prefix)
         collected = coll.collected.map { x -> tuple(
             x.name.replaceAll(/_AnnotSV_Collected\.tsv$/, ''), x) }
+        // the population filter (AnnotSV's benign layer and gnomAD-SV;
+        // this workflow has no Nirvana reader), then STIX on its kept
+        // records
+        pf = POPULATION_FILTER(fb.ids.join(collected)
+            .map { s, i, c -> tuple(s, i, c, [], [], []) })
         setRows = stixSetRows()
         if( params.stix_index || setRows ) {
-            stixSites = STIX_SITES(cat.vcf.join(fb.ids), 'stix').vcf
+            stixSites = STIX_SITES(cat.vcf.join(pf.ids), 'stix').vcf
         }
         if( params.stix_index ) {
             st = STIX_ANNOTATE(stixSites,
@@ -369,12 +397,13 @@ workflow {
             stSetCounts = channel.empty()
         }
         freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(collected)
-            .join(st).join(stSets), ped)
+            .join(st).join(stSets).join(pf.table), ped)
         gate = params.gene_gate
             ? file(params.gene_gate, checkIfExists: true) : []
         cls = CNV_CLASSIFY(collected.join(fb.evidence).join(freq.ids), gate)
         WORKFLOW_REPORT(cat.counts.mix(fa.counts, fb.counts, sites.counts,
-            coll.counts, stSetCounts, freq.counts, cls.counts).collect(),
+            coll.counts, pf.counts, stSetCounts, freq.counts,
+            cls.counts).collect(),
             params.cnv_stem)
     }
     else if( params.action == 'tr_workflow' ) {

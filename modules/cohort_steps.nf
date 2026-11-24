@@ -3,7 +3,8 @@
 // for SV records from Nirvana's record table, for CNV records from the
 // annotation file),
 // Filter B (PriVA's pedigree filter, with the family evidence), sites
-// files for STIX or AnnotSV, the frequency filter, and the class steps.
+// files for STIX or AnnotSV, the population filter (the databases, before
+// STIX), the frequency filter (again, with STIX), and the class steps.
 // All run the Rust program variant_judge (folder variant_judge/), which
 // must be on PATH.
 
@@ -131,6 +132,54 @@ process SITES_VCF {
     """
 }
 
+// The population filter (user, 23 November 2026: "insert a nextflow task
+// before the STIX annotation, to just remove the gnomAD-SV or other
+// database based high frequency (> 5%) variants (annotated by NirVanna and
+// AnnotSV) ... If an SV is considered > 5% by any source, filter it out"):
+// the records Filter B kept, judged by the collected AnnotSV table and the
+// Nirvana reader's evidence tables, whichever are given. Only its kept
+// records go to STIX.
+process POPULATION_FILTER {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(ids), path(annotsv), path(evidence), path(links),
+        path(entries)
+
+    output:
+    tuple val(stem), path("${stem}_Population_Filter_Kept_IDs.txt"), emit: ids
+    tuple val(stem), path("${stem}_Population_Filter.tsv.gz"), emit: table
+    path "${stem}_Population_Filter_Counts.tsv", emit: counts
+
+    script:
+    def av = annotsv ? "--annotsv \"${annotsv}\"" : ''
+    def ev = evidence ? "--evidence \"${evidence}\"" : ''
+    def lk = links && entries ? "--links \"${links}\" --entries \"${entries}\"" : ''
+    """
+    variant_judge population-filter --keep-ids "${ids}" ${av} ${ev} ${lk} \\
+        --max-af ${params.max_population_af} \\
+        --min-alleles ${params.population_min_alleles} \\
+        --min-group-an ${params.min_group_an} \\
+        --groups "${params.population_groups}" \\
+        --min-record-share ${params.population_min_record_share} \\
+        --reciprocal ${params.population_reciprocal} \\
+        --use-failed-filter ${params.population_use_failed_filter} \\
+        --sources "${params.population_sources}" \\
+        --out-table "${stem}_Population_Filter.tsv" \\
+        --out-ids "${stem}_Population_Filter_Kept_IDs.txt" \\
+        --counts "${stem}_Population_Filter_Counts.tsv"
+    gzip -n "${stem}_Population_Filter.tsv"
+    """
+}
+
+// The frequency filter, after STIX (user, 23 November 2026: "after the
+// STIX annotations, we can perform the PAF based filtration again (5%),
+// this time include the STIX annotations"): every record Filter B kept
+// gets a row; the population filter's verdict is applied again, then STIX
+// and the cohort.
 process FREQUENCY_FILTER {
     tag "${stem}"
     publishDir params.outdir, mode: 'copy'
@@ -139,7 +188,8 @@ process FREQUENCY_FILTER {
 
     input:
     tuple val(stem), path(cohort), path(ids), path(population), path(stix),
-        path(set_vcfs, stageAs: 'sets/*'), val(set_lines)
+        path(set_vcfs, stageAs: 'sets/*'), val(set_lines),
+        path(population_filter)
     path ped
 
     output:
@@ -151,13 +201,15 @@ process FREQUENCY_FILTER {
     def pop = population ? "--population \"${population}\"" : ''
     def sx = stix ? "--stix \"${stix}\"" : ''
     def ss = set_lines ? '--stix-sets sets.tsv' : ''
+    def pf = population_filter ? "--population-filter \"${population_filter}\"" : ''
     """
     printf '%s\\n' 'set\trole\tmin_reads\ttypes\tpeople\tvcf' '${set_lines}' > sets.tsv
     variant_judge frequency --cohort "${cohort}" --keep-ids "${ids}" \\
-        ${pop} ${sx} ${ss} --ped "${ped}" \\
+        ${pop} ${sx} ${ss} ${pf} --ped "${ped}" \\
         --max-population-af ${params.max_population_af} \\
         --min-group-an ${params.min_group_an} \\
-        --max-stix-share ${params.max_stix_share} \\
+        --max-stix-frequency ${params.max_stix_frequency} \\
+        --stix-frequency-unit ${params.stix_frequency_unit} \\
         --stix-min-reads ${params.stix_min_reads} \\
         --max-cohort-families ${params.max_cohort_families} \\
         --out-table "${stem}_Frequency.tsv" \\

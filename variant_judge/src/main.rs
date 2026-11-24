@@ -21,6 +21,7 @@ mod join;
 mod lists;
 mod nirvana;
 mod ped;
+mod population;
 mod priva_cache;
 mod sites;
 mod spans;
@@ -78,6 +79,9 @@ enum Cmd {
     CodingFilter(coding::Args),
     /// Filter B (PriVA's pedigree filter) and family evidence
     Family(family::Args),
+    /// The population filter: records the population databases call common
+    /// (AnnotSV and Nirvana), judged before STIX
+    PopulationFilter(population::Args),
     /// Frequency evidence (STIX, gnomAD-SV, cohort) and the frequency filter
     Frequency(frequency::Args),
     /// gnomAD-SV sites as AnnotSV user files, one per SV type
@@ -121,6 +125,7 @@ fn main() {
         Cmd::CheckSamples(a) => checks::run(a),
         Cmd::CodingFilter(a) => coding::run(a),
         Cmd::Family(a) => family::run(a),
+        Cmd::PopulationFilter(a) => population::run(a),
         Cmd::Frequency(a) => frequency::run(a),
         Cmd::GnomadSvFiles(a) => gnomad::run(a),
         Cmd::AnnotsvInput(a) => annotsv::input(a),

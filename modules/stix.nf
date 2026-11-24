@@ -184,10 +184,15 @@ process STIX_TRUTH_CHECK {
     path "${stem}_STIX_Check_Counts.tsv", emit: counts
 
     script:
+    // the check compares the share of samples with evidence: with the unit
+    // 'alleles' the limit is the share of people that allele frequency
+    // gives (1 - (1 - frequency)^2)
+    def f = params.max_stix_frequency as double
+    def share = params.stix_frequency_unit == 'alleles' ? 1 - (1 - f) * (1 - f) : f
     """
     variant_judge stix-check --stix "${stix_vcf}" --truth "${truth}" \\
         --max-reads ${params.stix_check_max_reads} \\
-        --max-stix-share ${params.max_stix_share} \\
+        --max-stix-share ${share} \\
         --max-population-af ${params.max_population_af} \\
         --out "${stem}_STIX_Check.tsv" \\
         --counts "${stem}_STIX_Check_Counts.tsv"

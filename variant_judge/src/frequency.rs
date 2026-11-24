@@ -21,8 +21,19 @@
 //! A record is dropped when one source shows it common; a record no
 //! source assessed stays (missing frequency is not proof of rarity, but
 //! it is not a reason to drop either).
+//! Since 23 November 2026 (user: "after the STIX annotations, we can
+//! perform the PAF based filtration again (5%), this time include the STIX
+//! annotations") the step also takes the table of the population filter
+//! (--population-filter), which ran before STIX: its verdict is applied
+//! again here (common_in_databases) and replaces this step's own gnomAD-SV
+//! test, and its highest value is carried into the table. STIX counts
+//! people with evidence, not alleles: with --stix-frequency-unit alleles
+//! the share of people is turned into an allele frequency (1 - sqrt(1 -
+//! share), Hardy-Weinberg) before it is compared with the limit, so that
+//! STIX and the databases are held to the same allele frequency.
 use crate::io::{create, field, put, put_str, read_ids, write_counts, Res, Tsv};
 use crate::ped::Ped;
+use crate::population::{allele_frequency_of_people_share, people_share_of_allele_frequency};
 use crate::sv::upper;
 use crate::vcf::{Rec, Vcf};
 use clap::Args as ClapArgs;
@@ -59,9 +70,18 @@ pub struct Args {
     pub max_population_af: f64,
     #[arg(long, default_value_t = 2000)]
     pub min_group_an: u64,
-    /// Drop when the share of STIX samples with evidence is above this
+    /// Table of the population filter (population-filter): a record it
+    /// dropped is dropped here too, and this step's own gnomAD-SV test is
+    /// left to it
+    #[arg(long)]
+    pub population_filter: Option<String>,
+    /// Drop when STIX's value is above this
     #[arg(long, default_value_t = 0.01)]
-    pub max_stix_share: f64,
+    pub max_stix_frequency: f64,
+    /// What --max-stix-frequency is compared with: people (the share of
+    /// people with evidence) or alleles (that share as an allele frequency)
+    #[arg(long, default_value = "people")]
+    pub stix_frequency_unit: String,
     /// A STIX sample has evidence with at least this many supporting
     /// reads; above STIX's own threshold it needs STIX_SAMPLE_DEPTH
     #[arg(long, default_value_t = 1)]
@@ -77,11 +97,12 @@ pub struct Args {
     pub counts: String,
 }
 
-pub const COLUMNS: [&str; 15] = [
+pub const COLUMNS: [&str; 19] = [
     "variant_id", "stix_status", "stix_samples", "stix_samples_with_evidence", "stix_share",
     "gnomad_sv_status", "gnomad_sv_af", "gnomad_sv_grpmax_af", "gnomad_sv_grpmax_an",
     "gnomad_sv_homozygotes", "gnomad_sv_an", "cohort_families_with_record",
     "cohort_family_share", "frequency_verdict", "frequency_basis",
+    "stix_allele_frequency", "population_basis", "population_max_af", "population_max_source",
 ];
 
 /// Every indexed sample and the read count of each sample with any
@@ -134,7 +155,8 @@ fn num(s: &str) -> Option<f64> {
 }
 
 /// Columns each STIX set adds to the table.
-pub const SET_COLUMNS: [&str; 5] = ["status", "people", "people_with_evidence", "share", "p_above_limit"];
+pub const SET_COLUMNS: [&str; 6] = ["status", "people", "people_with_evidence", "share", "p_above_limit",
+    "allele_frequency"];
 
 /// One extra STIX sample set.
 struct StixSet {
@@ -261,6 +283,29 @@ fn read_sets(path: &str) -> Res<Vec<StixSet>> {
 
 pub fn run(a: Args) -> Res<()> {
     let keep: Option<HashSet<String>> = match &a.keep_ids { Some(p) => Some(read_ids(p)?), None => None };
+    let alleles = match a.stix_frequency_unit.as_str() {
+        "alleles" => true,
+        "people" => false,
+        x => return Err(format!("--stix-frequency-unit must be people or alleles, not '{}'", x)),
+    };
+    // what STIX's share of people is compared with, and the share of
+    // people the limit stands for (for the chance column of the sets)
+    let stix_value = |share: f64| if alleles { allele_frequency_of_people_share(share) } else { share };
+    let people_limit = if alleles { people_share_of_allele_frequency(a.max_stix_frequency) } else { a.max_stix_frequency };
+    // the population filter's verdict, basis, highest value and its source
+    let mut filtered: HashMap<String, [String; 4]> = HashMap::new();
+    if let Some(p) = &a.population_filter {
+        let mut t = Tsv::open(p)?;
+        let c: Vec<usize> = ["variant_id", "population_verdict", "population_basis", "population_max_af",
+            "population_max_source"].iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
+        while let Some(row) = t.row()? {
+            let verdict = field(&row, c[1]);
+            if verdict != "kept" && verdict != "dropped" {
+                return Err(format!("{}: population_verdict '{}' is neither kept nor dropped", p, verdict));
+            }
+            filtered.insert(field(&row, c[0]).to_string(), std::array::from_fn(|i| field(&row, c[i + 1]).to_string()));
+        }
+    }
     let families = Ped::read(&a.ped)?.families.len() as u64;
     // gnomAD-SV columns, first row per record
     let wanted = ["gnomad_sv_status", "gnomad_sv_af", "gnomad_sv_grpmax_af", "gnomad_sv_grpmax_an",
@@ -323,10 +368,17 @@ pub fn run(a: Args) -> Res<()> {
         let g_grp = num(&p[2]).filter(|_| num(&p[3]).map_or(false, |an| an >= a.min_group_an as f64));
         let g_max = match (g_af, g_grp) { (Some(x), Some(y)) => Some(x.max(y)), (x, y) => x.or(y) };
         let mut reasons = Vec::new();
-        if g_status == "matched" && g_max.map_or(false, |x| x > a.max_population_af) {
+        let by_databases = filtered.get(&id);
+        if a.population_filter.is_some() {
+            match by_databases {
+                Some(v) if v[0] == "dropped" => reasons.push("common_in_databases".to_string()),
+                Some(_) => {}
+                None => return Err(format!("{} is not in the population filter's table", id)),
+            }
+        } else if g_status == "matched" && g_max.map_or(false, |x| x > a.max_population_af) {
             reasons.push("common_in_gnomad_sv".to_string());
         }
-        if st_status == "assessed" && st_share > a.max_stix_share {
+        if st_status == "assessed" && stix_value(st_share) > a.max_stix_frequency {
             reasons.push("common_in_stix".to_string());
         }
         let mut set_values: Vec<String> = Vec::new();
@@ -335,12 +387,14 @@ pub fn run(a: Args) -> Res<()> {
                 Some((n, k)) if *n > 0 => {
                     let share = *k as f64 / *n as f64;
                     set_values.extend(["assessed".to_string(), n.to_string(), k.to_string(), format!("{:.4}", share),
-                        format!("{:.4e}", upper(*k, *n, a.max_stix_share))]);
-                    if s.drops && share > a.max_stix_share {
+                        format!("{:.4e}", upper(*k, *n, people_limit)),
+                        format!("{:.4}", allele_frequency_of_people_share(share))]);
+                    if s.drops && stix_value(share) > a.max_stix_frequency {
                         reasons.push(format!("common_in_stix_{}", s.name));
                     }
                 }
-                _ => set_values.extend(["not_assessed".to_string(), ".".into(), ".".into(), ".".into(), ".".into()]),
+                _ => set_values.extend(["not_assessed".to_string(), ".".into(), ".".into(), ".".into(), ".".into(),
+                    ".".into()]),
             }
         }
         if fams > a.max_cohort_families {
@@ -349,6 +403,7 @@ pub fn run(a: Args) -> Res<()> {
         let mut assessed: Vec<String> = [
             (st_status == "assessed", "stix"),
             (g_status != "not_assessed", "gnomad_sv"),
+            (by_databases.is_some_and(|v| v[1].starts_with("assessed_by:")), "databases"),
         ].iter().filter(|x| x.0).map(|x| x.1.to_string()).collect();
         assessed.extend(sets.iter().filter(|s| s.drops && s.counts.get(&id).is_some_and(|c| c.0 > 0))
             .map(|s| format!("stix_{}", s.name)));
@@ -359,10 +414,14 @@ pub fn run(a: Args) -> Res<()> {
             writeln!(ids, "{}", id).map_err(|e| e.to_string())?;
         }
         let share = if st_share.is_nan() { ".".to_string() } else { format!("{:.4}", st_share) };
+        let stix_af = if st_share.is_nan() { ".".to_string() }
+            else { format!("{:.4}", allele_frequency_of_people_share(st_share)) };
+        let from_filter = |i: usize| by_databases.map_or(".".to_string(), |v| v[i].clone());
         let mut row = vec![id, st_status.into(), st_n, st_with, share, g_status,
             p[1].clone(), p[2].clone(), p[3].clone(), p[4].clone(), p[5].clone(),
             fams.to_string(), format!("{:.4}", fam_share), verdict.into(),
-            if reasons.is_empty() { format!("assessed_by:{}", assessed.join("+")) } else { reasons.join("+") }];
+            if reasons.is_empty() { format!("assessed_by:{}", assessed.join("+")) } else { reasons.join("+") },
+            stix_af, from_filter(1), from_filter(2), from_filter(3)];
         row.extend(set_values);
         put(&mut out, &row)?;
     }
@@ -374,7 +433,9 @@ pub fn run(a: Args) -> Res<()> {
         ("stix_insertions_not_used".to_string(), stix_insertions.to_string()),
         ("gnomad_sv_records_in_table".to_string(), pop.len().to_string()),
         ("max_population_af".to_string(), a.max_population_af.to_string()),
-        ("max_stix_share".to_string(), a.max_stix_share.to_string()),
+        ("max_stix_frequency".to_string(), a.max_stix_frequency.to_string()),
+        ("stix_frequency_unit".to_string(), a.stix_frequency_unit.clone()),
+        ("population_filter_table_given".to_string(), if a.population_filter.is_some() { "yes" } else { "no" }.to_string()),
         ("stix_min_reads".to_string(), a.stix_min_reads.to_string()),
         ("max_cohort_families".to_string(), a.max_cohort_families.to_string()),
     ];

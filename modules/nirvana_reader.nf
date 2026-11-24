@@ -59,6 +59,9 @@ process NIRVANA_READER {
         --transcript-set "${transcript_set}" \\
         --biotypes "${biotypes}" \\
         --outside-consequences "${outside_consequences}" \\
-        --annotator-prefix "${annotator_prefix}" ${mane_arg} ${coding_arg}
+        --annotator-prefix "${annotator_prefix}" \\
+        --evidence-links "${params.evidence_links}" \\
+        --min-mutual-overlap ${params.min_mutual_overlap} \\
+        --min-inside-share ${params.min_inside_share} ${mane_arg} ${coding_arg}
     """
 }

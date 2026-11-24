@@ -1,8 +1,10 @@
 //! The values Nirvana attaches to a record from its data sources, besides
 //! the transcripts (user, 23 November 2026: "in the first NirVanna reader
 //! step, you should read all usefull annotation values NirVanna provides").
-//! The reader only reads and writes them: it applies no cutoff and judges no
-//! match. Later steps decide what a value means for a record.
+//! The values are written as Nirvana gives them. Of the entries a source
+//! lists for a structural variant, only the related ones are kept (see
+//! "Which listed entries are kept"); whether a kept entry is the same
+//! variant as the record is for a later step to decide.
 //!
 //! Nirvana annotates a record by one of two routes:
 //!
@@ -22,7 +24,38 @@
 //!   _Nirvana_Evidence_Links.tsv.gz    one row per record and source entry
 //!   _Nirvana_Evidence_Entries.tsv.gz  one row per distinct source entry
 //!
-//! An entry is written once, the first time a record lists it. When a
+//! Which listed entries are kept (user, 23 November 2026). Nirvana lists
+//! every entry that overlaps the record at all: no least overlap, no
+//! comparison of type or size (NsiReader.GetAnnotation of its last public
+//! source, 3.18.1). Most of them say nothing about the record, so a link is
+//! kept only when
+//!
+//!   frequency sources   gnomAD-SV, gnomAD CNV, 1000 Genomes, DECIPHER
+//!                       ("low mutual overlap means nothing and can be
+//!                       ignored"): the entry has the record's type and the
+//!                       mutual overlap is --min-mutual-overlap or more;
+//!   classified sources  ClinVar, ClinGen, MITOMAP ("keep the same SV type
+//!                       but query is much larger span cases"): the entry
+//!                       has the record's type, and the mutual overlap is
+//!                       that large or the entry lies inside the record
+//!                       (entry_share of --min-inside-share or more);
+//!   dosage map          every listed region (my choice: a record that cuts
+//!                       into a dosage-sensitive region matters at any
+//!                       overlap);
+//!   small-variant route every ClinVar entry Nirvana gives (they start at
+//!                       the record's position; allele_specific marks the
+//!                       record's own allele).
+//!
+//! Type: gains (tandem duplication, duplication, copy number gain), losses
+//! (deletion, copy number loss, mobile element deletion), inversions and
+//! insertions each match their own kind; an entry typed copy number
+//! variation matches a gain or a loss and is marked either_direction;
+//! DECIPHER regions have no type and are kept for gains and losses only.
+//! Breakends and insertions get no overlap shares from Nirvana, so only
+//! their dosage-map links are kept. Every dropped link is counted by its
+//! reason; --evidence-links all keeps them all, marked.
+//!
+//! An entry is written once, the first time a kept link names it. When a
 //! source lists the same identifier again with other values (ClinGen and
 //! DECIPHER do), that version is written too, as identifier#2, #3 and so
 //! on, and counted (evidence_same_id_other_values); the link names the
@@ -285,8 +318,71 @@ pub const SOURCES: [(&str, &str); 8] = [("clinvar", "clinvar"), ("clingen", "cli
     ("clingenDosageSensitivityMap", "clingen_dosage"), ("decipher", "decipher"), ("gnomad", "gnomad_sv"),
     ("gnomad-cnv", "gnomad_cnv"), ("oneKg", "onekg_sv"), ("mitomap", "mitomap")];
 
-pub const LINK_COLUMNS: [&str; 10] = ["variant_id", "chrom", "pos", "end", "variant_type", "source", "entry_id",
-    "mutual_overlap", "entry_share", "allele_specific"];
+pub const LINK_COLUMNS: [&str; 12] = ["variant_id", "chrom", "pos", "end", "variant_type", "source", "entry_id",
+    "mutual_overlap", "entry_share", "allele_specific", "type_match", "relation"];
+
+/// What a type means for matching: gain, loss, inversion, insertion,
+/// either (a copy number variation of unknown direction), or nothing.
+fn direction(kind: &str) -> &'static str {
+    match kind {
+        "tandem_duplication" | "duplication" | "copy_number_gain" => "gain",
+        "deletion" | "copy_number_loss" | "mobile_element_deletion" => "loss",
+        "inversion" => "inversion",
+        "insertion" | "mobile_element_insertion" => "insertion",
+        "copy_number_variation" => "either",
+        _ => "",
+    }
+}
+
+/// How an entry's type fits the record's: same, either_direction, no_type
+/// (the source gives none) or other.
+pub fn type_match(source: &str, record_type: &str, entry_type: &str) -> &'static str {
+    let record = direction(record_type);
+    if entry_type == EMPTY {
+        // DECIPHER counts deletions and duplications of a region
+        return if source == "decipher" && !matches!(record, "gain" | "loss") { "other" } else { "no_type" };
+    }
+    match (record, direction(entry_type)) {
+        ("gain" | "loss", "either") => "either_direction",
+        (a, b) if !a.is_empty() && a == b => "same",
+        _ => "other",
+    }
+}
+
+/// The settings of the link rule.
+#[derive(Clone, Copy)]
+pub struct Rule {
+    pub min_mutual: f64,
+    pub min_inside: f64,
+    pub keep_all: bool,
+}
+
+impl Rule {
+    /// How record and entry lie to each other, from Nirvana's two shares.
+    pub fn relation(&self, mutual: Option<f64>, share: Option<f64>) -> &'static str {
+        match (mutual, share) {
+            (Some(m), _) if m >= self.min_mutual => "overlap",
+            (_, Some(s)) if s >= self.min_inside => "entry_inside_record",
+            (None, None) => "holds_position",
+            _ => "other_overlap",
+        }
+    }
+
+    /// None when the link is kept, else why it is dropped.
+    pub fn dropped(&self, source: &str, relation: &str, fit: &str) -> Option<&'static str> {
+        if source == "clingen_dosage" {
+            return None;
+        }
+        let inside_counts = !matches!(source, "gnomad_sv" | "gnomad_cnv" | "onekg_sv" | "decipher");
+        match relation {
+            "holds_position" => Some("no_overlap_value"),
+            _ if fit == "other" => Some("other_type"),
+            "overlap" => None,
+            "entry_inside_record" if inside_counts => None,
+            _ => Some("low_overlap"),
+        }
+    }
+}
 
 pub const ENTRY_COLUMNS: [&str; 29] = ["source", "entry_id", "entry_type", "chrom", "begin", "end", "classification",
     "review_status", "stars", "date_last_evaluated", "last_updated", "conditions", "frequency_unit", "frequency",
@@ -425,23 +521,42 @@ pub struct Entries<W: Write> {
     pub entries: W,
     // per source and identifier: a mark of each version written
     seen: HashMap<(usize, String), Vec<u64>>,
+    rule: Rule,
     pub counts: Tally,
 }
 
 impl<W: Write> Entries<W> {
-    pub fn new(mut links: W, mut entries: W) -> Res<Self> {
+    pub fn new(mut links: W, mut entries: W, rule: Rule) -> Res<Self> {
         put_str(&mut links, &LINK_COLUMNS)?;
         put_str(&mut entries, &ENTRY_COLUMNS)?;
-        Ok(Entries { links, entries, seen: HashMap::new(), counts: Tally::default() })
+        Ok(Entries { links, entries, seen: HashMap::new(), rule, counts: Tally::default() })
     }
 
     /// One source's entries of one record; `key` is the record's five key
-    /// columns. Returns the entries and, for the small-variant route
-    /// (`allele_route`), how many carry the record's own allele.
-    pub fn add(&mut self, key: &str, source: usize, list: &[Fields], allele_route: bool) -> Res<(usize, usize)> {
+    /// columns, the last of them `record_type`. Returns the links kept and,
+    /// for the small-variant route (`allele_route`), how many carry the
+    /// record's own allele.
+    pub fn add(&mut self, key: &str, record_type: &str, source: usize, list: &[Fields], allele_route: bool)
+        -> Res<(usize, usize)> {
         let (json_key, name) = SOURCES[source];
-        let mut own = 0;
+        let (mut own, mut kept) = (0, 0);
+        self.counts.add(format!("evidence_listed:{}", name), list.len() as u64);
         for f in list {
+            let (mutual, share) = (f.word("reciprocalOverlap"), f.word("annotationOverlap"));
+            let (fit, relation) = if allele_route {
+                (EMPTY, "same_position")
+            } else {
+                (type_match(name, record_type, &f.word("variantType")),
+                    self.rule.relation(mutual.parse().ok(), share.parse().ok()))
+            };
+            let why = if allele_route { None } else { self.rule.dropped(name, relation, fit) };
+            if let Some(reason) = why {
+                self.counts.add(format!("evidence_dropped:{}:{}", name, reason), 1);
+                if !self.rule.keep_all {
+                    continue;
+                }
+            }
+            kept += 1;
             let mut id = entry_id(name, f);
             let mut row = entry_row(name, &id, f);
             let mut h = DefaultHasher::new();
@@ -466,11 +581,12 @@ impl<W: Write> Entries<W> {
             }
             let specific = if allele_route { f.flag("isAlleleSpecific") } else { EMPTY.to_string() };
             own += (specific == "yes") as usize;
-            put_str(&mut self.links, &[key, name, &id, &f.word("reciprocalOverlap"), &f.word("annotationOverlap"), &specific])?;
+            let relation = if why.is_some() { "unrelated" } else { relation };
+            put_str(&mut self.links, &[key, name, &id, &mutual, &share, &specific, fit, relation])?;
         }
-        self.counts.add(format!("evidence_links:{}", name), list.len() as u64);
-        self.counts.add(format!("evidence_records:{}", name), !list.is_empty() as u64);
-        Ok((list.len(), own))
+        self.counts.add(format!("evidence_links:{}", name), kept as u64);
+        self.counts.add(format!("evidence_records:{}", name), (kept > 0) as u64);
+        Ok((kept, own))
     }
 }
 
@@ -534,12 +650,13 @@ mod tests {
     fn an_entry_is_written_once() {
         let a = fields(r#"{"variantId":"S1","variantType":"deletion","begin":1,"end":9,"allAf":0.2}"#);
         let b = fields(r#"{"variantId":"S1","variantType":"deletion","begin":1,"end":9,"allAf":0.3,"isAlleleSpecific":true}"#);
-        let mut e = Entries::new(Vec::new(), Vec::new()).unwrap();
-        assert_eq!(e.add("R1\tchr7\t1\t9\tdeletion", 4, &[a], false).unwrap(), (1, 0));
-        assert_eq!(e.add("R2\tchr7\t1\t9\tdeletion", 4, &[b], true).unwrap(), (1, 1));
+        let all = Rule { min_mutual: 0.5, min_inside: 0.999, keep_all: true };
+        let mut e = Entries::new(Vec::new(), Vec::new(), all).unwrap();
+        assert_eq!(e.add("R1\tchr7\t1\t9\tdeletion", "deletion", 4, &[a], false).unwrap(), (1, 0));
+        assert_eq!(e.add("R2\tchr7\t1\t9\tdeletion", "deletion", 4, &[b], true).unwrap(), (1, 1));
         let again = fields(r#"{"variantId":"S1","variantType":"deletion","begin":1,"end":9,"allAf":0.2}"#);
         let other = fields(r#"{"variantId":"S1","variantType":"deletion","begin":1,"end":9,"allAf":0.3}"#);
-        e.add("R3\tchr7\t1\t9\tdeletion", 4, &[again, other], false).unwrap();
+        e.add("R3\tchr7\t1\t9\tdeletion", "deletion", 4, &[again, other], false).unwrap();
         // the header, S1 and its second version S1#2
         let entries = String::from_utf8(e.entries).unwrap();
         assert_eq!(entries.lines().count(), 3);
@@ -547,10 +664,53 @@ mod tests {
         let links = String::from_utf8(e.links).unwrap();
         let named: Vec<&str> = links.lines().skip(1).map(|l| l.split('\t').nth(6).unwrap()).collect();
         assert_eq!(named, ["S1", "S1#2", "S1", "S1#2"]);
-        assert!(links.lines().nth(2).unwrap().ends_with("\tyes"));
+        assert!(links.lines().nth(2).unwrap().ends_with("\tyes\t.\tsame_position"));
+        // no overlap shares: kept only because every link is asked for
+        assert!(links.lines().nth(1).unwrap().ends_with("\t.\tsame\tunrelated"));
+        assert_eq!(e.counts.0["evidence_dropped:gnomad_sv:no_overlap_value"], 3);
         assert_eq!(e.counts.0["evidence_same_id_other_values:gnomad_sv"], 1);
         assert_eq!(e.counts.0["evidence_entries:gnomad_sv"], 2);
         assert_eq!(e.counts.0["evidence_links:gnomad_sv"], 4);
+    }
+
+    #[test]
+    fn which_links_are_kept() {
+        let rule = Rule { min_mutual: 0.5, min_inside: 0.999, keep_all: false };
+        assert_eq!(type_match("gnomad_sv", "tandem_duplication", "duplication"), "same");
+        assert_eq!(type_match("clinvar", "tandem_duplication", "copy_number_gain"), "same");
+        assert_eq!(type_match("gnomad_sv", "tandem_duplication", "deletion"), "other");
+        assert_eq!(type_match("gnomad_sv", "tandem_duplication", "mobile_element_deletion"), "other");
+        assert_eq!(type_match("clingen", "deletion", "copy_number_variation"), "either_direction");
+        assert_eq!(type_match("clingen", "inversion", "copy_number_variation"), "other");
+        assert_eq!(type_match("gnomad_sv", "translocation", "complex_structural_alteration"), "other");
+        assert_eq!(type_match("decipher", "tandem_duplication", "."), "no_type");
+        assert_eq!(type_match("decipher", "inversion", "."), "other");
+        assert_eq!(type_match("clingen_dosage", "translocation", "."), "no_type");
+        assert_eq!(rule.relation(Some(0.5), Some(0.5)), "overlap");
+        assert_eq!(rule.relation(Some(0.01), Some(1.0)), "entry_inside_record");
+        assert_eq!(rule.relation(Some(0.01), Some(0.01)), "other_overlap");
+        assert_eq!(rule.relation(None, None), "holds_position");
+        // a frequency source needs the overlap; a classified one also keeps an entry inside the record
+        assert_eq!(rule.dropped("gnomad_sv", "overlap", "same"), None);
+        assert_eq!(rule.dropped("gnomad_sv", "entry_inside_record", "same"), Some("low_overlap"));
+        assert_eq!(rule.dropped("clinvar", "entry_inside_record", "same"), None);
+        assert_eq!(rule.dropped("clinvar", "other_overlap", "same"), Some("low_overlap"));
+        assert_eq!(rule.dropped("clinvar", "overlap", "other"), Some("other_type"));
+        assert_eq!(rule.dropped("clingen", "overlap", "either_direction"), None);
+        assert_eq!(rule.dropped("decipher", "overlap", "no_type"), None);
+        assert_eq!(rule.dropped("gnomad_sv", "holds_position", "other"), Some("no_overlap_value"));
+        assert_eq!(rule.dropped("clingen_dosage", "holds_position", "no_type"), None);
+        let far = fields(r#"{"variantId":"S9","variantType":"deletion","begin":1,"end":900,"reciprocalOverlap":0.01,
+            "annotationOverlap":0.01}"#);
+        let near = fields(r#"{"variantId":"S8","variantType":"deletion","begin":1,"end":9,"reciprocalOverlap":0.9,
+            "annotationOverlap":0.9}"#);
+        let mut e = Entries::new(Vec::new(), Vec::new(), rule).unwrap();
+        assert_eq!(e.add("R1\tchr7\t1\t9\tdeletion", "deletion", 4, &[far, near], false).unwrap(), (1, 0));
+        assert_eq!(String::from_utf8(e.entries).unwrap().lines().count(), 2);
+        assert!(String::from_utf8(e.links).unwrap().lines().last().unwrap().ends_with("\tS8\t0.9\t0.9\t.\tsame\toverlap"));
+        assert_eq!(e.counts.0["evidence_listed:gnomad_sv"], 2);
+        assert_eq!(e.counts.0["evidence_links:gnomad_sv"], 1);
+        assert_eq!(e.counts.0["evidence_dropped:gnomad_sv:low_overlap"], 1);
     }
 
     #[test]

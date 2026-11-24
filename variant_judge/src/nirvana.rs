@@ -81,6 +81,18 @@ pub struct Args {
     pub annotator_prefix: String,
     #[arg(long, default_value = "GRCh38")]
     pub assembly: String,
+    /// The entries a source lists for a structural variant: 'related' keeps
+    /// the ones the link rule passes (see evidence.rs), 'all' keeps every
+    /// one, marked
+    #[arg(long, default_value = "related", value_parser = ["related", "all"])]
+    pub evidence_links: String,
+    /// Least mutual overlap (Nirvana's reciprocalOverlap) of a kept link
+    #[arg(long, default_value_t = 0.5)]
+    pub min_mutual_overlap: f64,
+    /// Least share of an entry inside the record (Nirvana's
+    /// annotationOverlap) for a classified entry to count as inside it
+    #[arg(long, default_value_t = 0.999)]
+    pub min_inside_share: f64,
 }
 
 const RECORD_COLUMNS: [&str; 21] = ["variant_id", "chrom", "pos", "end", "variant_type", "sv_length",
@@ -438,7 +450,9 @@ pub fn run(a: Args) -> Res<()> {
     let mut gene_out = create(&format!("{}_Nirvana_Genes.tsv", a.stem))?;
     let mut ev_out = create_gz(&format!("{}_Nirvana_Evidence.tsv.gz", a.stem))?;
     let mut sources = Entries::new(create_gz(&format!("{}_Nirvana_Evidence_Links.tsv.gz", a.stem))?,
-        create_gz(&format!("{}_Nirvana_Evidence_Entries.tsv.gz", a.stem))?)?;
+        create_gz(&format!("{}_Nirvana_Evidence_Entries.tsv.gz", a.stem))?,
+        evidence::Rule { min_mutual: a.min_mutual_overlap, min_inside: a.min_inside_share,
+            keep_all: a.evidence_links == "all" })?;
     let mut left_out: HashMap<String, u64> = HashMap::new();
     put_str(&mut rec_out, &RECORD_COLUMNS)?;
     put_str(&mut row_out, &ROW_COLUMNS)?;
@@ -495,6 +509,7 @@ pub fn run(a: Args) -> Res<()> {
         }
         let variant = variants.pop().unwrap_or_default();
         let vtype = words(&variant.variant_type);
+        let record_type = vtype.clone();
         types.add(vtype.as_str(), 1);
         let end = if p.sv_end.is_null() { text(&variant.end) } else { text(&p.sv_end) };
         let alt = alts[0].as_ref();
@@ -575,11 +590,11 @@ pub fn run(a: Args) -> Res<()> {
         for (i, list) in [&p.clinvar, &p.clingen, &p.clingen_dosage_sensitivity_map, &p.decipher, &p.gnomad,
             &p.gnomad_cnv, &p.one_kg, &p.mitomap].into_iter().enumerate()
         {
-            listed[i] = sources.add(&key, i, list.as_deref().unwrap_or(&[]), false)?.0;
+            listed[i] = sources.add(&key, &record_type, i, list.as_deref().unwrap_or(&[]), false)?.0;
         }
         let mut same_allele = EMPTY.to_string();
         if let Some(list) = &variant.clinvar {
-            let (n, own) = sources.add(&key, 0, list, true)?;
+            let (n, own) = sources.add(&key, &record_type, 0, list, true)?;
             listed[0] += n;
             same_allele = own.to_string();
         }
@@ -636,7 +651,9 @@ pub fn run(a: Args) -> Res<()> {
     let size = |s: &Option<HashSet<String>>| s.as_ref().map_or("none".to_string(), |s| s.len().to_string());
     out.extend([item("setting:source", &a.source), item("setting:transcript_set", &a.transcript_set),
         item("setting:mane_select_ids", size(&mane)), item("setting:protein_coding_ids", size(&coding)),
-        item("setting:biotypes", &a.biotypes), item("setting:outside_consequences", &a.outside_consequences)]);
+        item("setting:biotypes", &a.biotypes), item("setting:outside_consequences", &a.outside_consequences),
+        item("setting:evidence_links", &a.evidence_links), item("setting:min_mutual_overlap", a.min_mutual_overlap),
+        item("setting:min_inside_share", a.min_inside_share)]);
     out.extend(counts.rows());
     out.extend(sources.counts.rows());
     let mut unread: Vec<_> = left_out.into_iter().collect();

@@ -191,7 +191,12 @@ POSITIONS = [
                 "end": 9000, "variantType": "copy_number_gain",
                 "allAf": 0.3, "allAn": 5008, "allAc": 1502,
                 "eurAf": 0.25, "reciprocalOverlap": 1,
-                "annotationOverlap": 1}],
+                "annotationOverlap": 1},
+               # a copy number variation: a gain or a loss
+               {"id": "esv2", "chromosome": "7", "begin": 5001,
+                "end": 8000, "variantType": "copy_number_variation",
+                "allAf": 0.1, "allAn": 5008, "allAc": 501,
+                "reciprocalOverlap": 0.75, "annotationOverlap": 1}],
      "decipher": [{"chromosome": "7", "begin": 4500, "end": 9900,
                    "numDeletions": 0, "deletionFrequency": 0,
                    "numDuplications": 3,
@@ -203,7 +208,19 @@ POSITIONS = [
                          "criteria provided, single submitter",
                          chromosome="7", begin=1, end=90000,
                          reciprocalOverlap=0.04444,
-                         annotationOverlap=0.04444)],
+                         annotationOverlap=0.04444),
+                 # inside the record, of its type: kept
+                 clinvar("VCV000000022", "1", "copy_number_gain",
+                         "Likely pathogenic", "reviewed by expert panel",
+                         chromosome="7", begin=6000, end=6400,
+                         reciprocalOverlap=0.10025, annotationOverlap=1),
+                 # inside the record, of another type: dropped
+                 clinvar("VCV000000023", "1", "copy_number_loss",
+                         "Pathogenic",
+                         "criteria provided, single submitter",
+                         chromosome="7", begin=6000, end=6400,
+                         reciprocalOverlap=0.10025,
+                         annotationOverlap=1)],
      "clinvar-preview": [{"accession": "VCV000000021"}],
      "clingen": [{"id": "nsv1", "chromosome": "7", "begin": 5500,
                   "end": 8000, "variantType": "copy_number_gain",
@@ -239,8 +256,8 @@ POSITIONS = [
      "refAllele": "G", "altAlleles": ["G]chr12:777]"], "quality": 80,
      "filters": ["PASS"], "breakendEventId": "EVT1",
      "samples": [{"genotype": "0/0"}, {"isEmpty": True}],
-     # a breakend gets no overlap shares; the first site was written
-     # with DUP_1, the second comes back with another frequency
+     # a breakend gets no overlap shares, so its listed entries are
+     # dropped; the second site comes back with another frequency
      "gnomad": [SITE_DUP, dict(SITE_DEL, allAf=2e-05)],
      "mitomap": [{"chromosome": "MT", "begin": 5, "end": 50,
                   "variantType": "deletion"}],
@@ -422,44 +439,46 @@ EVIDENCE = [
         "ENSG00000000101|acceptor_gain=0.06@40|donor_loss=0.83@-12;"
         "ENSG00000000103|donor_gain=0.1@7",
         "0", ".", "2", "1", "0", "0", "0", "0", "0", "0", "0"],
-    # the structural-variant route: how many entries each source lists
+    # the structural-variant route: how many listed entries are kept
     KEYS["DUP_1"] + ["structural_variant", "7p22.3", "no", ".", "0",
                      ".", "."] + NOTHING + [
         "1", "GENED>GENEX|germline=Healthy,Made-up Body Map|"
         "somatic=Made-up DB|readthrough|first_is_oncogene",
-        "1", ".", "1", "1", "1", "2", "1", "1", "0"],
+        "1", ".", "1", "1", "1", "1", "1", "2", "0"],
     KEYS["BND_1"] + ["structural_variant", ".", "no", ".", "0", ".",
                      "."] + NOTHING + [
-        "0", ".", "0", ".", "0", "0", "0", "2", "0", "0", "1"],
+        "0", ".", "0", ".", "0", "0", "0", "0", "0", "0", "0"],
     KEYS["INS_1"] + ["small_variant", ".", "no", ".", "0", ".",
                      "."] + NOTHING + [
         "0", ".", "0", ".", "0", "0", "0", "0", "0", "0", "0"],
 ]
-LINKS = [["variant_id", "chrom", "pos", "end", "variant_type", "source",
-          "entry_id", "mutual_overlap", "entry_share",
-          "allele_specific"]] + [
+LINK_HEADER = ["variant_id", "chrom", "pos", "end", "variant_type",
+               "source", "entry_id", "mutual_overlap", "entry_share",
+               "allele_specific", "type_match", "relation"]
+# Kept links. Of DUP_1's three ClinVar entries one is kept; its gnomAD-SV
+# deletion is dropped (another type); the breakend keeps none.
+LINKS = [LINK_HEADER] + [
     KEYS[record] + more for record, more in [
-        ("DEL_1", ["clinvar", "VCV000000011.2", ".", ".", "yes"]),
-        ("DEL_1", ["clinvar", "VCV000000012.1", ".", ".", "no"]),
-        ("DUP_1", ["clinvar", "VCV000000021.4", "0.04444", "0.04444",
-                   "."]),
-        ("DUP_1", ["clingen", "nsv1", "0.62525", "1", "."]),
-        ("DUP_1", ["clingen_dosage", "7:6000-7000", "0.25025", "1",
-                   "."]),
-        ("DUP_1", ["decipher", "7:4500-9900", "0.74074", "0.74074",
-                   "."]),
+        ("DEL_1", ["clinvar", "VCV000000011.2", ".", ".", "yes", ".",
+                   "same_position"]),
+        ("DEL_1", ["clinvar", "VCV000000012.1", ".", ".", "no", ".",
+                   "same_position"]),
+        ("DUP_1", ["clinvar", "VCV000000022.1", "0.10025", "1", ".",
+                   "same", "entry_inside_record"]),
+        ("DUP_1", ["clingen", "nsv1", "0.62525", "1", ".", "same",
+                   "overlap"]),
+        ("DUP_1", ["clingen_dosage", "7:6000-7000", "0.25025", "1", ".",
+                   "no_type", "entry_inside_record"]),
+        ("DUP_1", ["decipher", "7:4500-9900", "0.74074", "0.74074", ".",
+                   "no_type", "overlap"]),
         ("DUP_1", ["gnomad_sv", "gnomAD-SV_DUP_1", "0.97561",
-                   "0.97561", "."]),
-        ("DUP_1", ["gnomad_sv", "gnomAD-SV_DEL_9", "0.20101",
-                   "0.20101", "."]),
+                   "0.97561", ".", "same", "overlap"]),
         ("DUP_1", ["gnomad_cnv", "variant_is_chr7_1_DUP", "0.72727",
-                   "0.72727", "."]),
-        ("DUP_1", ["onekg_sv", "esv1", "1", "1", "."]),
-        # a breakend: no overlap shares
-        ("BND_1", ["gnomad_sv", "gnomAD-SV_DUP_1", ".", ".", "."]),
-        # the site came back with another frequency: its second version
-        ("BND_1", ["gnomad_sv", "gnomAD-SV_DEL_9#2", ".", ".", "."]),
-        ("BND_1", ["mitomap", "MT:5-50:deletion", ".", ".", "."])]]
+                   "0.72727", ".", "same", "overlap"]),
+        ("DUP_1", ["onekg_sv", "esv1", "1", "1", ".", "same",
+                   "overlap"]),
+        ("DUP_1", ["onekg_sv", "esv2", "0.75", "1", ".",
+                   "either_direction", "overlap"])]]
 ENTRY_HEADER = [
     "source", "entry_id", "entry_type", "chrom", "begin", "end",
     "classification", "review_status", "stars", "date_last_evaluated",
@@ -469,21 +488,18 @@ ENTRY_HEADER = [
     "haploinsufficiency", "triplosensitivity", "deletion_frequency",
     "deletions", "duplication_frequency", "duplications"]
 NAMES = "Made-up disease|Other, type 2"
-# each entry once: the two gnomAD-SV sites are listed by two records, and
-# the second site came back with another frequency (its version #2)
+# each entry of a kept link, once
 ENTRIES = rows(ENTRY_HEADER, """
 clinvar ; VCV000000011.2 ; deletion ; . ; . ; . ; Likely benign ; criteria provided, multiple submitters, no conflicts ; 2 ; 2025-01-02 ; 2026-09-01 ; %(n)s ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
 clinvar ; VCV000000012.1 ; SNV ; . ; . ; . ; Pathogenic ; no assertion criteria provided ; 0 ; 2025-01-02 ; 2026-09-01 ; %(n)s ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
-clinvar ; VCV000000021.4 ; copy_number_gain ; 7 ; 1 ; 90000 ; Pathogenic ; criteria provided, single submitter ; 1 ; 2025-01-02 ; 2026-09-01 ; %(n)s ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
+clinvar ; VCV000000022.1 ; copy_number_gain ; 7 ; 6000 ; 6400 ; Likely pathogenic ; reviewed by expert panel ; 3 ; 2025-01-02 ; 2026-09-01 ; %(n)s ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
 clingen ; nsv1 ; copy_number_gain ; 7 ; 5500 ; 8000 ; likely benign ; . ; . ; . ; . ; Made-up finding|Second/one ; . ; . ; . ; . ; . ; . ; . ; . ; 2 ; . ; yes ; . ; . ; . ; . ; . ; .
 clingen_dosage ; 7:6000-7000 ; . ; 7 ; 6000 ; 7000 ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; dosage sensitivity unlikely ; Not yet evaluated ; . ; . ; . ; .
 decipher ; 7:4500-9900 ; . ; 7 ; 4500 ; 9900 ; . ; . ; . ; . ; . ; . ; people ; . ; 40 ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; 0 ; 0 ; 0.075 ; 3
 gnomad_sv ; gnomAD-SV_DUP_1 ; tandem_duplication ; 7 ; 5001 ; 9100 ; . ; . ; . ; . ; . ; . ; alleles ; 0.02 ; 126000 ; 2520 ; 30 ; yes ; afr=0.05/33000/1650/25;oth=0/1500/0/0 ; female=0.02/65000/1300/14 ; . ; . ; . ; . ; . ; . ; . ; . ; .
-gnomad_sv ; gnomAD-SV_DEL_9 ; deletion ; 7 ; 100 ; 20000 ; . ; . ; . ; . ; . ; . ; alleles ; 1e-05 ; 100000 ; 1 ; 0 ; no ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
 gnomad_cnv ; variant_is_chr7_1_DUP ; copy_number_gain ; 7 ; 4000 ; 9500 ; . ; . ; . ; . ; . ; . ; people ; 0.0004 ; . ; . ; . ; no ; nfe=0.0006/././. ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
 onekg_sv ; esv1 ; copy_number_gain ; 7 ; 5001 ; 9000 ; . ; . ; . ; . ; . ; . ; alleles ; 0.3 ; 5008 ; 1502 ; . ; . ; eur=0.25/././. ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
-gnomad_sv ; gnomAD-SV_DEL_9#2 ; deletion ; 7 ; 100 ; 20000 ; . ; . ; . ; . ; . ; . ; alleles ; 2e-05 ; 100000 ; 1 ; 0 ; no ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
-mitomap ; MT:5-50:deletion ; deletion ; MT ; 5 ; 50 ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
+onekg_sv ; esv2 ; copy_number_variation ; 7 ; 5001 ; 8000 ; . ; . ; . ; . ; . ; . ; alleles ; 0.1 ; 5008 ; 501 ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; . ; .
 """ % {"n": NAMES})
 
 
@@ -615,14 +631,20 @@ class NirvanaReaderTests(unittest.TestCase):
         with open(self.stem + "_Nirvana_Reader_Counts.tsv") as handle:
             c = dict(l.rstrip("\n").split("\t") for l in handle)
         for name, n in {
-                "evidence_links:gnomad_sv": "4",
-                "evidence_entries:gnomad_sv": "3",
-                "evidence_records:gnomad_sv": "2",
-                # the second listing of a site gave another frequency:
-                # written as a second version of the entry
-                "evidence_same_id_other_values:gnomad_sv": "1",
+                # listed by Nirvana, kept, and dropped by reason
+                "evidence_listed:gnomad_sv": "4",
+                "evidence_links:gnomad_sv": "1",
+                "evidence_entries:gnomad_sv": "1",
+                "evidence_records:gnomad_sv": "1",
+                "evidence_dropped:gnomad_sv:other_type": "1",
+                "evidence_dropped:gnomad_sv:no_overlap_value": "2",
+                "evidence_listed:clinvar": "5",
                 "evidence_links:clinvar": "3",
                 "evidence_records:clinvar": "2",
+                "evidence_dropped:clinvar:low_overlap": "1",
+                "evidence_dropped:clinvar:other_type": "1",
+                "evidence_dropped:mitomap:no_overlap_value": "1",
+                "setting:min_mutual_overlap": "0.5",
                 "evidence_records:gnomad_genome": "1",
                 "evidence_records:gnomad_exome": "1",
                 "evidence_records:topmed": "1",
@@ -642,7 +664,40 @@ class NirvanaReaderTests(unittest.TestCase):
                 "left_out_of_entries:clinvar.refAllele": "2",
                 "left_out_of_entries:clingen.phenotypeIds": "1"}.items():
             self.assertEqual(c.get(name), n, name)
-        self.assertNotIn("evidence_same_id_other_values:clinvar", c)
+        self.assertNotIn("evidence_same_id_other_values:gnomad_sv", c)
+
+    def test_every_listed_link_on_request(self):
+        stem = os.path.join(self.dir, "Every_Link")
+        result = run(self.json, stem, "--mane-select-ids", self.mane,
+                     "--evidence-links", "all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        links = read_gz(stem + "_Nirvana_Evidence_Links.tsv.gz")
+        # 5 ClinVar, 4 gnomAD-SV, 2 from 1000 Genomes, 5 single ones
+        self.assertEqual(len(links) - 1, 16)
+        self.assertEqual(sum(l[-1] == "unrelated" for l in links), 6)
+        # the site that came back with another frequency: version 2
+        self.assertIn(KEYS["BND_1"] + ["gnomad_sv", "gnomAD-SV_DEL_9#2",
+                                       ".", ".", ".", "other",
+                                       "unrelated"], links)
+        with open(stem + "_Nirvana_Reader_Counts.tsv") as handle:
+            c = dict(l.rstrip("\n").split("\t") for l in handle)
+        self.assertEqual(c["evidence_same_id_other_values:gnomad_sv"], "1")
+        self.assertEqual(c["evidence_links:gnomad_sv"], "4")
+
+    def test_the_overlap_cutoff_is_an_argument(self):
+        stem = os.path.join(self.dir, "Cutoff")
+        result = run(self.json, stem, "--mane-select-ids", self.mane,
+                     "--min-mutual-overlap", "0.8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kept = [l[5:7] for l in read_gz(
+            stem + "_Nirvana_Evidence_Links.tsv.gz")[1:] if l[0] == "DUP_1"]
+        # at 0.8 the frequency entries at 0.73 to 0.75 go; the ClinGen
+        # entry at 0.63 stays, because it lies inside the record
+        self.assertEqual(kept, [["clinvar", "VCV000000022.1"],
+                                ["clingen", "nsv1"],
+                                ["clingen_dosage", "7:6000-7000"],
+                                ["gnomad_sv", "gnomAD-SV_DUP_1"],
+                                ["onekg_sv", "esv1"]])
 
     def test_counts_and_no_sample_names(self):
         with open(self.stem + "_Nirvana_Reader_Counts.tsv") as handle:

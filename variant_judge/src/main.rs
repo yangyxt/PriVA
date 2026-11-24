@@ -3,6 +3,7 @@
 //! criteria and the classes. One subcommand per Nextflow task.
 mod annotsv;
 mod checks;
+mod clinvar;
 mod cnv;
 mod coding;
 mod criteria;
@@ -24,6 +25,8 @@ mod ped;
 mod population;
 mod priva_cache;
 mod query;
+mod rank;
+mod reference;
 mod sites;
 mod spans;
 mod stix_check;
@@ -54,6 +57,16 @@ enum Cmd {
     NirvanaIndex(query::IndexArgs),
     /// Any values of a Nirvana JSON as a table, named by their paths
     NirvanaQuery(query::QueryArgs),
+    /// PriVA's ranking of the classed SV records per family, and the candidate shortlist
+    SvRank(rank::Args),
+    /// PS3, BS3, PP5 and BP6 of SV records from the ClinVar entries of the Nirvana JSON
+    ClinvarCriteria(clinvar::Args),
+    /// The listed records of a VCF, with their genotypes
+    KeepRecords(reference::KeepArgs),
+    /// One person's gVCF depth at the breakpoints of the given records
+    BreakpointDepth(reference::DepthArgs),
+    /// Missing genotypes set to reference where the depth tables allow it
+    ReferenceFill(reference::FillArgs),
     /// The --fields a workflow step gives to nirvana-query
     NirvanaFields(query::FieldsArgs),
     /// Protein domain spans from Ensembl core tables
@@ -120,6 +133,11 @@ fn main() {
         Cmd::NirvanaIndex(a) => query::index(a),
         Cmd::NirvanaQuery(a) => query::query(a),
         Cmd::NirvanaFields(a) => query::fields(a),
+        Cmd::ClinvarCriteria(a) => clinvar::run(a),
+        Cmd::SvRank(a) => rank::run(a),
+        Cmd::KeepRecords(a) => reference::keep(a),
+        Cmd::BreakpointDepth(a) => reference::depth(a),
+        Cmd::ReferenceFill(a) => reference::fill(a),
         Cmd::DomainSpans(a) => spans::run(a),
         Cmd::DomainFunction(a) => domain_function::run(a),
         Cmd::PrivaIntolerantList(a) => priva_cache::intolerant_list(a),

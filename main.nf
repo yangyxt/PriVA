@@ -6,6 +6,13 @@ include { NIRVANA_READER } from './modules/nirvana_reader'
 include { NIRVANA_INDEX } from './modules/nirvana_reader'
 include { NMD_PROJECTOR } from './modules/sv_annotation'
 include { PRIVA_CACHE_ANNOTATION } from './modules/sv_annotation'
+include { KEPT_RECORDS_VCF } from './modules/sv_annotation'
+include { BREAKPOINT_DEPTH } from './modules/sv_annotation'
+include { REFERENCE_FILL } from './modules/sv_annotation'
+include { FAMILY_EVIDENCE_FILLED } from './modules/sv_annotation'
+include { CLINVAR_CRITERIA } from './modules/sv_annotation'
+include { GENE_VALUES } from './modules/sv_annotation'
+include { SV_RANK } from './modules/sv_annotation'
 include { FETCH_ENSEMBL_CORE_TABLES } from './modules/domain_spans'
 include { BUILD_DOMAIN_SPANS } from './modules/domain_spans'
 include { EXPORT_PRIVA_INTOLERANT_LIST } from './modules/domain_lookup'
@@ -69,6 +76,23 @@ def cache(name, in_bundle) {
         error "--${name} or --cache_bundle is required for --action ${params.action}"
     }
     return "${params.cache_bundle}/${in_bundle}"
+}
+
+// The people and their gVCFs of --gvcf_table (columns sample, gvcf; a file
+// name without a folder is looked up beside the table).
+def gvcfRows() {
+    def table = file(params.gvcf_table, checkIfExists: true)
+    def lines = table.readLines().findAll { l -> l.trim() && !l.startsWith('#') }
+    def head = lines[0].split('\t') as List
+    def (si, gi) = [head.indexOf('sample'), head.indexOf('gvcf')]
+    if( si < 0 || gi < 0 ) {
+        error "--gvcf_table ${table.name}: columns sample and gvcf are needed"
+    }
+    return lines.drop(1).collect { l ->
+        def f = l.split('\t', -1)
+        def g = f[gi].startsWith('/') ? f[gi] : "${table.parent}/${f[gi]}"
+        tuple(f[si], file(g, checkIfExists: true))
+    }
 }
 
 // The evidence files of a STIX index: STIX opens them at query time by
@@ -259,6 +283,10 @@ workflow {
         // 10 the annotations looked up in the PriVA cache bundle (domains,
         //    expression, PVS1/PM4/BP3 criteria)
         // 11 class by PriVA's rules
+        // and, since 24 November: before the class, reference genotypes
+        // for the kept records from each person's gVCF depth at the
+        // breakpoints (--gvcf_table) and the ClinVar criteria from the
+        // JSON; after it, PriVA's ranking per family and the candidates
         vcfs = channel.fromPath(need('sv_vcf'), checkIfExists: true)
             .map { x -> tuple(x.name.replaceAll(/\.vcf(\.gz)?$/, ''), x) }
         ped = file(need('ped'), checkIfExists: true)
@@ -347,6 +375,32 @@ workflow {
             .join(stSets).join(pf.table), ped, params.frequency_decide_by)
         counts = readerCounts.mix(fa.counts, fb.counts, popCounts,
             pf.counts, stSetCounts, freq.counts)
+        // reference genotypes for the records the STIX filter kept, from
+        // each person's gVCF depth at their breakpoints; then the family
+        // evidence again with the filled genotypes
+        if( params.gvcf_table ) {
+            kept = KEPT_RECORDS_VCF(vcfs.join(freq.ids)).vcf
+            depth = BREAKPOINT_DEPTH(
+                kept.combine(channel.fromList(gvcfRows()))).table
+            fill = REFERENCE_FILL(kept.join(depth.groupTuple()).join(vcfs))
+            filled = FAMILY_EVIDENCE_FILLED(fill.vcf, ped)
+            evidence = filled.evidence
+            counts = counts.mix(fill.counts, filled.counts)
+        }
+        else {
+            evidence = fb.evidence
+        }
+        // ClinVar criteria from the JSON's ClinVar entries
+        if( params.filter_a_source == 'nirvana' ) {
+            cv = CLINVAR_CRITERIA(freq.ids.join(indexed))
+            clinvar = cv.table
+            counts = counts.mix(cv.counts)
+        }
+        else {
+            clinvar = freq.ids.map { s, _i -> tuple(s, []) }
+        }
+        bp5 = params.bp5_table
+            ? file(params.bp5_table, checkIfExists: true) : []
         // nmd_projector, the PriVA cache annotations and the class, on the
         // records the STIX filter kept. Without --nmd_repo the class step
         // still takes ready criteria tables (--criteria_table).
@@ -355,6 +409,8 @@ workflow {
             ? GENE_INHERITANCE_TABLE(file(cache('gene_inheritance_cache',
                 'hpo_condition_mechanism_cache.json.gz'),
                 checkIfExists: true)).table : []
+        classInput = evidence.join(freq.table).join(freq.ids).join(clinvar)
+        classed = false
         if( params.nmd_repo ) {
             if( params.filter_a_source != 'nirvana' ) {
                 error "the annotation tasks read the Nirvana JSON: " +
@@ -385,17 +441,35 @@ workflow {
                     checkIfExists: true),
                 file(cache('repeats', 'ucsc.hg38.fasta.repeat.bed.gz'),
                     checkIfExists: true))
-            cls = SV_CLASSIFY(
-                fb.evidence.join(freq.table).join(freq.ids),
-                ann.criteria.map { _s, f -> f }.collect(), inh)
+            cls = SV_CLASSIFY(classInput,
+                ann.criteria.map { _s, f -> f }.collect(), inh, bp5)
             counts = counts.mix(nmd.counts, ann.counts.flatten(), cls.counts)
+            classed = true
         }
         else if( params.criteria_table ) {
             criteria = channel.fromPath(params.criteria_table,
                 checkIfExists: true).collect()
-            cls = SV_CLASSIFY(fb.evidence.join(freq.table).join(freq.ids),
-                criteria, inh)
+            cls = SV_CLASSIFY(classInput, criteria, inh, bp5)
             counts = counts.mix(cls.counts)
+            classed = true
+        }
+        // PriVA's ranking per family over all files, and the candidates
+        if( classed && params.filter_a_source == 'nirvana' ) {
+            gv = GENE_VALUES(indexed)
+            rk = SV_RANK(cls.table.map { _s, f -> f }.collect(),
+                freq.table.map { _s, f -> f }.collect(),
+                gv.table.collect(), inh,
+                params.phenotype_genes_dir
+                    ? file(params.phenotype_genes_dir, type: 'dir',
+                        checkIfExists: true) : [],
+                (params.dispensable_genes || params.cache_bundle)
+                    ? file(cache('dispensable_genes',
+                        'dispensable_gene_list.txt'), checkIfExists: true)
+                    : [],
+                params.relevant_genes
+                    ? file(params.relevant_genes, checkIfExists: true) : [],
+                params.workflow_name ?: 'SV')
+            counts = counts.mix(rk.counts)
         }
         WORKFLOW_REPORT(counts.collect(), params.workflow_name ?: 'SV')
     }
@@ -497,8 +571,9 @@ workflow {
         inh = params.gene_inheritance_cache
             ? GENE_INHERITANCE_TABLE(file(params.gene_inheritance_cache,
                 checkIfExists: true)).table : []
-        SV_CLASSIFY(rows, channel.fromPath(need('criteria_table'),
-            checkIfExists: true).collect(), inh)
+        SV_CLASSIFY(rows.map { s, e, f, i -> tuple(s, e, f, i, []) },
+            channel.fromPath(need('criteria_table'),
+                checkIfExists: true).collect(), inh, [])
     }
     else if( params.action == 'stix_index' ) {
         // STIX index of public 1000 Genomes high-coverage samples

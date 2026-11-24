@@ -118,3 +118,189 @@ process PRIVA_CACHE_ANNOTATION {
         --counts "${stem}_ACMG_Criteria_Counts.tsv"
     """
 }
+
+// ---- reference genotypes from each person's gVCF (24 November 2026) ----
+// In a merged cohort SV file a person without the record has a missing
+// genotype, not 0/0 (each person's SV file reports its own records only).
+// For the records the STIX filter kept: the kept records with their
+// genotypes, each person's gVCF depth at their breakpoints, the fill, and
+// the family evidence again with the filled genotypes (user, 23 November
+// 2026: "check the depth of SV event's breakpoints, if >= 10, then we can
+// manually update ./. to 0/0").
+process KEPT_RECORDS_VCF {
+    tag "${stem}"
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(vcf), path(ids)
+
+    output:
+    tuple val(stem), path("${stem}_Kept.vcf.gz"), emit: vcf
+
+    script:
+    """
+    variant_judge keep-records --vcf "${vcf}" --keep-ids "${ids}" \\
+        --out "${stem}_Kept.vcf.gz"
+    """
+}
+
+process BREAKPOINT_DEPTH {
+    tag "${stem}:${person}"
+    memory '4 GB'
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(kept_vcf), val(person), path(gvcf)
+
+    output:
+    tuple val(stem), path("${stem}_${person}_Breakpoint_Depth.tsv.gz"), emit: table
+
+    script:
+    """
+    variant_judge breakpoint-depth --vcf "${kept_vcf}" --gvcf "${gvcf}" \\
+        --person "${person}" \\
+        --out "${stem}_${person}_Breakpoint_Depth.tsv.gz"
+    """
+}
+
+process REFERENCE_FILL {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(kept_vcf), path(depth, stageAs: 'depth/*'),
+        path(cohort_vcf)
+
+    output:
+    tuple val(stem), path("${stem}_Kept_Filled.vcf.gz"), emit: vcf
+    path "${stem}_Reference_Fill.tsv.gz", emit: table
+    path "${stem}_Reference_Fill_Counts.tsv", emit: counts
+
+    script:
+    def pass = params.reference_need_pass ? '--need-pass' : ''
+    """
+    variant_judge reference-fill --vcf "${kept_vcf}" \\
+        --cohort-vcf "${cohort_vcf}" --depth depth/* \\
+        --min-depth ${params.reference_min_depth} \\
+        --min-gq ${params.reference_min_gq} ${pass} \\
+        --window ${params.reference_window} \\
+        --out "${stem}_Kept_Filled.vcf.gz" \\
+        --out-table "${stem}_Reference_Fill.tsv" \\
+        --counts "${stem}_Reference_Fill_Counts.tsv"
+    gzip -n "${stem}_Reference_Fill.tsv"
+    """
+}
+
+process FAMILY_EVIDENCE_FILLED {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(vcf)
+    path ped
+
+    output:
+    tuple val(stem), path("${stem}_Filled_Family_Evidence.tsv.gz"), emit: evidence
+    path "${stem}_Filled_Family_Counts.tsv", emit: counts
+
+    script:
+    """
+    variant_judge family --vcf "${vcf}" --ped "${ped}" --kind sv \\
+        --out-evidence "${stem}_Filled_Family_Evidence.tsv" \\
+        --out-cohort cohort.tsv --out-ids ids.txt \\
+        --counts "${stem}_Filled_Family_Counts.tsv"
+    gzip -n "${stem}_Filled_Family_Evidence.tsv"
+    """
+}
+
+// PS3, BS3, PP5 and BP6 from the ClinVar entries the Nirvana JSON gives
+// the kept records (read through the index).
+process CLINVAR_CRITERIA {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(ids), path(nirvana_json), path(nirvana_index)
+
+    output:
+    tuple val(stem), path("${stem}_ClinVar_Criteria.tsv"), emit: table
+    path "${stem}_ClinVar_Criteria_Counts.tsv", emit: counts
+
+    script:
+    """
+    variant_judge nirvana-query --json "${nirvana_json}" \\
+        --index "${nirvana_index}" --ids "${ids}" \\
+        --fields "\$(variant_judge nirvana-fields --for clinvar)" \\
+        --out nirvana_clinvar.tsv.gz
+    variant_judge clinvar-criteria --nirvana-clinvar nirvana_clinvar.tsv.gz \\
+        --min-mutual-overlap ${params.clinvar_min_mutual_overlap} \\
+        --out "${stem}_ClinVar_Criteria.tsv" \\
+        --counts "${stem}_ClinVar_Criteria_Counts.tsv"
+    """
+}
+
+// The genes section of a Nirvana JSON as a small table: gnomAD
+// constraint and ClinGen haploinsufficiency per gene, for the ranking.
+process GENE_VALUES {
+    tag "${stem}"
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(nirvana_json), path(nirvana_index)
+
+    output:
+    path "${stem}_Gene_Values.tsv", emit: table
+
+    script:
+    """
+    variant_judge nirvana-query --json "${nirvana_json}" \\
+        --index "${nirvana_index}" --section genes \\
+        --fields "\$(variant_judge nirvana-fields --for genes)" \\
+        --out "${stem}_Gene_Values.tsv"
+    """
+}
+
+// PriVA's ranking of the classed records per family, over all cohort
+// files together, and the first candidate shortlist per family.
+process SV_RANK {
+    tag "${name}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    path class_tables, stageAs: 'class/*'
+    path frequency_tables, stageAs: 'frequency/*'
+    path gene_tables, stageAs: 'genes/*'
+    path inheritance
+    path phenotype_genes, stageAs: 'phenotype_genes'
+    path dispensable_genes
+    path relevant_genes
+    val name
+
+    output:
+    path "${name}_SV_Ranked.tsv", emit: ranked
+    path "${name}_SV_Candidates.tsv", emit: candidates
+    path "${name}_SV_Rank_Counts.tsv", emit: counts
+
+    script:
+    def inh = inheritance ? "--inheritance \"${inheritance}\"" : ''
+    def ph = phenotype_genes ? '--phenotype-genes-dir phenotype_genes' : ''
+    def dis = dispensable_genes ? "--dispensable-genes \"${dispensable_genes}\"" : ''
+    def rel = relevant_genes ? "--relevant-genes \"${relevant_genes}\"" : ''
+    """
+    variant_judge sv-rank --class class/* --frequency frequency/* \\
+        --genes genes/* ${inh} ${ph} ${dis} ${rel} --top ${params.rank_top} \\
+        --out "${name}_SV_Ranked.tsv" \\
+        --out-candidates "${name}_SV_Candidates.tsv" \\
+        --counts "${name}_SV_Rank_Counts.tsv"
+    """
+}

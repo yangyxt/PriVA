@@ -60,7 +60,16 @@ any database:
        record)
 
 The JSON is block-compressed, as Nirvana writes it, in small blocks: the
-workflow indexes it and reads records by jumping to them.
+workflow indexes it and reads records by jumping to them. It also gives
+SV8 two ClinVar entries: a likely benign gain of nearly the same span with
+one star (BP6) and a pathogenic loss, which is another type.
+
+Since 24 November 2026 the fixture also holds the same SV records with
+every reference genotype written as missing (Made_Up_SV_Missing.vcf, as a
+merged cohort file has them), a made-up gVCF per person and their table:
+with --gvcf_table the workflow turns a missing genotype into 0/0 where the
+person's gVCF shows 10 reads or more at both breakpoints, so SV1 is de
+novo again. F2_3's gVCF is thin on chrX: his cell for SV8 stays missing.
 
 Use: --write-fixture DIR, then --check-sv / --check-sv-annotation /
 --check-cnv / --check-tr OUTDIR after the workflows ran.
@@ -144,7 +153,18 @@ NIRVANA_POPULATION = {
         listed("gnomAD-SV_DEL_1F", "1", 1501, 2500, "deletion", 0.6, 1, 1, failedFilter=True),
         listed("gnomAD-SV_DEL_1H", "1", 2001, 2500, "deletion", 0.5, 0.5, 1)]},
     "SV8": {"oneKg": [listed("esv8", "X", 125001, 200000, "copy_number_gain", 0.2, 0.07, 0.07,
-                             onekg=True, allAn=5008, allAc=1002)]},
+                             onekg=True, allAn=5008, allAc=1002)],
+            # ClinVar: a likely benign gain of nearly the same span, one star
+            # (BP6); a pathogenic loss (another type) must not count
+            "clinvar": [
+                {"accession": "VCV000000008", "version": "1", "variantType": "copy_number_gain",
+                 "begin": 120101, "end": 130000, "reciprocalOverlap": 0.99, "annotationOverlap": 1,
+                 "classifications": {"germlineClassification": {
+                     "classification": "Likely benign", "reviewStatus": "criteria provided, single submitter"}}},
+                {"accession": "VCV000000009", "version": "1", "variantType": "copy_number_loss",
+                 "begin": 120001, "end": 130000, "reciprocalOverlap": 1, "annotationOverlap": 1,
+                 "classifications": {"germlineClassification": {
+                     "classification": "Pathogenic", "reviewStatus": "reviewed by expert panel"}}}]},
 }
 CNV = [  # id, chrom, pos, alt, end, copy numbers (everyone else normal)
     ("CNV1", "chr1", 1000, "<DEL>", 4000, {"F1_1": 1}),
@@ -237,6 +257,27 @@ def write_fixture(d):
             cells = [x if ":" in x else x + (":PASS" if "1" in x else ":.") for x in g]
             o.write("\t".join([c, str(p), i, "N", a, ".", "PASS", info, "GT:TP_FILTER"] + cells) + "\n")
     write_nirvana_json(os.path.join(d, "Made_Up_SV.json.gz"))
+    # the same records as a merged cohort file has them: a person without
+    # the record is missing, not reference; with a gVCF per person
+    write_nirvana_json(os.path.join(d, "Made_Up_SV_Missing.json.gz"))
+    with open(os.path.join(d, "Made_Up_SV_Missing.vcf"), "w") as o:
+        o.write(HEADER + '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+                '##FORMAT=<ID=TP_FILTER,Number=1,Type=String,Description="Own FILTER">\n')
+        o.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(NAMES) + "\n")
+        for i, c, p, a, info, g in SV:
+            cells = [x if ":" in x else x + (":PASS" if "1" in x else ":.") for x in g]
+            cells = [{"0/0:.": "./.:.", "0:.": ".:."}.get(x, x) for x in cells]
+            o.write("\t".join([c, str(p), i, "N", a, ".", "PASS", info, "GT:TP_FILTER"] + cells) + "\n")
+    os.makedirs(os.path.join(d, "gvcf"), exist_ok=True)
+    with open(os.path.join(d, "Made_Up_gVCF_Table.tsv"), "w") as t:
+        t.write("sample\tgvcf\n")
+        for name in NAMES:
+            t.write("%s\tgvcf/%s.gvcf.gz\n" % (name, name))
+            with gzip.open(os.path.join(d, "gvcf", name + ".gvcf.gz"), "wt") as o:
+                o.write("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t%s\n" % name)
+                for chrom, depth in (("chr1", 30), ("chrX", 5 if name == "F2_3" else 30)):
+                    o.write("%s\t1\t.\tN\t<NON_REF>\t.\tPASS\tEND=900000\tGT:AD:DP:GQ:MIN_DP\t0/0:%d,0:%d:60:%d\n"
+                            % (chrom, depth, depth, depth))
     with open(os.path.join(d, "Made_Up_Population.tsv"), "w") as o:
         o.write("variant_id\tgnomad_sv_status\tgnomad_sv_af\tgnomad_sv_an\tgnomad_sv_grpmax_af\t"
                 "gnomad_sv_grpmax_an\tgnomad_sv_homozygotes\n")
@@ -493,6 +534,25 @@ def check_sv_stix_binomial(out):
     print("sv_workflow with a filtering STIX set and the binomial test: 10 of 98 people is within chance")
 
 
+def check_sv_reference_fill(out):
+    """The merged-cohort form of the records (reference genotypes missing)
+    with a gVCF per person: missing cells become 0/0 where the gVCF shows
+    enough depth, so SV1 is de novo and pathogenic again."""
+    c = counts(os.path.join(out, "Made_Up_SV_Missing_Reference_Fill_Counts.tsv"))
+    assert c["min_depth"] == "10" and c["people_with_a_depth_table"] == "8", c
+    # SV1, SV5 and SV8 are judged; F2_3 is thin on chrX and stays missing for SV8
+    assert c["records"] == "3" and c["cells_kept_low_depth_or_no_gvcf_record"] == "1", c
+    assert int(c["cells_filled_reference"]) > 10, c
+    ev = {(r["variant_id"], r["family"]): r for r in table(os.path.join(out, "Made_Up_SV_Missing_Filled_Family_Evidence.tsv.gz"))}
+    assert ev[("SV1", "FAM1")]["source"] == "DENOVO", ev[("SV1", "FAM1")]
+    before = {(r["variant_id"], r["family"]): r for r in table(os.path.join(out, "Made_Up_SV_Missing_Family_Evidence.tsv.gz"))}
+    assert before[("SV1", "FAM1")]["source"] == "UNKNOWN", before[("SV1", "FAM1")]
+    rows = {(r["variant_id"], r["family"]): r for r in table(os.path.join(out, "Made_Up_SV_Missing_SV_Class.tsv"))}
+    sv1 = rows[("SV1", "FAM1")]
+    assert sv1["class"] == "Pathogenic" and "PS2" in sv1["criteria"].split(";"), sv1
+    print("sv_workflow with missing reference genotypes and gVCFs: filled by depth, SV1 de novo again")
+
+
 def check_sv_stix_people(out):
     """The same set compared as a share of people with a limit of 11%:
     10 of 98 people (10.2%) is below it."""
@@ -566,7 +626,21 @@ def check_after_filter_a(out, no_affected_carrier, nirvana=True):
     assert set(sv1["criteria"].split(";")) == {"PVS1", "PS2", "PM2"}, sv1["criteria"]
     assert rows[("SV5", "FAM3")]["class"] == "Uncertain significance"
     sv8 = rows[("SV8", "FAM2")]
-    assert sv8["source"] == "MATERNAL" and sv8["criteria"] == "PM2;PM4", sv8
+    # with the JSON, SV8 matches a likely benign ClinVar gain with one star
+    assert sv8["source"] == "MATERNAL" and sv8["criteria"] == ("PM2;PM4;BP6" if nirvana else "PM2;PM4"), sv8
+    if nirvana:
+        cv = {r["variant_id"]: r for r in table(os.path.join(out, "Made_Up_SV_ClinVar_Criteria.tsv"))}
+        assert (cv["SV8"]["clinvar_match"], cv["SV8"]["clinvar_entries"], cv["SV8"]["BP6"], cv["SV8"]["PS3"]) == \
+            ("VCV000000008.1", "2", "1", "0"), cv["SV8"]
+        assert cv["SV1"]["clinvar_entries_matched"] == "0", cv["SV1"]
+        # the ranking per family, over the classed records
+        ranked = table(os.path.join(out, "SV_SV_Ranked.tsv"))
+        assert {(r["family"], r["variant_id"], r["family_rank"]) for r in ranked} == \
+            {("FAM1", "SV1", "1"), ("FAM2", "SV8", "1"), ("FAM3", "SV5", "1")}, ranked
+        first = [r for r in ranked if r["variant_id"] == "SV1"][0]
+        assert first["candidate_tier"] == "strong" and float(first["sort_index"]) > 0.99, first
+        cand = table(os.path.join(out, "SV_SV_Candidates.tsv"))
+        assert len(cand) == 3, cand
     assert sv8["class"] == "Uncertain significance", sv8
 
 
@@ -675,6 +749,8 @@ def main():
         check_sv(a[1])
     elif a[:1] == ["--check-sv-annotation"]:
         check_sv_annotation(a[1])
+    elif a[:1] == ["--check-sv-reference-fill"]:
+        check_sv_reference_fill(a[1])
     elif a[:1] == ["--check-sv-stix-binomial"]:
         check_sv_stix_binomial(a[1])
     elif a[:1] == ["--check-sv-stix-set-filters"]:

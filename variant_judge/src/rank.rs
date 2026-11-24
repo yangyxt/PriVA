@@ -1,0 +1,403 @@
+//! PriVA's ranking for SV records, per family (user, 23 November 2026: "Use
+//! the PriVA's ranking system to rank the variants per family"; "Based on
+//! the matched ACMG criteria, GT, haploinsufficiency, (no pext for now)
+//! ... the causal candidate diagnosis for the preliminary round").
+//!
+//! The order follows PriVA's sort_and_rank_variants (acmg_scoring.py):
+//!   sort_index = posterior (PriVA's ACMG_quant_score)
+//!     x control_common_index   1, or between 0.01 and 0.5 when the record
+//!                              is common in controls: at least 1% by the
+//!                              binomial test (chance of at most the seen
+//!                              count at exactly 1% above 0.999; for a
+//!                              homozygous proband the homozygotes among
+//!                              half the allele number); the index is then
+//!                              1 minus the lower bound of the frequency
+//!                              (Beta posterior, 1st percentile). Controls
+//!                              here: the same-allele gnomAD-SV v4.1 site.
+//!     x dispensable_gene_index 0.9 for a gene of --dispensable-genes
+//!     x gene bonus             the larger of 1.2 for a gene of
+//!                              --relevant-genes and the phenotype index
+//!                              1 + 0.2 x clip(1 + log10(score / top) / 2,
+//!                              0, 1) from the family's phenotype gene
+//!                              ranking (a .gene_ranked.tsv of priva
+//!                              hpo-gene-ranking in --phenotype-genes-dir
+//!                              or one folder below it, named by the
+//!                              family or by the family and '_' and more,
+//!                              as <family>_1 for a proband)
+//!     x compatibility          0.9 when the posterior is above 0.89, the
+//!                              proband carries one copy, the record
+//!                              destroys the gene's product (PVS1 met) and
+//!                              one lost copy is not known to cause
+//!                              disease in that gene
+//! PriVA's expression factor (pext) is left out (user: "no pext for now").
+//! "One lost copy can cause disease" for SV records: the gene has a
+//! dominant condition in PriVA's condition cache, or it is
+//! haploinsufficient (ClinGen dosage "sufficient evidence", or gnomAD LOEUF
+//! below 0.35: PriVA's own fallback), or on chrX a male proband with an
+//! X-linked condition or a female proband with an X-linked dominant one.
+//! Rows are ordered per family by sort_index, then posterior, then record.
+//!
+//! Candidates, a first mechanical shortlist per family (no phenotype text
+//! is read; the phenotype enters only through the gene bonus):
+//!   strong                          class pathogenic or likely pathogenic,
+//!                                   and the proband's copies fit the gene:
+//!                                   two copies (or the single copy of a
+//!                                   male's X), or one copy where one lost
+//!                                   copy can cause disease
+//!   one_allele_in_a_recessive_gene  the same classes, one copy, gene
+//!                                   recessive only: a second allele is
+//!                                   needed (it may be a small variant)
+//!   uncertain_high                  posterior of 0.5 or more, below
+//!                                   likely pathogenic
+//! and every family's first --top rows are listed whatever their tier.
+use crate::io::{create, field, put_str, write_counts, Res, Tsv};
+use crate::sv::{load_inheritance, lower, upper, Inh};
+use crate::text::Tally;
+use clap::Args as ClapArgs;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+
+/// The --fields of the nirvana-query call (--section genes) that writes
+/// the tables of --genes.
+pub const GENE_FIELDS: &str = "gene_name=name,loeuf=gnomAD.loeuf,pli=gnomAD.pLi,\
+    haploinsufficiency=clingenDosageSensitivityMap.haploinsufficiency";
+
+#[derive(ClapArgs)]
+pub struct Args {
+    /// SV class tables of sv-class (one per cohort file)
+    #[arg(long, num_args = 1.., required = true)]
+    pub class: Vec<String>,
+    /// Frequency tables of the frequency step (gnomad_sv_af, _an, _homozygotes)
+    #[arg(long, num_args = 1..)]
+    pub frequency: Vec<String>,
+    /// Gene tables of nirvana-query --section genes (GENE_FIELDS)
+    #[arg(long, num_args = 1..)]
+    pub genes: Vec<String>,
+    /// Gene inheritance table (gene_name and PriVA's condition flags)
+    #[arg(long)]
+    pub inheritance: Option<String>,
+    /// Folder with the families' .gene_ranked.tsv tables (gene_symbol,
+    /// total_score), in it or one folder below, named <family> or <family>_<more>
+    #[arg(long)]
+    pub phenotype_genes_dir: Option<String>,
+    /// Gene names, one per line ('#' lines skipped)
+    #[arg(long)]
+    pub dispensable_genes: Option<String>,
+    #[arg(long)]
+    pub relevant_genes: Option<String>,
+    /// How many first rows of each family the candidate table lists
+    #[arg(long, default_value_t = 5)]
+    pub top: usize,
+    #[arg(long)]
+    pub out: String,
+    #[arg(long)]
+    pub out_candidates: String,
+    #[arg(long)]
+    pub counts: String,
+}
+
+fn num(s: &str) -> Option<f64> {
+    if s.is_empty() || s == "." { None } else { s.parse().ok().filter(|x: &f64| x.is_finite()) }
+}
+
+fn gene_list(path: &Option<String>) -> Res<HashSet<String>> {
+    match path {
+        None => Ok(HashSet::new()),
+        Some(p) => Ok(crate::io::read_ids(p)?),
+    }
+}
+
+/// The 1st percentile of Beta(ac + 1, an - ac + 1): the frequency below
+/// which the true value lies with a chance of 1%.
+pub fn frequency_lower_bound(ac: u64, an: u64) -> f64 {
+    // Beta(a, b) below x, for whole a and b, is the chance of at least a
+    // successes in a + b - 1 draws at chance x
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for _ in 0..60 {
+        let mid = (lo + hi) / 2.0;
+        if upper(ac + 1, an + 1, mid) < 0.01 { lo = mid } else { hi = mid }
+    }
+    (lo + hi) / 2.0
+}
+
+/// PriVA's compute_control_common for one row: common, and the index.
+pub fn control_common(af: Option<f64>, an: Option<f64>, homozygotes: Option<f64>, proband_hom: bool) -> (bool, f64) {
+    let Some(an) = an.filter(|n| *n > 0.0) else { return (false, 1.0) };
+    let ac = af.map(|f| (f * an).round().max(0.0));
+    let common = match (proband_hom, homozygotes, ac) {
+        (true, Some(h), _) => lower(h.max(0.0) as u64, ((an / 2.0).round().max(1.0)) as u64, 0.01) > 0.999,
+        (_, _, Some(c)) => lower(c as u64, an.round().max(1.0) as u64, 0.01) > 0.999,
+        _ => false,
+    };
+    if !common {
+        return (false, 1.0);
+    }
+    let bound = frequency_lower_bound(ac.unwrap_or(0.0) as u64, an as u64);
+    (true, (1.0 - bound).clamp(0.01, 0.5))
+}
+
+/// PriVA's phenotype gene index from a gene's score and the family's top score.
+pub fn phenotype_index(score: f64, top: f64) -> f64 {
+    if !(score > 0.0 && top > 0.0) {
+        return 1.0;
+    }
+    1.0 + 0.2 * (1.0 + (score / top).log10() / 2.0).clamp(0.0, 1.0)
+}
+
+struct Gene {
+    haploinsufficient: bool,
+}
+
+pub fn run(a: Args) -> Res<()> {
+    let inh_map = match &a.inheritance { Some(p) => load_inheritance(p)?, None => HashMap::new() };
+    let dispensable = gene_list(&a.dispensable_genes)?;
+    let relevant = gene_list(&a.relevant_genes)?;
+    let mut genes: HashMap<String, Gene> = HashMap::new();
+    for p in &a.genes {
+        let mut t = Tsv::open(p)?;
+        let (g, l, h) = (t.col("gene_name")?, t.col("loeuf")?, t.col("haploinsufficiency")?);
+        while let Some(r) = t.row()? {
+            let hi = field(&r, h).starts_with("sufficient evidence") || num(field(&r, l)).is_some_and(|x| x < 0.35);
+            let e = genes.entry(field(&r, g).to_string()).or_insert(Gene { haploinsufficient: false });
+            e.haploinsufficient |= hi;
+        }
+    }
+    // record -> gnomAD-SV frequency, allele number, homozygotes
+    let mut controls: HashMap<String, (Option<f64>, Option<f64>, Option<f64>)> = HashMap::new();
+    for p in &a.frequency {
+        let mut t = Tsv::open(p)?;
+        let c: Vec<usize> = ["variant_id", "gnomad_sv_status", "gnomad_sv_af", "gnomad_sv_an", "gnomad_sv_homozygotes"]
+            .iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
+        while let Some(r) = t.row()? {
+            if field(&r, c[1]) == "matched" {
+                controls.insert(field(&r, c[0]).to_string(), (num(field(&r, c[2])), num(field(&r, c[3])), num(field(&r, c[4]))));
+            }
+        }
+    }
+    // family -> gene -> (score, place), and the family's top score
+    let mut phenotype: HashMap<String, (HashMap<String, (f64, usize)>, f64)> = HashMap::new();
+    let mut rows: Vec<(Vec<String>, HashMap<String, usize>)> = Vec::new();
+    let mut header: Vec<String> = Vec::new();
+    for p in &a.class {
+        let mut t = Tsv::open(p)?;
+        for need in ["variant_id", "family", "gene_name", "PVS1", "posterior", "class", "proband_zygosity", "proband_sex",
+            "chrom_type"] {
+            t.col(need).map_err(|e| format!("{} (a class table of sv-class 0.5.0 or later is needed)", e))?;
+        }
+        if header.is_empty() {
+            header = t.header.clone();
+        } else if header != t.header {
+            return Err(format!("{} has other columns than the first class table", p));
+        }
+        let cols = t.columns.clone();
+        while let Some(r) = t.row()? {
+            rows.push((r, cols.clone()));
+        }
+    }
+    if let Some(dir) = &a.phenotype_genes_dir {
+        let families: HashSet<String> = rows.iter().map(|(r, c)| field(r, c["family"]).to_string()).collect();
+        // the tables in the folder and one folder below, by file name
+        let mut tables: Vec<(String, String)> = Vec::new();
+        let mut look = vec![(std::path::PathBuf::from(dir), true)];
+        while let Some((d, deeper)) = look.pop() {
+            for e in std::fs::read_dir(&d).map_err(|e| format!("{}: {}", d.display(), e))?.flatten() {
+                let path = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                if path.is_dir() {
+                    if deeper {
+                        look.push((path, false));
+                    }
+                } else if let Some(stem) = name.strip_suffix(".gene_ranked.tsv") {
+                    tables.push((stem.to_string(), path.to_string_lossy().to_string()));
+                }
+            }
+        }
+        tables.sort();
+        for f in families {
+            let Some((_, path)) = tables.iter().find(|(stem, _)| *stem == f)
+                .or_else(|| tables.iter().find(|(stem, _)| stem.strip_prefix(f.as_str()).is_some_and(|x| x.starts_with('_'))))
+            else { continue };
+            let mut t = Tsv::open(path)?;
+            let (g, s) = (t.col("gene_symbol")?, t.col("total_score")?);
+            let mut by: HashMap<String, (f64, usize)> = HashMap::new();
+            let mut top = 0.0f64;
+            let mut place = 0usize;
+            while let Some(r) = t.row()? {
+                place += 1;
+                if let Some(x) = num(field(&r, s)) {
+                    top = top.max(x);
+                    by.entry(field(&r, g).to_string()).or_insert((x, place));
+                }
+            }
+            phenotype.insert(f, (by, top));
+        }
+    }
+    let none = Inh::default();
+    let mut counts = Tally::default();
+    // family -> (sort index, posterior, record, cells)
+    let mut by_family: HashMap<String, Vec<(f64, f64, String, Vec<String>, &'static str)>> = HashMap::new();
+    for (r, c) in &rows {
+        let at = |n: &str| field(r, c[n]);
+        let (family, gene, id) = (at("family"), at("gene_name"), at("variant_id"));
+        let post = num(at("posterior")).unwrap_or(0.0);
+        let zyg = at("proband_zygosity");
+        let (het, two) = (zyg == "het", zyg == "hom_or_hemi");
+        let male = at("proband_sex") == "1";
+        let x = at("chrom_type") == "X";
+        let inh = inh_map.get(gene).unwrap_or(&none);
+        let hi = genes.get(gene).is_some_and(|g| g.haploinsufficient);
+        let one_copy_enough = inh.dominant || hi || (x && male && (inh.xlr || inh.xld)) || (x && !male && inh.xld);
+        let lof = at("PVS1").parse::<u8>().unwrap_or(0) > 0;
+        let (af, an, hom) = controls.get(id).copied().unwrap_or((None, None, None));
+        let (common, common_index) = control_common(af, an, hom, two);
+        let dispensable_index: f64 = if dispensable.contains(gene) { 0.9 } else { 1.0 };
+        let relevant_index: f64 = if relevant.contains(gene) { 1.2 } else { 1.0 };
+        let (ph_index, ph_place) = match phenotype.get(family) {
+            Some((by, top)) => by.get(gene).map_or((1.0, ".".to_string()), |(s, p)| (phenotype_index(*s, *top), p.to_string())),
+            None => (1.0, ".".to_string()),
+        };
+        let compatibility = if post > 0.89 && het && lof && !one_copy_enough { 0.9 } else { 1.0 };
+        let sort_index = post * common_index * dispensable_index * relevant_index.max(ph_index) * compatibility;
+        let likely = matches!(at("class"), "Pathogenic" | "Likely pathogenic");
+        let recessive_only = inh.recessive && !one_copy_enough;
+        let tier = if likely && (two || (het && one_copy_enough)) {
+            "strong"
+        } else if likely && het && recessive_only {
+            "one_allele_in_a_recessive_gene"
+        } else if likely {
+            "pathogenic_class_gene_mode_unknown"
+        } else if post >= 0.5 {
+            "uncertain_high"
+        } else {
+            "low"
+        };
+        counts.add("rows", 1);
+        counts.add(format!("tier:{}", tier), 1);
+        counts.add("rows_common_in_controls", common as u64);
+        counts.add("rows_with_a_phenotype_gene", (ph_place != ".") as u64);
+        counts.add("rows_with_the_compatibility_penalty", (compatibility < 1.0) as u64);
+        let mut cells = r.clone();
+        cells.extend([format!("{:.6}", sort_index), if common { "yes" } else { "no" }.to_string(), format!("{:.4}", common_index),
+            format!("{:.1}", compatibility), format!("{:.1}", dispensable_index), format!("{:.1}", relevant_index),
+            format!("{:.4}", ph_index), ph_place, if hi { "yes" } else { "no" }.to_string(),
+            if one_copy_enough { "yes" } else { "no" }.to_string(), tier.to_string()]);
+        by_family.entry(family.to_string()).or_default().push((sort_index, post, id.to_string(), cells, tier));
+    }
+    let mut out = create(&a.out)?;
+    let mut cand = create(&a.out_candidates)?;
+    let mut names: Vec<&str> = vec!["family_rank"];
+    names.extend(header.iter().map(String::as_str));
+    names.extend(["sort_index", "control_common", "control_common_index", "zygosity_inheritance_compatibility",
+        "dispensable_gene_index", "relevant_gene_index", "phenotype_gene_index", "phenotype_gene_place", "haploinsufficient",
+        "one_lost_copy_can_cause_disease", "candidate_tier"]);
+    put_str(&mut out, &names)?;
+    put_str(&mut cand, &names)?;
+    let mut families: Vec<&String> = by_family.keys().collect();
+    families.sort();
+    counts.add("families", families.len() as u64);
+    counts.add("families_with_a_phenotype_gene_ranking", families.iter().filter(|f| phenotype.contains_key(**f)).count() as u64);
+    let mut with_strong = 0u64;
+    for f in families {
+        let mut list: Vec<&(f64, f64, String, Vec<String>, &'static str)> = by_family[f].iter().collect();
+        list.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal)
+            .then(y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal)).then(x.2.cmp(&y.2)));
+        with_strong += list.iter().any(|x| x.4 == "strong") as u64;
+        for (i, row) in list.iter().enumerate() {
+            let line = format!("{}\t{}", i + 1, row.3.join("\t"));
+            writeln!(out, "{}", line).map_err(|e| e.to_string())?;
+            if i < a.top || row.4 != "low" {
+                writeln!(cand, "{}", line).map_err(|e| e.to_string())?;
+                counts.add("candidate_rows", 1);
+            }
+        }
+    }
+    counts.add("families_with_a_strong_candidate", with_strong);
+    out.flush().map_err(|e| e.to_string())?;
+    cand.flush().map_err(|e| e.to_string())?;
+    let mut items = vec![("genes_read".to_string(), genes.len().to_string()),
+        ("genes_haploinsufficient".to_string(), genes.values().filter(|g| g.haploinsufficient).count().to_string()),
+        ("records_with_a_gnomad_sv_site".to_string(), controls.len().to_string())];
+    items.extend(counts.rows());
+    write_counts(&a.counts, &items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controls_and_phenotype_index() {
+        // 3,000 of 100,000 alleles: common at 1%, bound near 2.9%, index capped at 0.5
+        let (common, index) = control_common(Some(0.03), Some(100000.0), Some(40.0), false);
+        assert!(common && index == 0.5, "{}", index);
+        let bound = frequency_lower_bound(3000, 100000);
+        assert!(bound > 0.0285 && bound < 0.03, "{}", bound);
+        // 60% of alleles: the index is 1 minus the lower bound
+        let (common, index) = control_common(Some(0.6), Some(10000.0), None, false);
+        assert!(common && index > 0.39 && index < 0.42, "{}", index);
+        // rare, or no site: no penalty
+        assert_eq!(control_common(Some(0.001), Some(100000.0), Some(0.0), false), (false, 1.0));
+        assert_eq!(control_common(None, None, None, false), (false, 1.0));
+        // a homozygous proband: homozygotes among half the alleles
+        assert!(control_common(Some(0.2), Some(100000.0), Some(4000.0), true).0);
+        assert!(!control_common(Some(0.2), Some(100000.0), Some(10.0), true).0);
+        // the top gene gets 1.2, a gene at a hundredth of the top score 1.0
+        assert!((phenotype_index(5.0, 5.0) - 1.2).abs() < 1e-12);
+        assert!((phenotype_index(0.5, 5.0) - 1.1).abs() < 1e-12);
+        assert!((phenotype_index(0.05, 5.0) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn families_are_ranked_and_shortlisted() {
+        let dir = std::env::temp_dir().join(format!("variant_judge_rank_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ph").join("F1_1")).unwrap();
+        let f = |n: &str| dir.join(n).to_str().unwrap().to_string();
+        let head = "variant_id\tfamily\tgene_name\tPVS1\tposterior\tclass\tproband_zygosity\tproband_sex\tchrom_type";
+        std::fs::write(f("class.tsv"), format!("{}\n\
+            A\tF1\tDOM\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\n\
+            B\tF1\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\n\
+            C\tF1\tREC\t4\t0.9500\tLikely pathogenic\thom_or_hemi\t2\tAUTOSOMAL\n\
+            D\tF1\tHI\t0\t0.6000\tUncertain significance\thet\t2\tAUTOSOMAL\n\
+            E\tF1\tNONE\t0\t0.1000\tUncertain significance\thet\t2\tAUTOSOMAL\n\
+            G\tF2\tHI\t4\t0.9900\tLikely pathogenic\thet\t1\tAUTOSOMAL\n", head)).unwrap();
+        std::fs::write(f("inh.tsv"), "gene_name\thas_dominant\thas_recessive\thas_x_linked_recessive\thas_x_linked_dominant\t\
+            has_y_linked\thas_mitochondrial\thas_mendelian\thas_non_monogenic\thas_non_mendelian\thas_incomplete_penetrance\t\
+            has_complete_penetrance\tscope_review_required\n\
+            DOM\t1\t0\t0\t0\t0\t0\t1\t0\t0\t0\t0\t0\nREC\t0\t1\t0\t0\t0\t0\t1\t0\t0\t0\t0\t0\n").unwrap();
+        std::fs::write(f("genes.tsv"), "gene_name\tloeuf\tpli\thaploinsufficiency\nHI\t0.2\t1\t.\nREC\t1.2\t0\t.\n\
+            DOM\t0.9\t0\tsufficient evidence suggesting dosage sensitivity is associated with clinical phenotype\n").unwrap();
+        std::fs::write(f("freq.tsv"), "variant_id\tgnomad_sv_status\tgnomad_sv_af\tgnomad_sv_an\tgnomad_sv_homozygotes\n\
+            C\tmatched\t0.03\t100000\t5\n").unwrap();
+        // named by the proband, one folder below, as priva hpo-gene-ranking writes it; F10 is another family
+        std::fs::write(f("ph/F1_1/F1_1.gene_ranked.tsv"), "gene_symbol\ttotal_score\nREC\t8\nDOM\t0.08\n").unwrap();
+        std::fs::write(f("ph/F10_1.gene_ranked.tsv"), "gene_symbol\ttotal_score\nDOM\t9\n").unwrap();
+        run(Args { class: vec![f("class.tsv")], frequency: vec![f("freq.tsv")], genes: vec![f("genes.tsv")],
+            inheritance: Some(f("inh.tsv")), phenotype_genes_dir: Some(f("ph")), dispensable_genes: None,
+            relevant_genes: None, top: 2, out: f("ranked.tsv"), out_candidates: f("candidates.tsv"), counts: f("counts.tsv") }).unwrap();
+        let text = std::fs::read_to_string(f("ranked.tsv")).unwrap();
+        let order: Vec<(String, String)> = text.lines().skip(1).map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            (c[2].to_string(), c[1].to_string())
+        }).collect();
+        // F1: C is homozygous in a recessive phenotype gene (0.95 x 1.2; its 3% site is not common for a homozygous
+        // proband with 5 homozygotes); then B (one copy, recessive only: x 0.9 x 1.2), then A (dominant, no bonus), D, E
+        assert_eq!(order, [("F1", "C"), ("F1", "B"), ("F1", "A"), ("F1", "D"), ("F1", "E"), ("F2", "G")]
+            .map(|(a, b)| (a.to_string(), b.to_string())), "{}", text);
+        let row = |id: &str| text.lines().find(|l| l.split('\t').nth(1) == Some(id)).unwrap().to_string();
+        assert!(row("C").ends_with("\tstrong") && row("C").starts_with("1\tC\t"), "{}", row("C"));
+        assert!(row("B").ends_with("\tno\tno\tone_allele_in_a_recessive_gene") && row("B").contains("\t0.9\t1.0\t1.0\t1.2000\t1\t"), "{}", row("B"));
+        assert!(row("A").ends_with("\tyes\tyes\tstrong"), "{}", row("A"));
+        assert!(row("D").ends_with("\tyes\tyes\tuncertain_high"), "{}", row("D"));
+        assert!(row("G").ends_with("\tstrong"), "{}", row("G"));
+        // candidates: every tier above low, and the first two rows of each family
+        let cand = std::fs::read_to_string(f("candidates.tsv")).unwrap();
+        assert_eq!(cand.lines().count(), 1 + 5, "{}", cand);
+        assert!(!cand.contains("\nE\t") && !cand.lines().any(|l| l.split('\t').nth(1) == Some("E")));
+        let c = std::fs::read_to_string(f("counts.tsv")).unwrap();
+        for line in ["families\t2", "families_with_a_strong_candidate\t2", "tier:strong\t3", "genes_haploinsufficient\t2",
+            "families_with_a_phenotype_gene_ranking\t1"] {
+            assert!(c.lines().any(|l| l == line), "{} not in\n{}", line, c);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

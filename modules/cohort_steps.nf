@@ -257,9 +257,11 @@ process SV_CLASSIFY {
     time params.judge_time
 
     input:
-    tuple val(stem), path(evidence), path(frequency), path(ids)
+    tuple val(stem), path(evidence), path(frequency), path(ids),
+        path(clinvar)
     path criteria, stageAs: 'criteria/*'
     path inheritance
+    path bp5
 
     output:
     tuple val(stem), path("${stem}_SV_Class.tsv"), emit: table
@@ -267,9 +269,11 @@ process SV_CLASSIFY {
 
     script:
     def inh = inheritance ? "--inheritance \"${inheritance}\"" : ''
+    def cv = clinvar ? "--clinvar \"${clinvar}\"" : ''
+    def b5 = bp5 ? "--bp5 \"${bp5}\"" : ''
     """
     variant_judge sv-class --evidence "${evidence}" --frequency "${frequency}" \\
-        --keep-ids "${ids}" --criteria criteria/* ${inh} \\
+        --keep-ids "${ids}" --criteria criteria/* ${inh} ${cv} ${b5} \\
         --out "${stem}_SV_Class.tsv" --counts "${stem}_SV_Class_Counts.tsv"
     """
 }

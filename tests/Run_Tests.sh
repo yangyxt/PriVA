@@ -162,6 +162,18 @@ nf --action sv_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
     --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
     --judge_memory '1 GB'
 python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv "$tmp/out"
+# the records as a merged cohort file has them (reference genotypes
+# missing) and a gVCF per person: missing cells are filled by depth
+nf --action sv_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
+    --sv_vcf "$tmp/cohort/Made_Up_SV_Missing.vcf" \
+    --nirvana_json "$tmp/cohort/Made_Up_SV_Missing.json.gz" \
+    --annotation "$tmp/cohort/Made_Up.gtf" \
+    --population_table "$tmp/cohort/Made_Up_Population.tsv" \
+    --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
+    --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --gvcf_table "$tmp/cohort/Made_Up_gVCF_Table.tsv" \
+    --workflow_name SV_Missing --judge_memory '1 GB'
+python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-reference-fill "$tmp/out"
 nf --action sv_workflow --filter_a_source annotation \
     --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
     --annotation "$tmp/cohort/Made_Up.gtf" \

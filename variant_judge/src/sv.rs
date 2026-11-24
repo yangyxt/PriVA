@@ -16,7 +16,16 @@
 //!     BS2 do not apply;
 //!   - PS2 and PM6 require the proband to carry the record (PriVA does
 //!     not check the proband's genotype);
-//!   - PP1, BP5, BP2 and PM3 need inputs not built yet and stay 0.
+//!   - PP1, BP2 and PM3 need inputs not built yet and stay 0.
+//! Since 24 November 2026 (user, 23 November):
+//!   PS3, BS3, PP5, BP6  from the ClinVar entries that match the record
+//!                       (--clinvar, the table of clinvar-criteria)
+//!   BP5                 PriVA's rule on records also seen in people with
+//!                       another established cause (--bp5, a table with
+//!                       variant_id, alt_disease_hets, alt_disease_homs);
+//!                       without the table BP5 stays 0, as in PriVA
+//! and the row carries what the ranking step needs: the proband's
+//! zygosity, sex and the chromosome type.
 //! Inheritance comes from PriVA's condition cache, summed per gene.
 use crate::io::{create, field, put, put_str, read_ids, write_counts, Res, Tsv};
 use clap::Args as ClapArgs;
@@ -40,6 +49,13 @@ pub struct Args {
     /// Gene inheritance table (gene_name and PriVA's condition flags)
     #[arg(long)]
     pub inheritance: Option<String>,
+    /// Table of clinvar-criteria (variant_id, PS3, BS3, PP5, BP6)
+    #[arg(long)]
+    pub clinvar: Option<String>,
+    /// Records seen in people with another established cause: variant_id,
+    /// alt_disease_hets and alt_disease_homs (yes or no)
+    #[arg(long)]
+    pub bp5: Option<String>,
     #[arg(long)]
     pub out: String,
     #[arg(long)]
@@ -295,6 +311,15 @@ pub fn bs4(inh: &Inh, ct: &str, proband_zyg: &str, affected_noncarriers: u64, un
     v
 }
 
+/// PriVA's BP5 (acmg_bs2_bp5_observation.py): the record is seen in a
+/// person with another established cause, in a way the gene's inheritance
+/// makes informative.
+pub fn bp5(inh: &Inh, hets: bool, homs: bool) -> u8 {
+    let dominant = inh.dominant_like() && !inh.recessive && (hets || homs);
+    let recessive = (inh.recessive || inh.xlr) && homs;
+    (inh.g() && (dominant || recessive)) as u8
+}
+
 // ---- PriVA's scoring ----
 pub fn posterior(path: &[u8], benign: &[u8]) -> f64 {
     if benign.iter().any(|v| *v == 5) { return 0.0; }
@@ -355,12 +380,32 @@ pub fn run(a: Args) -> Res<()> {
                 pvs1: v(3), pm4: v(4), bp3: v(5), pvs1_label: field(&r, c[6]).into() });
         }
     }
+    // ClinVar criteria per record: PS3, BS3, PP5, BP6
+    let mut clinvar: HashMap<String, [u8; 4]> = HashMap::new();
+    if let Some(p) = &a.clinvar {
+        let mut t = Tsv::open(p)?;
+        let c: Vec<usize> = ["variant_id", "PS3", "BS3", "PP5", "BP6"].iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
+        while let Some(r) = t.row()? {
+            clinvar.insert(field(&r, c[0]).to_string(), std::array::from_fn(|i| field(&r, c[i + 1]).parse().unwrap_or(0)));
+        }
+    }
+    // records seen in people with another established cause: hets, homs
+    let mut other_cause: HashMap<String, (bool, bool)> = HashMap::new();
+    if let Some(p) = &a.bp5 {
+        let mut t = Tsv::open(p)?;
+        let c: Vec<usize> = ["variant_id", "alt_disease_hets", "alt_disease_homs"].iter().map(|n| t.col(n))
+            .collect::<Res<Vec<_>>>()?;
+        while let Some(r) = t.row()? {
+            other_cause.insert(field(&r, c[0]).to_string(), (flag(field(&r, c[1])), flag(field(&r, c[2]))));
+        }
+    }
     let mut e = Tsv::open(&a.evidence)?;
     let ec: Vec<usize> = ["variant_id", "family", "chrom_type", "proband_sex", "proband_zygosity", "father_status",
         "mother_status", "affected_noncarriers", "unaffected_carriers", "source"].iter().map(|n| e.col(n)).collect::<Res<Vec<_>>>()?;
     let mut out = create(&a.out)?;
     put_str(&mut out, &["variant_id", "family", "transcript_id", "gene_name", "inheritance", "source", "PVS1", "PM4",
-        "BP3", "PM2", "BA1", "BS1", "BS2", "PS2", "PM6", "BS4", "criteria", "posterior", "class", "notes"])?;
+        "BP3", "PM2", "BA1", "BS1", "BS2", "PS2", "PM6", "BS4", "criteria", "posterior", "class", "notes", "PS3", "BS3",
+        "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type"])?;
     let mut tally: HashMap<String, u64> = HashMap::new();
     let none = Inh::default();
     while let Some(r) = e.row()? {
@@ -381,12 +426,15 @@ pub fn run(a: Args) -> Res<()> {
                 None => (0, 0, 0, 0, "record not in the frequency table".to_string()),
             };
             let b4 = bs4(inh, ct, field(&r, ec[4]), field(&r, ec[7]).parse().unwrap_or(0), field(&r, ec[8]).parse().unwrap_or(0));
-            let path = [cr.pvs1, cr.pm4, pm2, ps2, pm6];
-            let ben = [cr.bp3, ba1, bs1, bs2, b4];
+            let [ps3, bs3, pp5, bp6] = clinvar.get(&id).copied().unwrap_or([0; 4]);
+            let b5 = other_cause.get(&id).map_or(0, |(het, hom)| bp5(inh, *het, *hom));
+            let path = [cr.pvs1, cr.pm4, pm2, ps2, pm6, ps3, pp5];
+            let ben = [cr.bp3, ba1, bs1, bs2, b4, bs3, bp6, b5];
             let post = posterior(&path, &ben);
             let mut names = Vec::new();
-            for (n, v) in [("PVS1", cr.pvs1), ("PS2", ps2), ("PM2", pm2), ("PM4", cr.pm4), ("PM6", pm6),
-                ("BA1", ba1), ("BS1", bs1), ("BS2", bs2), ("BS4", b4), ("BP3", cr.bp3)] {
+            for (n, v) in [("PVS1", cr.pvs1), ("PS2", ps2), ("PS3", ps3), ("PM2", pm2), ("PM4", cr.pm4), ("PM6", pm6),
+                ("PP5", pp5), ("BA1", ba1), ("BS1", bs1), ("BS2", bs2), ("BS3", bs3), ("BS4", b4), ("BP3", cr.bp3),
+                ("BP5", b5), ("BP6", bp6)] {
                 if v > 0 { names.push(label(n, v)); }
             }
             let mut notes = vec![format!("PVS1 row: {}", cr.pvs1_label)];
@@ -395,7 +443,9 @@ pub fn run(a: Args) -> Res<()> {
             let row = vec![id.clone(), field(&r, ec[1]).to_string(), cr.transcript.clone(), cr.gene.clone(), inh.modes(),
                 field(&r, ec[9]).to_string(), cr.pvs1.to_string(), cr.pm4.to_string(), cr.bp3.to_string(), pm2.to_string(),
                 ba1.to_string(), bs1.to_string(), bs2.to_string(), ps2.to_string(), pm6.to_string(), b4.to_string(),
-                if names.is_empty() { ".".into() } else { names.join(";") }, format!("{:.4}", post), class(post).into(), notes.join("; ")];
+                if names.is_empty() { ".".into() } else { names.join(";") }, format!("{:.4}", post), class(post).into(), notes.join("; "),
+                ps3.to_string(), bs3.to_string(), pp5.to_string(), bp6.to_string(), b5.to_string(),
+                field(&r, ec[4]).to_string(), field(&r, ec[3]).to_string(), ct.to_string()];
             if best.as_ref().map_or(true, |(b, _)| post > *b) {
                 best = Some((post, row));
             }
@@ -410,6 +460,8 @@ pub fn run(a: Args) -> Res<()> {
     v.sort();
     v.insert(0, ("records_with_criteria_rows".into(), crit.len().to_string()));
     v.insert(1, ("genes_with_inheritance".into(), inh_map.len().to_string()));
+    v.insert(2, ("clinvar_table_given".into(), if a.clinvar.is_some() { "yes" } else { "no" }.to_string()));
+    v.insert(3, ("bp5_table_given".into(), if a.bp5.is_some() { "yes" } else { "no" }.to_string()));
     write_counts(&a.counts, &v)
 }
 

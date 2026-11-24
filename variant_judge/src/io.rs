@@ -9,6 +9,10 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 pub type Res<T> = Result<T, String>;
 
 pub fn open(path: &str) -> Res<Box<dyn BufRead>> {
+    if path == "-" {
+        // standard input: the table another command writes
+        return Ok(Box::new(BufReader::with_capacity(1 << 20, std::io::stdin())));
+    }
     let f = File::open(path).map_err(|e| format!("cannot open {}: {}", path, e))?;
     if path.ends_with(".gz") || path.ends_with(".bgz") {
         Ok(Box::new(BufReader::with_capacity(1 << 20, MultiGzDecoder::new(f))))

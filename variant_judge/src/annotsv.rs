@@ -95,6 +95,11 @@ pub struct CollectArgs {
     pub insertion_distance: i64,
     #[arg(long)]
     pub out: String,
+    /// Also write the simple map from record ID to AnnotSV's population
+    /// frequency annotations (FREQUENCY_COLUMNS), which the population
+    /// filter reads
+    #[arg(long)]
+    pub frequencies_out: Option<String>,
     #[arg(long)]
     pub counts: String,
 }
@@ -204,6 +209,24 @@ const SCORING_AND_HISTORY: [&str; 15] = ["annotsv_sv_type", "annotsv_genes", "an
 /// criteria read them.
 const GNOMAD: std::ops::Range<usize> = 3..20;
 const COHORT: [&str; 2] = ["cohort_people_called", "cohort_people_with_record"];
+
+/// The simple map from record ID to AnnotSV's population frequency
+/// annotations (user, 23 November 2026: "At the end output a table of
+/// simple map between var ID and AnnotSV PAF annotations"). From AnnotSV's
+/// benign layer, for the record's own type (loss, gain, insertion or
+/// inversion): the sources of the benign entries that wholly contain the
+/// record (B_<type>_source) and their highest allele frequency
+/// (B_<type>_AFmax; AnnotSV gives no counts for these). From the gnomAD-SV
+/// v4.1 user files (gnomAD_SV_v4_1_<TYPE>_sites): the same-allele site with
+/// its filter, how it matches, its allele frequency, allele count, allele
+/// number, homozygotes and the highest group's frequency, name and allele
+/// number.
+pub const FREQUENCY_COLUMNS: [&str; 22] = ["variant_id", "annotsv_sv_type", "annotsv_status",
+    "annotsv_benign_containing_sources", "annotsv_benign_containing_af_max", "gnomad_sv_status", "gnomad_sv_site",
+    "gnomad_sv_site_type", "gnomad_sv_filter", "gnomad_sv_overlap", "gnomad_sv_distance",
+    "gnomad_sv_size_similarity", "gnomad_sv_af", "gnomad_sv_ac", "gnomad_sv_an", "gnomad_sv_homozygotes",
+    "gnomad_sv_grpmax_af", "gnomad_sv_grpmax_group", "gnomad_sv_grpmax_an", "gnomad_sv_same_allele_sites",
+    "gnomad_sv_candidate_sites", "gnomad_sv_candidates_cut"];
 
 fn kind(source: &str) -> &'static str {
     match source {
@@ -416,7 +439,23 @@ pub fn collect(a: CollectArgs) -> Res<()> {
     header.extend(&POPULATION_COLUMNS[GNOMAD]);
     header.extend(COHORT);
     put_str(&mut w, &header)?;
+    let mut frequencies = match &a.frequencies_out {
+        Some(p) => {
+            let mut f = create(p)?;
+            put_str(&mut f, &FREQUENCY_COLUMNS)?;
+            Some(f)
+        }
+        None => None,
+    };
+    let scoring = SCORING_AND_HISTORY.len();
     let mut write = |id: &str, values: &[String], cohort: [&str; 2]| {
+        if let Some(f) = frequencies.as_mut() {
+            // type, status, benign sources, benign highest frequency, then gnomAD-SV
+            let mut row = vec![id, values[0].as_str(), values[scoring].as_str(), values[11].as_str(),
+                values[12].as_str()];
+            row.extend(values[scoring + 1..].iter().map(String::as_str));
+            put_str(f, &row)?;
+        }
         let mut row = vec![id];
         row.extend(values.iter().map(String::as_str));
         row.extend(cohort);
@@ -453,6 +492,9 @@ pub fn collect(a: CollectArgs) -> Res<()> {
         }
     }
     w.flush().map_err(|e| e.to_string())?;
+    if let Some(f) = frequencies.as_mut() {
+        f.flush().map_err(|e| e.to_string())?;
+    }
     write_items(&a.counts, &counts.rows())
 }
 
@@ -475,7 +517,7 @@ mod tests {
     fn same_allele_rule() {
         let rule = CollectArgs { annotsv: String::new(), records: None, min_size: 50, gnomad_prefix: String::new(),
             min_overlap: 0.8, min_size_similarity: 0.95, insertion_distance: 500, out: String::new(),
-            counts: String::new() };
+            frequencies_out: None, counts: String::new() };
         let text = "S|DEL|99|1100|1000|1|1|0.1|0|0.1|nfe|1|PASS";
         let (sites, cut) = parse_sites(text).unwrap();
         assert!(!cut);

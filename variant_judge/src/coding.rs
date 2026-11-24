@@ -12,10 +12,28 @@
 //!                      record named by INFO/MATEID; without one, the
 //!                      record at the position its ALT gives; without
 //!                      either, the breakend is judged on its own end.
+//!   --nirvana-transcripts  the same overlap, read from the Nirvana JSON
+//!                      itself (user, 23 November 2026: "the nextflow task
+//!                      use the tool to read the protein overlapping
+//!                      information from JSON ... And then decide the
+//!                      filter on those annotations"): the table of
+//!                        variant_judge nirvana-query
+//!                          --per variants.transcripts --keep-empty
+//!                          --fields variant_id=id,transcript=.transcript,
+//!                                   source=.source,consequence=.consequence
+//!                      (or '-' to read it from that command directly).
+//!                      A transcript counts when its source is --source,
+//!                      its ID is in --protein-coding-ids and its
+//!                      consequence terms are not all in
+//!                      --outside-consequences. Nirvana's own type 'mRNA'
+//!                      is not used: it also covers Ensembl's decay-prone
+//!                      transcripts. The other end of a breakend is found
+//!                      as above, its place taken from the VCF.
 //!   --gtf              the span (exons and introns, start to end) of a
 //!                      transcript with transcript_biotype protein_coding;
 //!                      used for CNV records, which Nirvana did not
 //!                      annotate.
+use crate::gtf::bare;
 use crate::io::{create, field, put, put_str, read_ids, read_lines, write_counts, Res, Tsv};
 use crate::vcf::{mate, Rec, Vcf};
 use clap::Args as ClapArgs;
@@ -28,12 +46,28 @@ pub struct Args {
     #[arg(long)]
     pub vcf: String,
     /// GTF (Ensembl): transcripts with transcript_biotype protein_coding
-    #[arg(long, required_unless_present = "nirvana_records", conflicts_with = "nirvana_records")]
+    #[arg(long, required_unless_present_any = ["nirvana_records", "nirvana_transcripts"],
+        conflicts_with_all = ["nirvana_records", "nirvana_transcripts"])]
     pub gtf: Option<String>,
     /// Nirvana reader's record table of this VCF (column
     /// protein_coding_transcripts): Nirvana's overlap instead of the GTF
     #[arg(long)]
     pub nirvana_records: Option<String>,
+    /// Table of nirvana-query with the columns variant_id, transcript,
+    /// source and consequence, one row per record and transcript ('-':
+    /// standard input): Nirvana's overlap, decided here
+    #[arg(long, conflicts_with = "nirvana_records", requires = "protein_coding_ids")]
+    pub nirvana_transcripts: Option<String>,
+    /// Transcript IDs the annotation types protein_coding, one per line
+    #[arg(long)]
+    pub protein_coding_ids: Option<String>,
+    /// Transcript source that counts (with --nirvana-transcripts)
+    #[arg(long, default_value = "Ensembl")]
+    pub source: String,
+    /// A transcript whose consequence terms are all in this list lies
+    /// beside the record and does not count; 'none' counts every one
+    #[arg(long, default_value = "upstream_gene_variant,downstream_gene_variant")]
+    pub outside_consequences: String,
     /// Record IDs with a pathogenic history entry (kept as well)
     #[arg(long)]
     pub history_ids: Option<String>,
@@ -152,7 +186,14 @@ pub fn record_spans(r: &Rec) -> Vec<(String, u64, u64)> {
 
 pub fn run(a: Args) -> Res<()> {
     if let Some(p) = a.nirvana_records.clone() {
-        return run_nirvana(&a, &p);
+        let nirvana = NirvanaOverlap::load(&p)?;
+        return run_nirvana(&a, nirvana, &p);
+    }
+    if let Some(p) = a.nirvana_transcripts.clone() {
+        let mut nirvana = NirvanaOverlap::from_transcripts(&p, a.protein_coding_ids.as_deref().unwrap_or_default(),
+            &a.source, &a.outside_consequences)?;
+        nirvana.ends_from(&a.vcf)?;
+        return run_nirvana(&a, nirvana, &p);
     }
     let spans = Spans::load(a.gtf.as_deref().unwrap_or_default())?;
     let history = match &a.history_ids {
@@ -256,6 +297,52 @@ impl NirvanaOverlap {
         Ok(NirvanaOverlap { by_id, by_end })
     }
 
+    /// The same counts from the JSON's own transcript entries: the table
+    /// of nirvana-query, one row per record and transcript.
+    pub fn from_transcripts(path: &str, coding_ids: &str, source: &str, outside: &str) -> Res<NirvanaOverlap> {
+        let coding: std::collections::HashSet<String> = read_lines(coding_ids)?.iter().map(|l| l.trim())
+            .filter(|l| !l.is_empty()).map(|l| bare(l).to_string()).collect();
+        if coding.is_empty() {
+            return Err(format!("{} lists no transcript", coding_ids));
+        }
+        let outside: std::collections::HashSet<&str> =
+            if outside == "none" { Default::default() } else { outside.split(',').collect() };
+        let mut t = Tsv::open(path)?;
+        let (vi, ti, si, ci) = (t.col("variant_id")?, t.col("transcript")?, t.col("source")?, t.col("consequence")?);
+        let mut by_id: HashMap<String, u64> = HashMap::new();
+        while let Some(row) = t.row()? {
+            let n = by_id.entry(field(&row, vi).to_string()).or_insert(0);
+            if field(&row, si) != source || !coding.contains(bare(field(&row, ti))) {
+                continue;
+            }
+            // one term, or a JSON list of terms; '.' when there is none
+            let text = field(&row, ci);
+            let terms: Vec<String> = if text.starts_with('[') {
+                serde_json::from_str(text).map_err(|e| format!("{}: consequence '{}': {}", path, text, e))?
+            } else if text == "." { Vec::new() } else { vec![text.to_string()] };
+            let beside = !outside.is_empty() && !terms.is_empty() && terms.iter().all(|x| outside.contains(x.as_str()));
+            if !beside {
+                *n += 1;
+            }
+        }
+        Ok(NirvanaOverlap { by_id, by_end: HashMap::new() })
+    }
+
+    /// Where the breakend records lie, from the VCF, for finding a
+    /// breakend's other end by its position.
+    pub fn ends_from(&mut self, vcf: &str) -> Res<()> {
+        let mut v = Vcf::open(vcf)?;
+        while let Some(line) = v.next_line()? {
+            let r = Rec::parse(&line)?;
+            if mate(r.alt()).is_some() {
+                if let Some(n) = self.by_id.get(&r.id()) {
+                    *self.by_end.entry((norm_chrom(r.chrom()), r.pos())).or_insert(false) |= *n > 0;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn own(&self, id: &str) -> Option<u64> {
         self.by_id.get(id).copied()
     }
@@ -292,8 +379,7 @@ pub fn nirvana_verdict(own: u64, other: Option<bool>, history: bool) -> &'static
     }
 }
 
-fn run_nirvana(a: &Args, path: &str) -> Res<()> {
-    let nirvana = NirvanaOverlap::load(path)?;
+fn run_nirvana(a: &Args, nirvana: NirvanaOverlap, path: &str) -> Res<()> {
     let history = match &a.history_ids {
         Some(p) => read_ids(p)?,
         None => Default::default(),
@@ -338,7 +424,7 @@ fn run_nirvana(a: &Args, path: &str) -> Res<()> {
             own.to_string(), other_text.into(), if hist { "yes".into() } else { "no".into() }, verdict.into()])?;
     }
     if missing > 0 {
-        return Err(format!("{} of {} records of {} are not in the Nirvana record table {}; \
+        return Err(format!("{} of {} records of {} are not in Nirvana's table {}; \
             the Nirvana JSON must be the annotation of this VCF", missing, read, a.vcf, path));
     }
     ids.flush().map_err(|e| e.to_string())?;
@@ -422,11 +508,47 @@ mod tests {
             chr1\t10\tA1\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=50\n\
             chr1\t90\tA2\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=99\n").unwrap();
         std::fs::write(f("records.tsv"), "variant_id\tchrom\tpos\tprotein_coding_transcripts\nA1\tchr1\t10\t1\n").unwrap();
-        let a = Args { vcf: f("in.vcf"), gtf: None, nirvana_records: Some(f("records.tsv")), history_ids: None,
+        let a = Args { vcf: f("in.vcf"), gtf: None, nirvana_records: Some(f("records.tsv")), nirvana_transcripts: None,
+            protein_coding_ids: None, source: "Ensembl".into(), outside_consequences: "none".into(), history_ids: None,
             out_ids: f("ids.txt"), out_table: f("table.tsv"), counts: f("counts.tsv") };
         let e = run(a).err().unwrap();
         std::fs::remove_dir_all(&dir).ok();
         assert!(e.contains("1 of 2 records"), "{}", e);
+    }
+
+    #[test]
+    fn overlap_decided_from_the_transcript_rows() {
+        let dir = std::env::temp_dir().join(format!("variant_judge_transcripts_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n).to_str().unwrap().to_string();
+        std::fs::write(f("coding.txt"), "ENST1.4\nENST2\n").unwrap();
+        // A1: one counted, one beside, one of another source, one not in the
+        // list; A2: no transcript at all; B1 and B2: a junction's two ends
+        std::fs::write(f("rows.tsv"), "variant_id\ttranscript\tsource\tconsequence\n\
+            A1\tENST1.9\tEnsembl\t[\"intron_variant\",\"upstream_gene_variant\"]\n\
+            A1\tENST2.1\tEnsembl\tdownstream_gene_variant\n\
+            A1\tENST1.9\tRefSeq\tintron_variant\n\
+            A1\tENST7.1\tEnsembl\tintron_variant\n\
+            A2\t.\t.\t.\n\
+            B1\t.\t.\t.\n\
+            B2\tENST2.3\tEnsembl\t.\n").unwrap();
+        std::fs::write(f("in.vcf"), "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+            chr1\t10\tA1\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=50\n\
+            chr1\t90\tA2\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=99\n\
+            chr2\t700\tB1\tN\tN[chr2:900[\t.\tPASS\tSVTYPE=BND\n\
+            chr2\t900\tB2\tN\t]chr2:700]N\t.\tPASS\tSVTYPE=BND\n").unwrap();
+        let a = Args { vcf: f("in.vcf"), gtf: None, nirvana_records: None, nirvana_transcripts: Some(f("rows.tsv")),
+            protein_coding_ids: Some(f("coding.txt")), source: "Ensembl".into(),
+            outside_consequences: "upstream_gene_variant,downstream_gene_variant".into(), history_ids: None,
+            out_ids: f("ids.txt"), out_table: f("table.tsv"), counts: f("counts.tsv") };
+        run(a).unwrap();
+        let ids = std::fs::read_to_string(f("ids.txt")).unwrap();
+        let table = std::fs::read_to_string(f("table.tsv")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(ids, "A1\nB1\nB2\n");
+        assert!(table.contains("A1\tDEL\tchr1\t10\t50\t1\t.\tno\tkept_coding_overlap"), "{}", table);
+        assert!(table.contains("A2\tDEL\tchr1\t90\t99\t0\t.\tno\tdropped_no_coding_overlap"), "{}", table);
+        assert!(table.contains("\t0\tyes\tno\tkept_other_end_overlap"), "{}", table);
     }
 
     #[test]

@@ -31,6 +31,22 @@
 //! the share of people is turned into an allele frequency (1 - sqrt(1 -
 //! share), Hardy-Weinberg) before it is compared with the limit, so that
 //! STIX and the databases are held to the same allele frequency.
+//! Since the workflow of 23 November 2026 (user: "secondary PAF filter is
+//! only focused on the STIX annotations"; "STIX output are parsed to grab
+//! ... the sample count carrying the SV event and sample count dont.
+//! Perform binomial test as well"):
+//!   --decide-by   names the tests that may drop a record; the SV workflow
+//!                 gives 'stix', so the databases (judged before STIX) and
+//!                 the cohort's own families are reported, not judged again
+//!   --stix-test binomial (the default)  STIX gives no genotypes, so there
+//!                 is no allele count: the people with evidence among the
+//!                 people assessed are tested against the share of people
+//!                 the limit stands for (PriVA's upper-tail test, level
+//!                 --stix-alpha); 'value' compares the share itself
+//!   the sets with role "filter" are pooled into one test: their people
+//!                 are added (a person may be counted in one of them only;
+//!                 mark the others 'no' in the people tables), so the long
+//!                 reads and the short reads of other people judge together
 use crate::io::{create, field, put, put_str, read_ids, write_counts, Res, Tsv};
 use crate::ped::Ped;
 use crate::population::{allele_frequency_of_people_share, people_share_of_allele_frequency};
@@ -89,6 +105,19 @@ pub struct Args {
     /// Drop when more unrelated families than this carry the record
     #[arg(long, default_value_t = 2)]
     pub max_cohort_families: u64,
+    /// The tests that may drop a record, joined by ',': stix (--stix and
+    /// the sets with role filter), gnomad_sv (this step's own test, used
+    /// without --population-filter), population_filter (its verdict
+    /// again), cohort (--max-cohort-families)
+    #[arg(long, default_value = "stix,gnomad_sv,population_filter,cohort")]
+    pub decide_by: String,
+    /// binomial: the people with evidence are tested against the limit
+    /// (PriVA's upper-tail test); value: their share is compared with it
+    #[arg(long, default_value = "binomial", value_parser = ["binomial", "value"])]
+    pub stix_test: String,
+    /// The binomial test's level (PriVA's BA1: 0.01)
+    #[arg(long, default_value_t = 0.01)]
+    pub stix_alpha: f64,
     #[arg(long)]
     pub out_table: String,
     #[arg(long)]
@@ -157,6 +186,11 @@ fn num(s: &str) -> Option<f64> {
 /// Columns each STIX set adds to the table.
 pub const SET_COLUMNS: [&str; 6] = ["status", "people", "people_with_evidence", "share", "p_above_limit",
     "allele_frequency"];
+/// The sets with role filter, pooled: their names, the people assessed and
+/// those with evidence, their share, the test's chance and the share as an
+/// allele frequency.
+pub const POOLED_COLUMNS: [&str; 6] = ["stix_pooled_sets", "stix_pooled_people", "stix_pooled_people_with_evidence",
+    "stix_pooled_share", "stix_pooled_p_above_limit", "stix_pooled_allele_frequency"];
 
 /// One extra STIX sample set.
 struct StixSet {
@@ -166,6 +200,28 @@ struct StixSet {
     /// record ID: people assessed and people with evidence
     counts: HashMap<String, (u64, u64)>,
     other_types: u64,
+    /// the people that count, when the set has a people table
+    counted: Option<HashSet<String>>,
+}
+
+/// Sets that judge together must not count a person twice.
+fn check_pooled(sets: &[StixSet]) -> Res<()> {
+    let judging: Vec<&StixSet> = sets.iter().filter(|s| s.drops).collect();
+    if judging.len() < 2 {
+        return Ok(());
+    }
+    let mut owner: HashMap<&String, &str> = HashMap::new();
+    for s in judging {
+        let people = s.counted.as_ref().ok_or(format!("STIX set {} judges together with another set, so it needs a \
+            people table (sample, person, counted)", s.name))?;
+        for person in people {
+            if let Some(first) = owner.insert(person, &s.name) {
+                return Err(format!("person {} is counted in the STIX sets {} and {}: mark the person 'no' in one of \
+                    the people tables", person, first, s.name));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The people the samples of a set stand for.
@@ -265,7 +321,9 @@ fn read_sets(path: &str) -> Res<Vec<StixSet>> {
         let types: HashSet<String> = f(3).split(',').map(|x| x.trim().to_string()).collect();
         let people = people_of(&f(4))?;
         let mut v = Vcf::open(&f(5))?;
-        let mut set = StixSet { name, drops: role == "filter", min_reads, counts: HashMap::new(), other_types: 0 };
+        let counted = people.as_ref().map(|p| p.of.values().flatten().cloned().collect());
+        let mut set = StixSet { name, drops: role == "filter", min_reads, counts: HashMap::new(), other_types: 0,
+            counted };
         while let Some(line) = v.next_line()? {
             let r = Rec::parse(&line)?;
             if !types.contains(r.sv_type().as_str()) {
@@ -278,6 +336,7 @@ fn read_sets(path: &str) -> Res<Vec<StixSet>> {
         }
         sets.push(set);
     }
+    check_pooled(&sets)?;
     Ok(sets)
 }
 
@@ -292,6 +351,21 @@ pub fn run(a: Args) -> Res<()> {
     // people the limit stands for (for the chance column of the sets)
     let stix_value = |share: f64| if alleles { allele_frequency_of_people_share(share) } else { share };
     let people_limit = if alleles { people_share_of_allele_frequency(a.max_stix_frequency) } else { a.max_stix_frequency };
+    let by: HashSet<&str> = a.decide_by.split(',').map(str::trim).filter(|x| !x.is_empty()).collect();
+    if let Some(x) = by.iter().find(|x| !["stix", "gnomad_sv", "population_filter", "cohort"].contains(*x)) {
+        return Err(format!("--decide-by: '{}' is not one of stix, gnomad_sv, population_filter, cohort", x));
+    }
+    if !(a.stix_alpha > 0.0 && a.stix_alpha < 1.0) {
+        return Err("--stix-alpha must be between 0 and 1".into());
+    }
+    // whether k people with evidence among n support a share above the limit
+    let stix_common = |k: u64, n: u64| -> bool {
+        if a.stix_test == "binomial" {
+            k > 0 && upper(k, n, people_limit) <= a.stix_alpha
+        } else {
+            stix_value(k as f64 / n as f64) > a.max_stix_frequency
+        }
+    };
     // the population filter's verdict, basis, highest value and its source
     let mut filtered: HashMap<String, [String; 4]> = HashMap::new();
     if let Some(p) = &a.population_filter {
@@ -345,7 +419,9 @@ pub fn run(a: Args) -> Res<()> {
     let set_columns: Vec<String> = sets.iter()
         .flat_map(|s| SET_COLUMNS.iter().map(move |c| format!("stix_{}_{}", s.name, c)))
         .collect();
-    let columns: Vec<&str> = COLUMNS.iter().copied().chain(set_columns.iter().map(String::as_str)).collect();
+    let pooled_columns: &[&str] = if sets.is_empty() { &[] } else { &POOLED_COLUMNS };
+    let columns: Vec<&str> = COLUMNS.iter().copied().chain(set_columns.iter().map(String::as_str))
+        .chain(pooled_columns.iter().copied()).collect();
     put_str(&mut out, &columns)?;
     let mut ids = create(&a.out_ids)?;
     let mut tally: HashMap<String, u64> = HashMap::new();
@@ -371,16 +447,21 @@ pub fn run(a: Args) -> Res<()> {
         let by_databases = filtered.get(&id);
         if a.population_filter.is_some() {
             match by_databases {
-                Some(v) if v[0] == "dropped" => reasons.push("common_in_databases".to_string()),
+                Some(v) if v[0] == "dropped" => {
+                    if by.contains("population_filter") {
+                        reasons.push("common_in_databases".to_string());
+                    }
+                }
                 Some(_) => {}
                 None => return Err(format!("{} is not in the population filter's table", id)),
             }
-        } else if g_status == "matched" && g_max.map_or(false, |x| x > a.max_population_af) {
+        } else if by.contains("gnomad_sv") && g_status == "matched" && g_max.map_or(false, |x| x > a.max_population_af) {
             reasons.push("common_in_gnomad_sv".to_string());
         }
-        if st_status == "assessed" && stix_value(st_share) > a.max_stix_frequency {
+        if by.contains("stix") && stix.get(&id).is_some_and(|(z, o)| z + o > 0 && stix_common(*o, z + o)) {
             reasons.push("common_in_stix".to_string());
         }
+        let (mut pool_n, mut pool_k, mut pool_names): (u64, u64, Vec<&str>) = (0, 0, Vec::new());
         let mut set_values: Vec<String> = Vec::new();
         for s in &sets {
             match s.counts.get(&id) {
@@ -389,15 +470,30 @@ pub fn run(a: Args) -> Res<()> {
                     set_values.extend(["assessed".to_string(), n.to_string(), k.to_string(), format!("{:.4}", share),
                         format!("{:.4e}", upper(*k, *n, people_limit)),
                         format!("{:.4}", allele_frequency_of_people_share(share))]);
-                    if s.drops && stix_value(share) > a.max_stix_frequency {
-                        reasons.push(format!("common_in_stix_{}", s.name));
+                    if s.drops {
+                        pool_n += *n;
+                        pool_k += *k;
+                        pool_names.push(&s.name);
                     }
                 }
                 _ => set_values.extend(["not_assessed".to_string(), ".".into(), ".".into(), ".".into(), ".".into(),
                     ".".into()]),
             }
         }
-        if fams > a.max_cohort_families {
+        if !sets.is_empty() {
+            if pool_n > 0 {
+                let share = pool_k as f64 / pool_n as f64;
+                set_values.extend([pool_names.join("+"), pool_n.to_string(), pool_k.to_string(), format!("{:.4}", share),
+                    format!("{:.4e}", upper(pool_k, pool_n, people_limit)),
+                    format!("{:.4}", allele_frequency_of_people_share(share))]);
+                if by.contains("stix") && stix_common(pool_k, pool_n) {
+                    reasons.push(format!("common_in_stix_{}", pool_names.join("_and_")));
+                }
+            } else {
+                set_values.extend(vec![".".to_string(); POOLED_COLUMNS.len()]);
+            }
+        }
+        if by.contains("cohort") && fams > a.max_cohort_families {
             reasons.push("recurrent_in_cohort".to_string());
         }
         let mut assessed: Vec<String> = [
@@ -438,6 +534,9 @@ pub fn run(a: Args) -> Res<()> {
         ("population_filter_table_given".to_string(), if a.population_filter.is_some() { "yes" } else { "no" }.to_string()),
         ("stix_min_reads".to_string(), a.stix_min_reads.to_string()),
         ("max_cohort_families".to_string(), a.max_cohort_families.to_string()),
+        ("decide_by".to_string(), a.decide_by.clone()),
+        ("stix_test".to_string(), a.stix_test.clone()),
+        ("stix_alpha".to_string(), a.stix_alpha.to_string()),
     ];
     for s in &sets {
         let people = s.counts.values().next().map_or(0, |c| c.0);
@@ -524,6 +623,19 @@ mod tests {
         let sets = read_sets(&at("sets.tsv")).unwrap();
         assert_eq!((sets[0].name.as_str(), sets[0].drops, sets[0].other_types), ("long", false, 1));
         assert_eq!(sets[0].counts.get("SV1"), Some(&(1, 1)));
+        // two sets that judge together: a person counted in both stops the run
+        std::fs::write(at("short.vcf"), format!("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n{}\n",
+            rec("STIX_ZERO=1;STIX_ONE=1;STIX_SAMPLE_DEPTH=S1|4"))).unwrap();
+        let both = |people: &str| {
+            std::fs::write(at("short_people.tsv"), people).unwrap();
+            std::fs::write(at("two.tsv"), format!("{}long\tfilter\t5\tDEL,DUP\t{}\t{}\nshort\tfilter\t3\tDEL\t{}\t{}\n", head,
+                at("people.tsv"), at("long.vcf"), at("short_people.tsv"), at("short.vcf"))).unwrap();
+            read_sets(&at("two.tsv"))
+        };
+        let e = both("sample\tperson\tcounted\nS1\tP1\tyes\nS2\tP9\tyes\n").err().unwrap();
+        assert!(e.contains("P1 is counted in the STIX sets long and short"), "{}", e);
+        let two = both("sample\tperson\tcounted\nS1\tP1\tno\nS2\tP9\tyes\n").unwrap();
+        assert_eq!(two[1].counts.get("SV1"), Some(&(1, 0)));
         for bad in ["long\tkeep\t5\tDEL\t.\tx", "lo-ng\tfilter\t5\tDEL\t.\tx", "long\tfilter\tmany\tDEL\t.\tx"] {
             std::fs::write(at("bad.tsv"), format!("{}{}\n", head, bad)).unwrap();
             assert!(read_sets(&at("bad.tsv")).is_err(), "{}", bad);

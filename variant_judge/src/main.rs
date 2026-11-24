@@ -23,6 +23,7 @@ mod nirvana;
 mod ped;
 mod population;
 mod priva_cache;
+mod query;
 mod sites;
 mod spans;
 mod stix_check;
@@ -49,6 +50,10 @@ enum Cmd {
     TranscriptLists(lists::Args),
     /// Nirvana JSON to the records, rows and genes tables
     NirvanaReader(nirvana::Args),
+    /// Index of a block-compressed Nirvana JSON: where each record's line starts
+    NirvanaIndex(query::IndexArgs),
+    /// Any values of a Nirvana JSON as a table, named by their paths
+    NirvanaQuery(query::QueryArgs),
     /// Protein domain spans from Ensembl core tables
     DomainSpans(spans::Args),
     /// PriVA's second check: which domains are functional
@@ -110,6 +115,8 @@ fn main() {
     let r = match Cli::parse().cmd {
         Cmd::TranscriptLists(a) => lists::run(a),
         Cmd::NirvanaReader(a) => nirvana::run(a),
+        Cmd::NirvanaIndex(a) => query::index(a),
+        Cmd::NirvanaQuery(a) => query::query(a),
         Cmd::DomainSpans(a) => spans::run(a),
         Cmd::DomainFunction(a) => domain_function::run(a),
         Cmd::PrivaIntolerantList(a) => priva_cache::intolerant_list(a),

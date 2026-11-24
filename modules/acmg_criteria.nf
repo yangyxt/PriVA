@@ -1,5 +1,5 @@
 // Tasks that match ACMG criteria from the concept table, by PriVA's rules
-// (Rust program variant_judge). PriVA's ClinVar caches are read through
+// (Rust program privasv). PriVA's ClinVar caches are read through
 // PriVA's own program ("priva cache-export"), which must be on PATH for
 // EXPORT_PRIVA_CLINVAR_CACHES.
 
@@ -20,14 +20,14 @@ process EXPORT_PRIVA_CLINVAR_CACHES {
     """
     priva cache-export clinvar_patho_exon_af_stat \\
         --input "${exon_af_cache}" --output - \\
-        | variant_judge priva-clinvar-exons --lines - \\
+        | privasv priva-clinvar-exons --lines - \\
             --out PriVA_ClinVar_Exon_AF.tsv.gz
     priva cache-export clinvar_aa_stat --input "${aa_cache}" --output - \\
-        | variant_judge priva-clinvar-transcripts --source aa --lines - \\
+        | privasv priva-clinvar-transcripts --source aa --lines - \\
             --out aa.tsv
     priva cache-export clinvar_splice_stat \\
         --input "${splice_cache}" --output - \\
-        | variant_judge priva-clinvar-transcripts --source splice --lines - \\
+        | privasv priva-clinvar-transcripts --source splice --lines - \\
             --out splice.tsv
     LC_ALL=C sort aa.tsv splice.tsv \\
         > PriVA_ClinVar_Pathogenic_Transcripts.tsv
@@ -49,7 +49,7 @@ process BUILD_GENE_GATE {
     script:
     def m = "${priva_data}/patho_mechanism"
     """
-    variant_judge gene-gate \\
+    privasv gene-gate \\
         --annotation "${annotation}" \\
         --clinvar-transcripts "${clinvar_transcripts}" \\
         --loeuf "${priva_data}/loeuf/loeuf_dataset_hg38.tsv.gz" \\
@@ -82,7 +82,7 @@ process ACMG_CRITERIA {
     script:
     def scored = annotsv ? "--annotsv \"${annotsv}\"" : ''
     """
-    variant_judge acmg-criteria \\
+    privasv acmg-criteria \\
         --concepts "${concepts}" \\
         --gene-gate "${gene_gate}" \\
         --exon-af "${exon_af}" \\

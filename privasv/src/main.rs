@@ -1,4 +1,4 @@
-//! variant_judge: the steps of the TruPath SV, CNV and TR workflows
+//! privasv: the steps of the TruPath SV, CNV and TR workflows
 //! (PriVA-SV): the Nirvana reader, the concept tables, the filters, the
 //! criteria and the classes. One subcommand per Nextflow task.
 mod annotsv;
@@ -6,6 +6,7 @@ mod checks;
 mod clinvar;
 mod cnv;
 mod coding;
+mod controls;
 mod criteria;
 mod domain_function;
 mod domains;
@@ -22,7 +23,9 @@ mod join;
 mod lists;
 mod nirvana;
 mod ped;
+mod phase;
 mod population;
+mod pp1;
 mod priva_cache;
 mod query;
 mod rank;
@@ -37,11 +40,12 @@ mod tables;
 mod text;
 mod tr;
 mod vcf;
+mod vep_check;
 
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "variant_judge", version, about = "Steps of the TruPath SV, CNV and TR workflows")]
+#[command(name = "privasv", version, about = "Steps of the TruPath SV, CNV and TR workflows")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -124,6 +128,16 @@ enum Cmd {
     TrClass(tr::Args),
     /// STIX evidence against a truth call set, per read threshold
     StixCheck(stix_check::Args),
+    /// PriVA's control counts of each record from the cohort's unaffected people
+    CohortControls(controls::Args),
+    /// PriVA's co-segregation counts of each record over a multi-family VCF (for PP1)
+    Pp1Segregation(pp1::Args),
+    /// Cis or trans with a pathogenic variant of the same gene, per record and family (for BP2 and PM3)
+    SvPhase(phase::Args),
+    /// PM1 regions (hotspots, constrained regions) from PriVA's cache, as a table
+    PrivaPm1Regions(priva_cache::Pm1Args),
+    /// VEP's exons, protein position and effect of each record against nmd_projector's
+    VepCheck(vep_check::Args),
 }
 
 fn main() {
@@ -165,9 +179,14 @@ fn main() {
         Cmd::CnvClass(a) => cnv::run(a),
         Cmd::TrClass(a) => tr::run(a),
         Cmd::StixCheck(a) => stix_check::run(a),
+        Cmd::CohortControls(a) => controls::run(a),
+        Cmd::Pp1Segregation(a) => pp1::run(a),
+        Cmd::SvPhase(a) => phase::run(a),
+        Cmd::PrivaPm1Regions(a) => priva_cache::pm1_regions(a),
+        Cmd::VepCheck(a) => vep_check::run(a),
     };
     if let Err(e) = r {
-        eprintln!("variant_judge: {}", e);
+        eprintln!("privasv: {}", e);
         std::process::exit(1);
     }
 }

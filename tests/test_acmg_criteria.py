@@ -12,9 +12,9 @@ import sys
 import tempfile
 import unittest
 
-# the Rust program of the steps (variant_judge on PATH, or its path)
-JUDGE = os.environ.get("VARIANT_JUDGE", "variant_judge")
-COLUMNS = ["record", "variant_id", "chrom", "pos", "end",
+# the Rust program of the steps (privasv on PATH, or its path)
+JUDGE = os.environ.get("VARIANT_JUDGE", "privasv")
+COLUMNS = ["record", "variant_id", "variant_class", "chrom", "pos", "end",
            "transcript_id", "gene_name", "decay", "frame",
            "stop_status", "start_codon", "ref_protein_length",
            "alt_protein_length", "protein_position", "exons_affected",
@@ -40,10 +40,14 @@ EXON_AF = [["ENST00000000003", "3/4", "0.02", "0.03", "2"],
            ["ENST00000000003", "4/4", "0.05", "0.05", "1"],
            ["ENST00000000001", "2/9", "0.0001", "0.0002", "3"]]
 REPEATS = [["chr5", "999", "1100"], ["chr5", "5000", "5010"]]
+# PriVA's PM1 regions: a hotspot at residues 104 to 110 of CLOSEDGENE.
+PM1_REGIONS = [["transcript_id", "source", "aa_start", "aa_end"],
+               ["ENST00000000002", "hcseeker", "104", "110"]]
 
 
 def case(name, expect, **over):
-    row = {"record": "1", "variant_id": name, "chrom": "chr5",
+    row = {"record": "1", "variant_id": name, "variant_class": "deletion",
+           "chrom": "chr5",
            "pos": "100", "end": "400", "transcript_id": OPEN,
            "gene_name": "OPENGENE", "decay": "not_applicable",
            "frame": ".", "stop_status": ".", "start_codon": "kept",
@@ -193,6 +197,19 @@ CASES = [
          ("no_stop_codon_left", "not_assessed", ".", ".",
           "not_assessed"), frame="in_frame", stop_status="none",
          alt_protein_length="700"),
+    # PM1: a functional domain or a PM1 region changed, PVS1 not met.
+    case("pm1_gate_closed_domain",
+         ("truncation", "not_met", "2", "0", "complete"),
+         **trunc(transcript_id=CLOSED, functional_domain_hit="yes")),
+    case("pm1_hotspot_inframe_small",
+         ("in_frame_deletion", "not_met", "2", "0", "complete"),
+         **inframe(transcript_id=CLOSED, pos="100", end="120",
+                   protein_position="100-106/1000", exons_affected="4/9",
+                   alt_protein_length="993")),
+    case("pm1_duplication_not_eligible",
+         ("truncation", "not_met", "2", "0", "complete"),
+         **trunc(transcript_id=CLOSED, functional_domain_hit="yes",
+                 variant_class="tandem_duplication")),
     case("unknown_situation",
          ("other", "not_assessed", ".", ".", "not_assessed"),
          note="something new"),
@@ -214,6 +231,8 @@ def write_fixture(folder):
         out.write("\n".join("\t".join(r) for r in EXON_AF) + "\n")
     with gzip.open(os.path.join(folder, "repeats.bed.gz"), "wt") as out:
         out.write("\n".join("\t".join(r) for r in REPEATS) + "\n")
+    with gzip.open(os.path.join(folder, "pm1_regions.tsv.gz"), "wt") as out:
+        out.write("\n".join("\t".join(r) for r in PM1_REGIONS) + "\n")
 
 
 def run(folder, out):
@@ -222,6 +241,7 @@ def run(folder, out):
         "--gene-gate", os.path.join(folder, "gate.tsv"),
         "--exon-af", os.path.join(folder, "exon_af.tsv.gz"),
         "--repeats", os.path.join(folder, "repeats.bed.gz"),
+        "--pm1-regions", os.path.join(folder, "pm1_regions.tsv.gz"),
         "--out", out, "--counts", out + ".counts"],
         capture_output=True, text=True)
 
@@ -259,6 +279,24 @@ class CriteriaTests(unittest.TestCase):
                 col["in_repeat_region"]], "no")
             self.assertEqual(by_name["stop_decay_expected"][
                 col["gate_sources"]], "hpo,loeuf,clingen_hi")
+            # PM1 (user, 24 November 2026)
+            pm1 = {n: (r[col["pm1"]], r[col["pm1_reason"]])
+                   for n, r in by_name.items()}
+            # the truncation at residue 100 changes everything from
+            # there on, the hotspot at 104 to 110 included
+            self.assertEqual(pm1["pm1_gate_closed_domain"], (
+                "2", "functional domain and mutational hotspot changed; "
+                "gene without loss-of-function history"))
+            self.assertEqual(pm1["pm1_hotspot_inframe_small"], (
+                "2", "mutational hotspot changed; gene without "
+                "loss-of-function history"))
+            self.assertEqual(pm1["pm1_duplication_not_eligible"][0], "0")
+            self.assertEqual(pm1["stop_decay_expected"],
+                             ("0", "PVS1 met"))
+            self.assertEqual(pm1["gate_closed_escapes"][0], "2")
+            self.assertEqual(pm1["escapes_exons_common"], (
+                "0", "no functional domain or PM1 region changed"))
+            self.assertEqual(pm1["transcript_without_gate"][0], ".")
 
     def test_missing_column_stops(self):
         with tempfile.TemporaryDirectory() as tmp:

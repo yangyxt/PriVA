@@ -9,4 +9,4 @@ __pycache__/
 resources/*
 !resources/README.md
 history_matcher/target/
-variant_judge/target/
+privasv/target/

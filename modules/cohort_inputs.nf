@@ -1,6 +1,6 @@
 // Cohort inputs of the CNV and TR workflows: the per-chromosome CNV files
 // joined into one cohort VCF (bcftools), and the STRchive loci file and
-// PriVA's condition cache written as tables (variant_judge). The cohort
+// PriVA's condition cache written as tables (privasv). The cohort
 // repeat VCF is merged before this pipeline (user, 23 November 2026: "the
 // per-person repeat file merge should not happen inside the annotation").
 
@@ -37,7 +37,7 @@ process STRCHIVE_TABLE {
 
     script:
     """
-    variant_judge strchive-table --json "${loci_json}" \\
+    privasv strchive-table --json "${loci_json}" \\
         --out STRchive_Loci.tsv
     """
 }
@@ -56,7 +56,7 @@ process GENE_INHERITANCE_TABLE {
     // summed per gene: a flag is set when any retained condition of the
     // gene has it; scope review when any condition is kept for review
     """
-    variant_judge gene-inheritance --json "${cache}" \\
+    privasv gene-inheritance --json "${cache}" \\
         --out Gene_Inheritance.tsv
     """
 }

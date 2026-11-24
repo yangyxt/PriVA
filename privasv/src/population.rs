@@ -12,7 +12,7 @@
 //!                      frequency annotations (annotsv-collect
 //!                      --frequencies-out)
 //!   --nirvana-values   the table of
-//!                        variant_judge nirvana-query --ids <kept IDs>
+//!                        privasv nirvana-query --ids <kept IDs>
 //!                          --fields NIRVANA_FIELDS (below)
 //!                      one row per record; each source's cell is the JSON
 //!                      Nirvana wrote for it, so counts are read from

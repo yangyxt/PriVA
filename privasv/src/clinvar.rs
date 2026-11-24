@@ -4,7 +4,7 @@
 //! patho/benign records with 2star or above rev status").
 //!
 //! Input: the table of
-//!   variant_judge nirvana-query --ids <kept IDs> --fields NIRVANA_FIELDS
+//!   privasv nirvana-query --ids <kept IDs> --fields NIRVANA_FIELDS
 //! one row per record, with the ClinVar entries Nirvana gives it as JSON:
 //! `listed` (the entries Nirvana lists for a symbolic record, with the
 //! share of the longer span the two have in common, reciprocalOverlap) and
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn which_entry_matches() {
-        let dir = std::env::temp_dir().join(format!("variant_judge_clinvar_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("privasv_clinvar_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = |n: &str| dir.join(n).to_str().unwrap().to_string();
         let entry = |acc: &str, kind: &str, overlap: f64, class: &str, review: &str| format!(

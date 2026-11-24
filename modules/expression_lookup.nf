@@ -22,7 +22,7 @@ process EXPRESSION_LOOKUP {
             tissue_args+=(--pext-tissue "\$f")
         fi
     done
-    variant_judge expression-lookup \\
+    privasv expression-lookup \\
         --nmd-table "${nmd_table}" \\
         --annotation "${annotation}" \\
         --pext-mean "${pext_mean}" \\

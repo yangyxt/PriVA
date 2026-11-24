@@ -1,5 +1,5 @@
 // Tasks that read a Nirvana JSON file into flat tables. Both run the
-// Rust program variant_judge (folder variant_judge/), which must be on PATH.
+// Rust program privasv (folder privasv/), which must be on PATH.
 
 // Two transcript lists from the annotation: MANE Select (Nirvana marks
 // it on RefSeq entries only) and the transcripts typed protein_coding
@@ -17,7 +17,7 @@ process MANE_SELECT_LIST {
 
     script:
     """
-    variant_judge transcript-lists \\
+    privasv transcript-lists \\
         --annotation "${annotation}" \\
         --out MANE_Select_Transcripts.txt \\
         --protein-coding-out Protein_Coding_Transcripts.txt
@@ -26,7 +26,7 @@ process MANE_SELECT_LIST {
 
 // The index of a Nirvana JSON: where each record's line starts, so that
 // later tasks read the records they need by jumping to them
-// (variant_judge nirvana-query --index).
+// (privasv nirvana-query --index).
 process NIRVANA_INDEX {
     tag "${stem}"
     // the index and its counts only: the JSON goes on to later tasks but
@@ -45,7 +45,7 @@ process NIRVANA_INDEX {
 
     script:
     """
-    variant_judge nirvana-index --json "${nirvana_json}" \\
+    privasv nirvana-index --json "${nirvana_json}" \\
         --annotator-prefix "${annotator_prefix}" \\
         --out "${stem}_Nirvana_Index.tsv.gz" \\
         --counts "${stem}_Nirvana_Index_Counts.tsv"
@@ -81,7 +81,7 @@ process NIRVANA_READER {
     def mane_arg = mane_select_ids ? "--mane-select-ids \"${mane_select_ids}\"" : ''
     def coding_arg = protein_coding_ids ? "--protein-coding-ids \"${protein_coding_ids}\"" : ''
     """
-    variant_judge nirvana-reader \\
+    privasv nirvana-reader \\
         --json "${nirvana_json}" \\
         --stem "${stem}" \\
         --transcript-set "${transcript_set}" \\

@@ -17,7 +17,7 @@
 //!                      use the tool to read the protein overlapping
 //!                      information from JSON ... And then decide the
 //!                      filter on those annotations"): the table of
-//!                        variant_judge nirvana-query
+//!                        privasv nirvana-query
 //!                          --per variants.transcripts --keep-empty
 //!                          --fields variant_id=id,transcript=.transcript,
 //!                                   source=.source,consequence=.consequence
@@ -462,7 +462,7 @@ mod tests {
     use super::*;
 
     fn table(rows: &[&str]) -> NirvanaOverlap {
-        let path = std::env::temp_dir().join(format!("variant_judge_nirvana_{}_{}.tsv",
+        let path = std::env::temp_dir().join(format!("privasv_nirvana_{}_{}.tsv",
             std::process::id(), rows.len()));
         let mut text = String::from("variant_id\tchrom\tpos\tend\tmate_chrom\tmate_pos\tprotein_coding_transcripts\n");
         for r in rows {
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn a_record_missing_from_the_table_stops_the_run() {
-        let dir = std::env::temp_dir().join(format!("variant_judge_missing_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("privasv_missing_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = |n: &str| dir.join(n).to_str().unwrap().to_string();
         std::fs::write(f("in.vcf"), "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn overlap_decided_from_the_transcript_rows() {
-        let dir = std::env::temp_dir().join(format!("variant_judge_transcripts_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("privasv_transcripts_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = |n: &str| dir.join(n).to_str().unwrap().to_string();
         std::fs::write(f("coding.txt"), "ENST1.4\nENST2\n").unwrap();
@@ -558,7 +558,7 @@ mod tests {
 
     #[test]
     fn unassessed_records_are_an_error() {
-        let path = std::env::temp_dir().join(format!("variant_judge_nirvana_dot_{}.tsv", std::process::id()));
+        let path = std::env::temp_dir().join(format!("privasv_nirvana_dot_{}.tsv", std::process::id()));
         std::fs::write(&path, "variant_id\tchrom\tpos\tprotein_coding_transcripts\nS1\tchr1\t5\t.\n").unwrap();
         let e = NirvanaOverlap::load(path.to_str().unwrap()).err().unwrap();
         std::fs::remove_file(&path).ok();

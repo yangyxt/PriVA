@@ -23,8 +23,8 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# the Rust program of the steps (variant_judge on PATH, or its path)
-JUDGE = os.environ.get("VARIANT_JUDGE", "variant_judge")
+# the Rust program of the steps (privasv on PATH, or its path)
+JUDGE = os.environ.get("VARIANT_JUDGE", "privasv")
 
 RECORD_COLUMNS = ["variant_id", "chrom", "pos", "end", "variant_type",
                   "sv_length", "ref_length", "alt_length", "ci_pos",

@@ -5,7 +5,7 @@
 // Filter B (PriVA's pedigree filter, with the family evidence), sites
 // files for STIX or AnnotSV, the population filter (the databases, before
 // STIX), the frequency filter (again, with STIX), and the class steps.
-// All run the Rust program variant_judge (folder variant_judge/), which
+// All run the Rust program privasv (folder privasv/), which
 // must be on PATH.
 
 process CHECK_SAMPLES {
@@ -21,7 +21,7 @@ process CHECK_SAMPLES {
 
     script:
     """
-    variant_judge check-samples --ped "${ped}" --vcf "${vcf}" \\
+    privasv check-samples --ped "${ped}" --vcf "${vcf}" \\
         --out "${stem}_Sample_Check.tsv"
     """
 }
@@ -45,7 +45,7 @@ process CODING_FILTER {
     script:
     def hist = history_ids ? "--history-ids \"${history_ids}\"" : ''
     """
-    variant_judge coding-filter --vcf "${vcf}" --gtf "${gtf}" ${hist} \\
+    privasv coding-filter --vcf "${vcf}" --gtf "${gtf}" ${hist} \\
         --out-ids "${stem}_Filter_A_Kept_IDs.txt" \\
         --out-table "${stem}_Filter_A.tsv" \\
         --counts "${stem}_Filter_A_Counts.tsv"
@@ -78,12 +78,12 @@ process CODING_FILTER_NIRVANA {
     def hist = history_ids ? "--history-ids \"${history_ids}\"" : ''
     """
     set -o pipefail
-    variant_judge nirvana-query --json "${nirvana_json}" \\
+    privasv nirvana-query --json "${nirvana_json}" \\
         --per variants.transcripts --keep-empty \\
         --where ".source=${params.transcript_source}" \\
-        --fields "\$(variant_judge nirvana-fields --for coding_filter)" \\
+        --fields "\$(privasv nirvana-fields --for coding_filter)" \\
         --counts "${stem}_Filter_A_Reader_Counts.tsv" \\
-    | variant_judge coding-filter --vcf "${vcf}" \\
+    | privasv coding-filter --vcf "${vcf}" \\
         --nirvana-transcripts - \\
         --protein-coding-ids "${protein_coding_ids}" \\
         --source "${params.transcript_source}" \\
@@ -114,7 +114,7 @@ process PEDIGREE_FILTER {
 
     script:
     """
-    variant_judge family --vcf "${vcf}" --ped "${ped}" --kind ${kind} \\
+    privasv family --vcf "${vcf}" --ped "${ped}" --kind ${kind} \\
         --keep-ids "${ids}" \\
         --out-evidence "${stem}_Family_Evidence.tsv" \\
         --out-cohort "${stem}_Cohort_Counts.tsv" \\
@@ -138,7 +138,7 @@ process SITES_VCF {
 
     script:
     """
-    variant_judge sites --vcf "${vcf}" --keep-ids "${ids}" --for ${target} \\
+    privasv sites --vcf "${vcf}" --keep-ids "${ids}" --for ${target} \\
         --out "${stem}_${target}_Sites.vcf" \\
         --counts "${stem}_${target}_Sites_Counts.tsv"
     printf 'variant_id\\n' > "${stem}_${target}_Records.tsv"
@@ -179,12 +179,12 @@ process POPULATION_FILTER {
     def json = nirvana_json ?: ''
     """
     if [ -n "${json}" ]; then
-        variant_judge nirvana-query --json "${json}" ${ix} --ids "${ids}" \\
-            --fields "\$(variant_judge nirvana-fields --for population_filter)" \\
+        privasv nirvana-query --json "${json}" ${ix} --ids "${ids}" \\
+            --fields "\$(privasv nirvana-fields --for population_filter)" \\
             --out nirvana_values.tsv.gz \\
             --counts "${stem}_Population_Filter_Reader_Counts.tsv"
     fi
-    variant_judge population-filter --keep-ids "${ids}" ${av} ${nv} \\
+    privasv population-filter --keep-ids "${ids}" ${av} ${nv} \\
         --test ${params.frequency_test} --alpha ${params.frequency_alpha} \\
         --max-af ${params.max_population_af} \\
         --min-alleles ${params.population_min_alleles} \\
@@ -232,7 +232,7 @@ process FREQUENCY_FILTER {
     def pf = population_filter ? "--population-filter \"${population_filter}\"" : ''
     """
     printf '%s\\n' 'set\trole\tmin_reads\ttypes\tpeople\tvcf' '${set_lines}' > sets.tsv
-    variant_judge frequency --cohort "${cohort}" --keep-ids "${ids}" \\
+    privasv frequency --cohort "${cohort}" --keep-ids "${ids}" \\
         ${pop} ${sx} ${ss} ${pf} --ped "${ped}" \\
         --max-population-af ${params.max_population_af} \\
         --min-group-an ${params.min_group_an} \\
@@ -250,31 +250,45 @@ process FREQUENCY_FILTER {
     """
 }
 
+// The class step runs twice in the SV workflow: once without the phase
+// table (kind 'Before_Phase', not published), whose rows tell the phase
+// step which records are pathogenic, and once with it (kind '', the
+// published table).
 process SV_CLASSIFY {
-    tag "${stem}"
-    publishDir params.outdir, mode: 'copy'
+    tag "${stem}${kind ? ' ' + kind : ''}"
+    publishDir params.outdir, mode: 'copy',
+        saveAs: { f -> kind ? null : f }
     memory params.judge_memory
     time params.judge_time
 
     input:
     tuple val(stem), path(evidence), path(frequency), path(ids),
-        path(clinvar)
+        path(clinvar), path(controls), path(pp1),
+        path(de_novo_evidence, stageAs: 'as_called/*')
     path criteria, stageAs: 'criteria/*'
     path inheritance
     path bp5
+    path phase
+    val kind
 
     output:
-    tuple val(stem), path("${stem}_SV_Class.tsv"), emit: table
-    path "${stem}_SV_Class_Counts.tsv", emit: counts
+    tuple val(stem), path("${stem}_SV_Class${kind ? '_' + kind : ''}.tsv"), emit: table
+    path "${stem}_SV_Class${kind ? '_' + kind : ''}_Counts.tsv", emit: counts
 
     script:
     def inh = inheritance ? "--inheritance \"${inheritance}\"" : ''
     def cv = clinvar ? "--clinvar \"${clinvar}\"" : ''
     def b5 = bp5 ? "--bp5 \"${bp5}\"" : ''
+    def con = controls ? "--controls \"${controls}\"" : ''
+    def seg = pp1 ? "--pp1 \"${pp1}\"" : ''
+    def ph = phase ? "--phase \"${phase}\"" : ''
+    def dn = de_novo_evidence ? "--de-novo-evidence \"${de_novo_evidence}\"" : ''
+    def out = "${stem}_SV_Class${kind ? '_' + kind : ''}"
     """
-    variant_judge sv-class --evidence "${evidence}" --frequency "${frequency}" \\
+    privasv sv-class --evidence "${evidence}" --frequency "${frequency}" \\
         --keep-ids "${ids}" --criteria criteria/* ${inh} ${cv} ${b5} \\
-        --out "${stem}_SV_Class.tsv" --counts "${stem}_SV_Class_Counts.tsv"
+        ${con} ${seg} ${ph} ${dn} \\
+        --out "${out}.tsv" --counts "${out}_Counts.tsv"
     """
 }
 
@@ -293,7 +307,7 @@ process CNV_CLASSIFY {
     script:
     def gate = gene_gate ? "--gene-gate \"${gene_gate}\"" : ''
     """
-    variant_judge cnv-class --annotsv "${annotsv}" --evidence "${evidence}" \\
+    privasv cnv-class --annotsv "${annotsv}" --evidence "${evidence}" \\
         --keep-ids "${ids}" ${gate} \\
         --out "${stem}_CNV_Class.tsv" --counts "${stem}_CNV_Class_Counts.tsv"
     """
@@ -315,7 +329,7 @@ process TR_CLASSIFY {
 
     script:
     """
-    variant_judge tr-class --vcf "${vcf}" --ped "${ped}" --strchive "${strchive}" \\
+    privasv tr-class --vcf "${vcf}" --ped "${ped}" --strchive "${strchive}" \\
         --max-cohort-families ${params.max_cohort_families} \\
         --out "${stem}_TR_Class.tsv" --out-loci "${stem}_TR_Loci.tsv" \\
         --counts "${stem}_TR_Class_Counts.tsv"

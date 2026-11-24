@@ -51,7 +51,7 @@ process BUILD_DOMAIN_SPANS {
 
     script:
     """
-    variant_judge domain-spans \\
+    privasv domain-spans \\
         --tables "${tables}" \\
         --out "Ensembl_${release}_Domain_Spans.tsv.gz" \\
         --counts "Ensembl_${release}_Domain_Spans_Counts.tsv" \\

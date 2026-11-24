@@ -1,7 +1,7 @@
 // Extra STIX sample sets (--stix_sets, 23 November 2026): a table with one
 // row per PART of an index, for indexes built in parts or held elsewhere.
 // Each site is queried in every part, the parts of a set are joined per
-// record (variant_judge stix-merge) and the frequency step reads the sets
+// record (privasv stix-merge) and the frequency step reads the sets
 // beside --stix_index. Columns:
 //
 //   set          name of the sample set (letters, digits, _)
@@ -119,7 +119,7 @@ process STIX_ANNOTATE_PART {
     ln -s "${row.evidence}" "${row.evidence_name}"
     cp "${row.database}" stix_database.db
     chmod u+w stix_database.db
-    variant_judge stix-run --sites "${sites}" \\
+    privasv stix-run --sites "${sites}" \\
         --out "${stem}_${set}_${row.part}_STIX.vcf" \\
         --index stix_index --beds "${row.evidence_name}" \\
         --beds-name "${row.evidence_name}" --database stix_database.db \\
@@ -144,7 +144,7 @@ process STIX_MERGE_PARTS {
 
     script:
     """
-    variant_judge stix-merge --parts parts/* --expected-parts ${expected} \\
+    privasv stix-merge --parts parts/* --expected-parts ${expected} \\
         --out "${stem}_${set}_STIX.vcf" \\
         --counts "${stem}_${set}_STIX_Merge_Counts.tsv"
     """

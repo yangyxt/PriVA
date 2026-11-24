@@ -28,8 +28,10 @@
 //! The rule for one missing cell (a person and a record):
 //!   1 the person has a depth table, and at every breakpoint of the record
 //!     the depth is at least --min-depth (10); and, when asked, the GQ is
-//!     at least --min-gq (0: not asked) and the gVCF record passed its
-//!     FILTER (--need-pass, off);
+//!     at least --min-gq (0: not asked), the gVCF record passed its
+//!     FILTER (--need-pass, off) and the place lies in a reference block,
+//!     not on a variant record of the small-variant caller (--block-only,
+//!     off);
 //!   2 the person does not carry a similar record nearby: another record
 //!     of the cohort file, of the same type, in which the person has a
 //!     non-reference genotype (whatever its filter), whose two ends lie
@@ -134,6 +136,10 @@ pub struct FillArgs {
     /// The covering gVCF record must have passed its FILTER
     #[arg(long)]
     pub need_pass: bool,
+    /// Both breakpoints must lie in a reference block of the gVCF: a place
+    /// where the small-variant caller wrote a variant record is not filled
+    #[arg(long)]
+    pub block_only: bool,
     /// Ends of a similar record lie within this many bases
     #[arg(long, default_value_t = 500)]
     pub window: u64,
@@ -345,11 +351,13 @@ pub fn fill(a: FillArgs) -> Res<()> {
         let mut t = Tsv::open(path)?;
         let c: Vec<usize> = ["person", "chrom", "pos", "depth", "gq", "filter"].iter().map(|n| t.col(n))
             .collect::<Res<Vec<_>>>()?;
+        let kind = if a.block_only { Some(t.col("kind")?) } else { None };
         while let Some(row) = t.row()? {
             let depth = row[c[3]].parse::<u64>().ok();
             let gq_ok = a.min_gq == 0 || row[c[4]].parse::<u64>().is_ok_and(|g| g >= a.min_gq);
             let pass_ok = !a.need_pass || matches!(row[c[5]].as_str(), "PASS" | ".");
-            let ok = depth.is_some_and(|d| d >= a.min_depth) && gq_ok && pass_ok;
+            let block_ok = kind.is_none_or(|k| row[k] == "reference_block");
+            let ok = depth.is_some_and(|d| d >= a.min_depth) && gq_ok && pass_ok && block_ok;
             seen.entry(row[c[0]].clone()).or_default()
                 .insert((row[c[1]].clone(), row[c[2]].parse().unwrap_or(0)), ok);
         }
@@ -463,6 +471,7 @@ pub fn fill(a: FillArgs) -> Res<()> {
     table.flush().map_err(|e| e.to_string())?;
     let mut rows = vec![("min_depth".to_string(), a.min_depth.to_string()), ("min_gq".to_string(), a.min_gq.to_string()),
         ("need_pass".to_string(), if a.need_pass { "yes" } else { "no" }.to_string()),
+        ("block_only".to_string(), if a.block_only { "yes" } else { "no" }.to_string()),
         ("window".to_string(), a.window.to_string()), ("people".to_string(), names.len().to_string()),
         ("people_with_a_depth_table".to_string(), tables.iter().filter(|t| t.is_some()).count().to_string())];
     for k in ["records", "cells_missing", "cells_filled_reference"] {
@@ -502,7 +511,7 @@ mod tests {
 
     #[test]
     fn depth_from_a_gvcf_and_the_fill() {
-        let dir = std::env::temp_dir().join(format!("variant_judge_reference_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("privasv_reference_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let f = |n: &str| dir.join(n).to_str().unwrap().to_string();
         let head = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
@@ -533,7 +542,7 @@ mod tests {
             .map(|l| format!("{}\n", l)).collect();
         fs::write(f("kept.vcf"), kept).unwrap();
         let run = |cohort: Option<String>, out: &str| fill(FillArgs { vcf: f("kept.vcf"), cohort_vcf: cohort,
-            depth: vec![f("mother.tsv.gz"), f("father.tsv.gz")], min_depth: 10, min_gq: 0, need_pass: false, window: 500,
+            depth: vec![f("mother.tsv.gz"), f("father.tsv.gz")], min_depth: 10, min_gq: 0, need_pass: false, block_only: false, window: 500,
             out: f(out), out_table: f("table.tsv"), counts: f("counts.tsv") }).unwrap();
         run(Some(f("cohort.vcf")), "filled.vcf");
         let text = fs::read_to_string(f("filled.vcf")).unwrap();
@@ -555,7 +564,7 @@ mod tests {
         assert!(fs::read_to_string(f("filled_alone.vcf")).unwrap().contains("TP_REF_FILLED=1\tGT:FT\t0/1:PASS\t0/0:.\t./.:."));
         // asking for a passed gVCF record changes nothing here; asking for depth 20 leaves the father missing on chrX
         fill(FillArgs { vcf: f("kept.vcf"), cohort_vcf: Some(f("cohort.vcf")), depth: vec![f("mother.tsv.gz"), f("father.tsv.gz")],
-            min_depth: 20, min_gq: 0, need_pass: true, window: 500, out: f("strict.vcf.gz"), out_table: f("table.tsv"),
+            min_depth: 20, min_gq: 0, need_pass: true, block_only: false, window: 500, out: f("strict.vcf.gz"), out_table: f("table.tsv"),
             counts: f("counts.tsv") }).unwrap();
         let strict = crate::io::read_lines(&f("strict.vcf.gz")).unwrap().join("\n");
         assert!(strict.contains("TP_REF_FILLED=1\tGT:FT\t1:PASS\t0/0:.\t.:."), "{}", strict);

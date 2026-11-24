@@ -16,7 +16,7 @@
 //!     BS2 do not apply;
 //!   - PS2 and PM6 require the proband to carry the record (PriVA does
 //!     not check the proband's genotype);
-//!   - PP1, BP2 and PM3 need inputs not built yet and stay 0.
+//!   - PP1, BP2 and PM3: see below (since 24 November 2026).
 //! Since 24 November 2026 (user, 23 November):
 //!   PS3, BS3, PP5, BP6  from the ClinVar entries that match the record
 //!                       (--clinvar, the table of clinvar-criteria)
@@ -26,6 +26,22 @@
 //!                       without the table BP5 stays 0, as in PriVA
 //! and the row carries what the ranking step needs: the proband's
 //! zygosity, sex and the chromosome type.
+//! Since 24 November 2026, second set (user, 24 November):
+//!   PM1   from the criteria table (acmg-criteria: a functional domain or
+//!         a PM1 region changed and PVS1 not met at any strength)
+//!   BS2   also from the cohort's own unaffected people (--controls, the
+//!         table of cohort-controls; PriVA bs2_criteria: a control carrier
+//!         counts where one copy is enough for disease, a homozygous
+//!         control where two are needed; only when PM2 is not met)
+//!   PP1   PriVA's co-segregation points (--pp1, the table of
+//!         pp1-segregation; PriVA pp1_criteria_with); without the table 0
+//!   BP2, PM3  PriVA's bp2_pm3_criteria_with on the phase against a
+//!         pathogenic variant of the same gene (--phase, the table of
+//!         sv-phase); without the table 0
+//!   PS2, PM6  with --de-novo-evidence the parents' genotypes are read
+//!         from that family evidence (the one made before the reference
+//!         fill), so that a filled-in 0/0 of a parent cannot make a record
+//!         look new; everything else reads --evidence.
 //! Inheritance comes from PriVA's condition cache, summed per gene.
 use crate::io::{create, field, put, put_str, read_ids, write_counts, Res, Tsv};
 use clap::Args as ClapArgs;
@@ -56,6 +72,19 @@ pub struct Args {
     /// alt_disease_hets and alt_disease_homs (yes or no)
     #[arg(long)]
     pub bp5: Option<String>,
+    /// Table of cohort-controls (variant_id, control_AC, control_nhomalt)
+    #[arg(long)]
+    pub controls: Option<String>,
+    /// Table of pp1-segregation (variant_id and PriVA's eight counts)
+    #[arg(long)]
+    pub pp1: Option<String>,
+    /// Table of sv-phase (variant_id, family, in_cis_pathogenic, in_trans_pathogenic)
+    #[arg(long)]
+    pub phase: Option<String>,
+    /// Family evidence whose parental genotypes decide PS2 and PM6 (the
+    /// evidence made before the reference fill)
+    #[arg(long)]
+    pub de_novo_evidence: Option<String>,
     #[arg(long)]
     pub out: String,
     #[arg(long)]
@@ -221,7 +250,7 @@ fn num(s: &str) -> Option<f64> { if s.is_empty() || s == "." { None } else { s.p
 
 /// PM2, BA1, BS1, BS2 by PriVA's rules on gnomAD-SV (values 0-5) and
 /// a note.
-pub fn frequency_criteria(f: &Freq, inh: &Inh, ct: &str) -> (u8, u8, u8, u8, String) {
+pub fn frequency_criteria(f: &Freq, inh: &Inh, ct: &str, control: Option<(f64, f64)>) -> (u8, u8, u8, u8, String) {
     let t = 1e-4;
     let mut notes = Vec::new();
     let assessed = matches!(f.status.as_str(), "matched" | "matched_filtered_only" | "no_match");
@@ -271,9 +300,12 @@ pub fn frequency_criteria(f: &Freq, inh: &Inh, ct: &str) -> (u8, u8, u8, u8, Str
     }
     // BS2
     let complete = inh.complete;
-    let carriers = match (af, an) { (Some(af), Some(an)) => af * an > if complete { 3.0 } else { 10.0 }, _ => false };
+    // the cohort's own unaffected people: control_AC > 0, control_nhomalt > 0
+    let (control_carrier, control_hom) = control.map_or((false, false), |(ac, hom)| (ac > 0.0, hom > 0.0));
+    let carriers = control_carrier
+        || match (af, an) { (Some(af), Some(an)) => af * an > if complete { 3.0 } else { 10.0 }, _ => false };
     let hom_min = an.map_or(f64::INFINITY, |an| an / 2.0 * if complete { 9e-8 } else { 1e-6 });
-    let hom_hemi = f.hom.map_or(false, |h| h > hom_min && h > 0.0);
+    let hom_hemi = control_hom || f.hom.map_or(false, |h| h > hom_min && h > 0.0);
     let single_copy = (ct == "AUTOSOMAL" && inh.dominant && !inh.recessive) || (ct == "Y" && inh.y_linked);
     let bs2 = gs && pm2 == 0 && ((inh.recessive && hom_hemi) || (single_copy && (carriers || hom_hemi)));
     if !inh.known {
@@ -309,6 +341,16 @@ pub fn bs4(inh: &Inh, ct: &str, proband_zyg: &str, affected_noncarriers: u64, un
     if affected_noncarriers > 0 && (proband_zyg == "hom_or_hemi" || dom_aa) { v = 3; }
     if v == 0 && unaffected_carriers > 0 && dom_au { v = 1; }
     v
+}
+
+/// PriVA's bp2_pm3_criteria_with: BP2 (1) and PM3 (2) from the number of
+/// patients in whom the record is in cis or in trans with a pathogenic
+/// variant of the gene.
+pub fn bp2_pm3(inh: &Inh, cis: bool, trans: bool, pm2: u8) -> (u8, u8) {
+    let valid = inh.g();
+    let benign = ((trans && inh.dominant_like() && !(inh.recessive || inh.xlr)) || (cis && inh.recessive)) && valid;
+    let pm3 = trans && inh.recessive && pm2 > 0 && valid;
+    (benign as u8, if pm3 { 2 } else { 0 })
 }
 
 /// PriVA's BP5 (acmg_bs2_bp5_observation.py): the record is seen in a
@@ -352,7 +394,7 @@ pub fn label(name: &str, v: u8) -> String {
     format!("{}_{}", name, suffix)
 }
 
-struct Crit { transcript: String, gene: String, pvs1: u8, pm4: u8, bp3: u8, pvs1_label: String }
+struct Crit { transcript: String, gene: String, pvs1: u8, pm4: u8, bp3: u8, pm1: u8, pvs1_label: String }
 
 pub fn run(a: Args) -> Res<()> {
     let keep: Option<HashSet<String>> = match &a.keep_ids { Some(p) => Some(read_ids(p)?), None => None };
@@ -372,12 +414,15 @@ pub fn run(a: Args) -> Res<()> {
         let mut t = Tsv::open(p)?;
         let c: Vec<usize> = ["variant_id", "transcript_id", "gene_name", "pvs1", "pm4", "bp3", "pvs1_label"]
             .iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
+        // a criteria table made before 24 November 2026 has no pm1 column
+        let pm1_col = t.opt_col("pm1");
         while let Some(r) = t.row()? {
             let id = field(&r, c[0]).to_string();
             if keep.as_ref().map_or(false, |k| !k.contains(&id)) { continue; }
             let v = |i: usize| field(&r, c[i]).parse::<u8>().unwrap_or(0);
             crit.entry(id).or_default().push(Crit { transcript: field(&r, c[1]).into(), gene: field(&r, c[2]).into(),
-                pvs1: v(3), pm4: v(4), bp3: v(5), pvs1_label: field(&r, c[6]).into() });
+                pvs1: v(3), pm4: v(4), bp3: v(5), pm1: pm1_col.map_or(0, |i| field(&r, i).parse().unwrap_or(0)),
+                pvs1_label: field(&r, c[6]).into() });
         }
     }
     // ClinVar criteria per record: PS3, BS3, PP5, BP6
@@ -399,13 +444,58 @@ pub fn run(a: Args) -> Res<()> {
             other_cause.insert(field(&r, c[0]).to_string(), (flag(field(&r, c[1])), flag(field(&r, c[2]))));
         }
     }
+    // the cohort's unaffected people per record: control_AC, control_nhomalt
+    let mut controls: HashMap<String, (f64, f64)> = HashMap::new();
+    if let Some(p) = &a.controls {
+        let mut t = Tsv::open(p)?;
+        let c: Vec<usize> = ["variant_id", "control_AC", "control_nhomalt"].iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
+        while let Some(r) = t.row()? {
+            controls.insert(field(&r, c[0]).to_string(), (num(field(&r, c[1])).unwrap_or(0.0), num(field(&r, c[2])).unwrap_or(0.0)));
+        }
+    }
+    // PriVA's co-segregation counts per record
+    let mut segregation: HashMap<String, crate::pp1::Counts> = HashMap::new();
+    if let Some(p) = &a.pp1 {
+        let mut t = Tsv::open(p)?;
+        let id = t.col("variant_id")?;
+        let c: Vec<usize> = crate::pp1::COLUMNS.iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
+        while let Some(r) = t.row()? {
+            let n = |i: usize| field(&r, c[i]).parse::<i64>().unwrap_or(0);
+            segregation.insert(field(&r, id).to_string(), crate::pp1::Counts { affected: n(0), unaffected: n(1),
+                affected_hom: n(2), unaffected_nonhom: n(3), male_affected: n(4), male_unaffected: n(5),
+                female_affected: n(6), female_unaffected: n(7) });
+        }
+    }
+    // (record, family) -> patients in cis, in trans with a pathogenic variant
+    let mut phase: HashMap<(String, String), (bool, bool)> = HashMap::new();
+    if let Some(p) = &a.phase {
+        let mut t = Tsv::open(p)?;
+        let c: Vec<usize> = ["variant_id", "family", "in_cis_pathogenic", "in_trans_pathogenic"].iter().map(|n| t.col(n))
+            .collect::<Res<Vec<_>>>()?;
+        while let Some(r) = t.row()? {
+            let n = |i: usize| field(&r, c[i]).parse::<u64>().unwrap_or(0) > 0;
+            phase.insert((field(&r, c[0]).to_string(), field(&r, c[1]).to_string()), (n(2), n(3)));
+        }
+    }
+    // (record, family) -> father and mother as the caller saw them
+    let mut called_parents: HashMap<(String, String), (String, String)> = HashMap::new();
+    if let Some(p) = &a.de_novo_evidence {
+        let mut t = Tsv::open(p)?;
+        let c: Vec<usize> = ["variant_id", "family", "father_status", "mother_status"].iter().map(|n| t.col(n))
+            .collect::<Res<Vec<_>>>()?;
+        while let Some(r) = t.row()? {
+            if keep.as_ref().is_some_and(|k| !k.contains(field(&r, c[0]))) { continue; }
+            called_parents.insert((field(&r, c[0]).to_string(), field(&r, c[1]).to_string()),
+                (field(&r, c[2]).to_string(), field(&r, c[3]).to_string()));
+        }
+    }
     let mut e = Tsv::open(&a.evidence)?;
     let ec: Vec<usize> = ["variant_id", "family", "chrom_type", "proband_sex", "proband_zygosity", "father_status",
         "mother_status", "affected_noncarriers", "unaffected_carriers", "source"].iter().map(|n| e.col(n)).collect::<Res<Vec<_>>>()?;
     let mut out = create(&a.out)?;
     put_str(&mut out, &["variant_id", "family", "transcript_id", "gene_name", "inheritance", "source", "PVS1", "PM4",
         "BP3", "PM2", "BA1", "BS1", "BS2", "PS2", "PM6", "BS4", "criteria", "posterior", "class", "notes", "PS3", "BS3",
-        "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type"])?;
+        "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type", "PM1", "PP1", "PM3", "BP2"])?;
     let mut tally: HashMap<String, u64> = HashMap::new();
     let none = Inh::default();
     while let Some(r) = e.row()? {
@@ -414,44 +504,57 @@ pub fn run(a: Args) -> Res<()> {
         let ct = field(&r, ec[2]);
         let f = freq.get(&id);
         let af_zero = f.map_or(true, |f| f.status != "matched" || f.af.map_or(true, |x| x == 0.0));
-        let (ps2, pm6) = de_novo(ct, field(&r, ec[3]), field(&r, ec[4]), field(&r, ec[5]), field(&r, ec[6]), af_zero);
+        let family = field(&r, ec[1]).to_string();
+        // with --de-novo-evidence a pair that table lacks gets no PS2 or PM6
+        let (father, mother) = match &a.de_novo_evidence {
+            Some(_) => called_parents.get(&(id.clone(), family.clone())).map_or(("missing", "missing"), |(f, m)| (f.as_str(), m.as_str())),
+            None => (field(&r, ec[5]), field(&r, ec[6])),
+        };
+        let (ps2, pm6) = de_novo(ct, field(&r, ec[3]), field(&r, ec[4]), father, mother, af_zero);
+        let (cis, trans) = phase.get(&(id.clone(), family.clone())).copied().unwrap_or((false, false));
         let rows = crit.get(&id);
-        let blank = vec![Crit { transcript: ".".into(), gene: ".".into(), pvs1: 0, pm4: 0, bp3: 0, pvs1_label: "no_criteria_row".into() }];
+        let blank = vec![Crit { transcript: ".".into(), gene: ".".into(), pvs1: 0, pm4: 0, bp3: 0, pm1: 0, pvs1_label: "no_criteria_row".into() }];
         let rows = rows.map(|v| v.as_slice()).unwrap_or(&blank);
         let mut best: Option<(f64, Vec<String>)> = None;
         for cr in rows {
             let inh = inh_map.get(&cr.gene).unwrap_or(&none);
             let (pm2, ba1, bs1, bs2, note) = match f {
-                Some(f) => frequency_criteria(f, inh, ct),
+                Some(f) => frequency_criteria(f, inh, ct, controls.get(&id).copied()),
                 None => (0, 0, 0, 0, "record not in the frequency table".to_string()),
             };
             let b4 = bs4(inh, ct, field(&r, ec[4]), field(&r, ec[7]).parse().unwrap_or(0), field(&r, ec[8]).parse().unwrap_or(0));
             let [ps3, bs3, pp5, bp6] = clinvar.get(&id).copied().unwrap_or([0; 4]);
             let b5 = other_cause.get(&id).map_or(0, |(het, hom)| bp5(inh, *het, *hom));
-            let path = [cr.pvs1, cr.pm4, pm2, ps2, pm6, ps3, pp5];
-            let ben = [cr.bp3, ba1, bs1, bs2, b4, bs3, bp6, b5];
+            let pp1 = segregation.get(&id).map_or(0, |c| crate::pp1::pp1_strength(c, inh, ct));
+            let (bp2, pm3) = bp2_pm3(inh, cis, trans, pm2);
+            let path = [cr.pvs1, cr.pm4, pm2, ps2, pm6, ps3, pp5, cr.pm1, pp1, pm3];
+            let ben = [cr.bp3, ba1, bs1, bs2, b4, bs3, bp6, b5, bp2];
             let post = posterior(&path, &ben);
             let mut names = Vec::new();
-            for (n, v) in [("PVS1", cr.pvs1), ("PS2", ps2), ("PS3", ps3), ("PM2", pm2), ("PM4", cr.pm4), ("PM6", pm6),
-                ("PP5", pp5), ("BA1", ba1), ("BS1", bs1), ("BS2", bs2), ("BS3", bs3), ("BS4", b4), ("BP3", cr.bp3),
-                ("BP5", b5), ("BP6", bp6)] {
+            for (n, v) in [("PVS1", cr.pvs1), ("PS2", ps2), ("PS3", ps3), ("PM1", cr.pm1), ("PM2", pm2), ("PM3", pm3),
+                ("PM4", cr.pm4), ("PM6", pm6), ("PP1", pp1), ("PP5", pp5), ("BA1", ba1), ("BS1", bs1), ("BS2", bs2),
+                ("BS3", bs3), ("BS4", b4), ("BP2", bp2), ("BP3", cr.bp3), ("BP5", b5), ("BP6", bp6)] {
                 if v > 0 { names.push(label(n, v)); }
             }
             let mut notes = vec![format!("PVS1 row: {}", cr.pvs1_label)];
             if !note.is_empty() { notes.push(note); }
             if !inh.known { notes.push("no inheritance known for the gene".into()); }
-            let row = vec![id.clone(), field(&r, ec[1]).to_string(), cr.transcript.clone(), cr.gene.clone(), inh.modes(),
+            let row = vec![id.clone(), family.clone(), cr.transcript.clone(), cr.gene.clone(), inh.modes(),
                 field(&r, ec[9]).to_string(), cr.pvs1.to_string(), cr.pm4.to_string(), cr.bp3.to_string(), pm2.to_string(),
                 ba1.to_string(), bs1.to_string(), bs2.to_string(), ps2.to_string(), pm6.to_string(), b4.to_string(),
                 if names.is_empty() { ".".into() } else { names.join(";") }, format!("{:.4}", post), class(post).into(), notes.join("; "),
                 ps3.to_string(), bs3.to_string(), pp5.to_string(), bp6.to_string(), b5.to_string(),
-                field(&r, ec[4]).to_string(), field(&r, ec[3]).to_string(), ct.to_string()];
+                field(&r, ec[4]).to_string(), field(&r, ec[3]).to_string(), ct.to_string(), cr.pm1.to_string(),
+                pp1.to_string(), pm3.to_string(), bp2.to_string()];
             if best.as_ref().map_or(true, |(b, _)| post > *b) {
                 best = Some((post, row));
             }
         }
         if let Some((post, row)) = best {
             *tally.entry(format!("class:{}", class(post))).or_default() += 1;
+            for (name, at) in [("PS2", 13), ("PM6", 14), ("BS2", 12), ("BS4", 15), ("PM1", 28), ("PP1", 29), ("PM3", 30), ("BP2", 31)] {
+                *tally.entry(format!("rows_with:{}", name)).or_default() += (row[at] != "0") as u64;
+            }
             put(&mut out, &row)?;
         }
     }
@@ -462,6 +565,11 @@ pub fn run(a: Args) -> Res<()> {
     v.insert(1, ("genes_with_inheritance".into(), inh_map.len().to_string()));
     v.insert(2, ("clinvar_table_given".into(), if a.clinvar.is_some() { "yes" } else { "no" }.to_string()));
     v.insert(3, ("bp5_table_given".into(), if a.bp5.is_some() { "yes" } else { "no" }.to_string()));
+    let given = |x: &Option<String>| if x.is_some() { "yes" } else { "no" }.to_string();
+    v.insert(4, ("controls_table_given".into(), given(&a.controls)));
+    v.insert(5, ("pp1_table_given".into(), given(&a.pp1)));
+    v.insert(6, ("phase_table_given".into(), given(&a.phase)));
+    v.insert(7, ("de_novo_genotypes".into(), if a.de_novo_evidence.is_some() { "as_called" } else { "as_in_the_evidence" }.to_string()));
     write_counts(&a.counts, &v)
 }
 
@@ -524,10 +632,10 @@ mod tests {
         assert_eq!(tlow(Some(1e-6), Some(100000.0), 1e-4, 0.01), Some(true));
         let dominant = Inh { dominant: true, mendelian: true, known: true, ..Default::default() };
         let seen = Freq { status: "matched".into(), af: Some(0.005), an: Some(100000.0), grp_af: Some(0.006), grp_an: Some(50000.0), hom: Some(0.0) };
-        let (pm2, ba1, bs1, bs2, _) = frequency_criteria(&seen, &dominant, "AUTOSOMAL");
+        let (pm2, ba1, bs1, bs2, _) = frequency_criteria(&seen, &dominant, "AUTOSOMAL", None);
         assert_eq!((pm2, ba1, bs1, bs2), (0, 0, 3, 3));
         let rare = Freq { status: "matched".into(), af: Some(1e-5), an: Some(100000.0), grp_af: Some(2e-5), grp_an: Some(50000.0), hom: Some(0.0) };
-        let (pm2, ba1, bs1, _, _) = frequency_criteria(&rare, &dominant, "AUTOSOMAL");
+        let (pm2, ba1, bs1, _, _) = frequency_criteria(&rare, &dominant, "AUTOSOMAL", None);
         assert_eq!((pm2, ba1, bs1), (1, 0, 0));
     }
     #[test]
@@ -540,14 +648,37 @@ mod tests {
         assert_eq!(de_novo("AUTOSOMAL", "2", "reference", "non_carrier", "non_carrier", true), (0, 0));
     }
     #[test]
+    fn controls_phase_rules() {
+        // a record gnomAD-SV holds at a frequency that is not rare, in a dominant gene: one control carrier gives BS2
+        let dominant = Inh { dominant: true, mendelian: true, known: true, ..Default::default() };
+        let seen = Freq { status: "matched".into(), af: Some(0.00002), an: Some(100000.0), grp_af: Some(0.0006), grp_an: Some(50000.0), hom: Some(0.0) };
+        let (pm2, _, _, bs2, _) = frequency_criteria(&seen, &dominant, "AUTOSOMAL", None);
+        assert_eq!((pm2, bs2), (0, 0));
+        assert_eq!(frequency_criteria(&seen, &dominant, "AUTOSOMAL", Some((1.0, 0.0))).3, 3);
+        // a recessive gene needs a homozygous control
+        let recessive = Inh { recessive: true, mendelian: true, known: true, ..Default::default() };
+        assert_eq!(frequency_criteria(&seen, &recessive, "AUTOSOMAL", Some((3.0, 0.0))).3, 0);
+        assert_eq!(frequency_criteria(&seen, &recessive, "AUTOSOMAL", Some((3.0, 2.0))).3, 3);
+        // PM2 met (absent from gnomAD-SV): no BS2, whatever the controls
+        let absent = Freq { status: "no_match".into(), af: None, an: None, grp_af: None, grp_an: None, hom: None };
+        assert_eq!(frequency_criteria(&absent, &dominant, "AUTOSOMAL", Some((5.0, 2.0))).3, 0);
+        // BP2 and PM3
+        assert_eq!(bp2_pm3(&recessive, false, true, 2), (0, 2));
+        assert_eq!(bp2_pm3(&recessive, false, true, 0), (0, 0));
+        assert_eq!(bp2_pm3(&recessive, true, false, 2), (1, 0));
+        assert_eq!(bp2_pm3(&dominant, false, true, 2), (1, 0));
+        assert_eq!(bp2_pm3(&dominant, true, false, 2), (0, 0));
+        assert_eq!(bp2_pm3(&Inh::default(), true, true, 2), (0, 0));
+    }
+    #[test]
     fn frequency_rules() {
         let inh = Inh { dominant: true, mendelian: true, known: true, ..Default::default() };
         let absent = Freq { status: "no_match".into(), af: None, an: None, grp_af: None, grp_an: None, hom: None };
-        assert_eq!(frequency_criteria(&absent, &inh, "AUTOSOMAL").0, 2);
+        assert_eq!(frequency_criteria(&absent, &inh, "AUTOSOMAL", None).0, 2);
         let common = Freq { status: "matched".into(), af: Some(0.08), an: Some(100000.0), grp_af: Some(0.1), grp_an: Some(20000.0), hom: Some(400.0) };
-        let (pm2, ba1, bs1, _, _) = frequency_criteria(&common, &inh, "AUTOSOMAL");
+        let (pm2, ba1, bs1, _, _) = frequency_criteria(&common, &inh, "AUTOSOMAL", None);
         assert_eq!((pm2, ba1, bs1), (0, 5, 3));
         let na = Freq { status: "not_assessed".into(), af: None, an: None, grp_af: None, grp_an: None, hom: None };
-        assert_eq!(frequency_criteria(&na, &inh, "AUTOSOMAL").0, 0);
+        assert_eq!(frequency_criteria(&na, &inh, "AUTOSOMAL", None).0, 0);
     }
 }

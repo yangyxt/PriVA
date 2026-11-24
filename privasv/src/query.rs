@@ -735,7 +735,7 @@ mod tests {
     fn table(a: &QueryArgs, object: &str) -> Vec<String> {
         let q = Query::new(a).unwrap();
         let v = pruned(&object.replace('\n', " "), &q.want).unwrap();
-        let path = std::env::temp_dir().join(format!("variant_judge_query_{}_{}.tsv", std::process::id(),
+        let path = std::env::temp_dir().join(format!("privasv_query_{}_{}.tsv", std::process::id(),
             a.fields.join("_").replace(['.', '[', ']', '=', '-'], "x")));
         let mut out = Out::open(path.to_str().unwrap()).unwrap();
         q.rows(&v, &mut out).unwrap();
@@ -787,7 +787,7 @@ mod tests {
 
     #[test]
     fn index_then_jump() {
-        let dir = std::env::temp_dir().join(format!("variant_judge_index_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("privasv_index_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = |n: &str| dir.join(n).to_str().unwrap().to_string();
         let mut w = bgzf::io::Writer::new(File::create(f("x.json.gz")).unwrap());

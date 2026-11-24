@@ -76,6 +76,9 @@ pub struct Args {
     /// Gene inheritance table (gene_name and PriVA's condition flags)
     #[arg(long)]
     pub inheritance: Option<String>,
+    /// Tables of cohort-controls: the cohort's own unaffected people per record
+    #[arg(long, num_args = 1..)]
+    pub controls: Vec<String>,
     /// Folder with the families' .gene_ranked.tsv tables (gene_symbol,
     /// total_score), in it or one folder below, named <family> or <family>_<more>
     #[arg(long)]
@@ -174,6 +177,16 @@ pub fn run(a: Args) -> Res<()> {
             }
         }
     }
+    // record -> control_AF, control_AN, control_nhomalt of the cohort's own unaffected people (PriVA's control columns)
+    let mut cohort_controls: HashMap<String, (Option<f64>, Option<f64>, Option<f64>)> = HashMap::new();
+    for p in &a.controls {
+        let mut t = Tsv::open(p)?;
+        let c: Vec<usize> = ["variant_id", "control_AF", "control_AN", "control_nhomalt"].iter().map(|n| t.col(n))
+            .collect::<Res<Vec<_>>>()?;
+        while let Some(r) = t.row()? {
+            cohort_controls.insert(field(&r, c[0]).to_string(), (num(field(&r, c[1])), num(field(&r, c[2])), num(field(&r, c[3]))));
+        }
+    }
     // family -> gene -> (score, place), and the family's top score
     let mut phenotype: HashMap<String, (HashMap<String, (f64, usize)>, f64)> = HashMap::new();
     let mut rows: Vec<(Vec<String>, HashMap<String, usize>)> = Vec::new();
@@ -249,7 +262,13 @@ pub fn run(a: Args) -> Res<()> {
         let one_copy_enough = inh.dominant || hi || (x && male && (inh.xlr || inh.xld)) || (x && !male && inh.xld);
         let lof = at("PVS1").parse::<u8>().unwrap_or(0) > 0;
         let (af, an, hom) = controls.get(id).copied().unwrap_or((None, None, None));
-        let (common, common_index) = control_common(af, an, hom, two);
+        let (common_gnomad, index_gnomad) = control_common(af, an, hom, two);
+        // PriVA's own source of the control values: the cohort's unaffected people
+        let (caf, can, chom) = cohort_controls.get(id).copied().unwrap_or((None, None, None));
+        let (common_cohort, index_cohort) = control_common(caf, can, chom, two);
+        let (common, common_index) = (common_gnomad || common_cohort, index_gnomad.min(index_cohort));
+        let common_source = match (common_gnomad, common_cohort) { (true, true) => "gnomad_sv,cohort",
+            (true, false) => "gnomad_sv", (false, true) => "cohort", _ => "." };
         let dispensable_index: f64 = if dispensable.contains(gene) { 0.9 } else { 1.0 };
         let relevant_index: f64 = if relevant.contains(gene) { 1.2 } else { 1.0 };
         let (ph_index, ph_place) = match phenotype.get(family) {
@@ -260,7 +279,10 @@ pub fn run(a: Args) -> Res<()> {
         let sort_index = post * common_index * dispensable_index * relevant_index.max(ph_index) * compatibility;
         let likely = matches!(at("class"), "Pathogenic" | "Likely pathogenic");
         let recessive_only = inh.recessive && !one_copy_enough;
-        let tier = if likely && (two || (het && one_copy_enough)) {
+        let tier = if common {
+            // seen too often in controls to be the cause, whatever the class
+            "common_in_controls"
+        } else if likely && (two || (het && one_copy_enough)) {
             "strong"
         } else if likely && het && recessive_only {
             "one_allele_in_a_recessive_gene"
@@ -274,10 +296,13 @@ pub fn run(a: Args) -> Res<()> {
         counts.add("rows", 1);
         counts.add(format!("tier:{}", tier), 1);
         counts.add("rows_common_in_controls", common as u64);
+        counts.add("rows_common_in_gnomad_sv", common_gnomad as u64);
+        counts.add("rows_common_in_cohort_controls", common_cohort as u64);
         counts.add("rows_with_a_phenotype_gene", (ph_place != ".") as u64);
         counts.add("rows_with_the_compatibility_penalty", (compatibility < 1.0) as u64);
         let mut cells = r.clone();
         cells.extend([format!("{:.6}", sort_index), if common { "yes" } else { "no" }.to_string(), format!("{:.4}", common_index),
+            common_source.to_string(),
             format!("{:.1}", compatibility), format!("{:.1}", dispensable_index), format!("{:.1}", relevant_index),
             format!("{:.4}", ph_index), ph_place, if hi { "yes" } else { "no" }.to_string(),
             if one_copy_enough { "yes" } else { "no" }.to_string(), tier.to_string()]);
@@ -287,7 +312,8 @@ pub fn run(a: Args) -> Res<()> {
     let mut cand = create(&a.out_candidates)?;
     let mut names: Vec<&str> = vec!["family_rank"];
     names.extend(header.iter().map(String::as_str));
-    names.extend(["sort_index", "control_common", "control_common_index", "zygosity_inheritance_compatibility",
+    names.extend(["sort_index", "control_common", "control_common_index", "control_common_source",
+        "zygosity_inheritance_compatibility",
         "dispensable_gene_index", "relevant_gene_index", "phenotype_gene_index", "phenotype_gene_place", "haploinsufficient",
         "one_lost_copy_can_cause_disease", "candidate_tier"]);
     put_str(&mut out, &names)?;
@@ -305,7 +331,7 @@ pub fn run(a: Args) -> Res<()> {
         for (i, row) in list.iter().enumerate() {
             let line = format!("{}\t{}", i + 1, row.3.join("\t"));
             writeln!(out, "{}", line).map_err(|e| e.to_string())?;
-            if i < a.top || row.4 != "low" {
+            if i < a.top || !matches!(row.4, "low" | "common_in_controls") {
                 writeln!(cand, "{}", line).map_err(|e| e.to_string())?;
                 counts.add("candidate_rows", 1);
             }
@@ -316,7 +342,8 @@ pub fn run(a: Args) -> Res<()> {
     cand.flush().map_err(|e| e.to_string())?;
     let mut items = vec![("genes_read".to_string(), genes.len().to_string()),
         ("genes_haploinsufficient".to_string(), genes.values().filter(|g| g.haploinsufficient).count().to_string()),
-        ("records_with_a_gnomad_sv_site".to_string(), controls.len().to_string())];
+        ("records_with_a_gnomad_sv_site".to_string(), controls.len().to_string()),
+        ("records_with_cohort_control_counts".to_string(), cohort_controls.len().to_string())];
     items.extend(counts.rows());
     write_counts(&a.counts, &items)
 }
@@ -349,7 +376,7 @@ mod tests {
 
     #[test]
     fn families_are_ranked_and_shortlisted() {
-        let dir = std::env::temp_dir().join(format!("variant_judge_rank_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("privasv_rank_{}", std::process::id()));
         std::fs::create_dir_all(dir.join("ph").join("F1_1")).unwrap();
         let f = |n: &str| dir.join(n).to_str().unwrap().to_string();
         let head = "variant_id\tfamily\tgene_name\tPVS1\tposterior\tclass\tproband_zygosity\tproband_sex\tchrom_type";
@@ -371,7 +398,7 @@ mod tests {
         // named by the proband, one folder below, as priva hpo-gene-ranking writes it; F10 is another family
         std::fs::write(f("ph/F1_1/F1_1.gene_ranked.tsv"), "gene_symbol\ttotal_score\nREC\t8\nDOM\t0.08\n").unwrap();
         std::fs::write(f("ph/F10_1.gene_ranked.tsv"), "gene_symbol\ttotal_score\nDOM\t9\n").unwrap();
-        run(Args { class: vec![f("class.tsv")], frequency: vec![f("freq.tsv")], genes: vec![f("genes.tsv")],
+        run(Args { class: vec![f("class.tsv")], frequency: vec![f("freq.tsv")], genes: vec![f("genes.tsv")], controls: vec![],
             inheritance: Some(f("inh.tsv")), phenotype_genes_dir: Some(f("ph")), dispensable_genes: None,
             relevant_genes: None, top: 2, out: f("ranked.tsv"), out_candidates: f("candidates.tsv"), counts: f("counts.tsv") }).unwrap();
         let text = std::fs::read_to_string(f("ranked.tsv")).unwrap();
@@ -385,7 +412,7 @@ mod tests {
             .map(|(a, b)| (a.to_string(), b.to_string())), "{}", text);
         let row = |id: &str| text.lines().find(|l| l.split('\t').nth(1) == Some(id)).unwrap().to_string();
         assert!(row("C").ends_with("\tstrong") && row("C").starts_with("1\tC\t"), "{}", row("C"));
-        assert!(row("B").ends_with("\tno\tno\tone_allele_in_a_recessive_gene") && row("B").contains("\t0.9\t1.0\t1.0\t1.2000\t1\t"), "{}", row("B"));
+        assert!(row("B").ends_with("\tno\tno\tone_allele_in_a_recessive_gene") && row("B").contains("\t.\t0.9\t1.0\t1.0\t1.2000\t1\t"), "{}", row("B"));
         assert!(row("A").ends_with("\tyes\tyes\tstrong"), "{}", row("A"));
         assert!(row("D").ends_with("\tyes\tyes\tuncertain_high"), "{}", row("D"));
         assert!(row("G").ends_with("\tstrong"), "{}", row("G"));
@@ -396,6 +423,23 @@ mod tests {
         let c = std::fs::read_to_string(f("counts.tsv")).unwrap();
         for line in ["families\t2", "families_with_a_strong_candidate\t2", "tier:strong\t3", "genes_haploinsufficient\t2",
             "families_with_a_phenotype_gene_ranking\t1"] {
+            assert!(c.lines().any(|l| l == line), "{} not in\n{}", line, c);
+        }
+        // the cohort's own unaffected people: A is carried on 30 of 150 control alleles, far above 1%
+        std::fs::write(f("controls.tsv"), "variant_id\tcontrol_AC\tcontrol_AN\tcontrol_AF\tcontrol_nhomalt\n\
+            A\t30\t150\t0.200000\t4\nB\t1\t150\t0.006667\t0\n").unwrap();
+        run(Args { class: vec![f("class.tsv")], frequency: vec![f("freq.tsv")], genes: vec![f("genes.tsv")],
+            controls: vec![f("controls.tsv")], inheritance: Some(f("inh.tsv")), phenotype_genes_dir: Some(f("ph")),
+            dispensable_genes: None, relevant_genes: None, top: 2, out: f("ranked2.tsv"), out_candidates: f("candidates2.tsv"),
+            counts: f("counts2.tsv") }).unwrap();
+        let text = std::fs::read_to_string(f("ranked2.tsv")).unwrap();
+        let row = |id: &str| text.lines().find(|l| l.split('\t').nth(1) == Some(id)).unwrap().to_string();
+        assert!(row("A").ends_with("\tcommon_in_controls") && row("A").contains("\tyes\t0.5000\tcohort\t"), "{}", row("A"));
+        assert!(row("B").ends_with("\tone_allele_in_a_recessive_gene") && row("B").contains("\tno\t1.0000\t.\t"), "{}", row("B"));
+        let cand = std::fs::read_to_string(f("candidates2.tsv")).unwrap();
+        assert!(!cand.lines().any(|l| l.split('\t').nth(1) == Some("A")), "{}", cand);
+        let c = std::fs::read_to_string(f("counts2.tsv")).unwrap();
+        for line in ["tier:common_in_controls\t1", "rows_common_in_cohort_controls\t1", "records_with_cohort_control_counts\t2"] {
             assert!(c.lines().any(|l| l == line), "{} not in\n{}", line, c);
         }
         std::fs::remove_dir_all(&dir).ok();

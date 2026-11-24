@@ -534,12 +534,16 @@ def check_sv_stix_binomial(out):
     print("sv_workflow with a filtering STIX set and the binomial test: 10 of 98 people is within chance")
 
 
-def check_sv_reference_fill(out):
+def check_sv_reference_fill(out, de_novo="as_called"):
     """The merged-cohort form of the records (reference genotypes missing)
     with a gVCF per person: missing cells become 0/0 where the gVCF shows
-    enough depth, so SV1 is de novo and pathogenic again."""
+    enough depth in a confident reference block, so SV1 looks de novo
+    again. PS2 is given from the filled genotypes only with
+    --de_novo_genotypes filled; by default the parents count as the caller
+    reported them (missing), and SV1 stays without PS2."""
     c = counts(os.path.join(out, "Made_Up_SV_Missing_Reference_Fill_Counts.tsv"))
     assert c["min_depth"] == "10" and c["people_with_a_depth_table"] == "8", c
+    assert (c["min_gq"], c["need_pass"], c["block_only"]) == ("20", "yes", "yes"), c
     # SV1, SV5 and SV8 are judged; F2_3 is thin on chrX and stays missing for SV8
     assert c["records"] == "3" and c["cells_kept_low_depth_or_no_gvcf_record"] == "1", c
     assert int(c["cells_filled_reference"]) > 10, c
@@ -549,8 +553,27 @@ def check_sv_reference_fill(out):
     assert before[("SV1", "FAM1")]["source"] == "UNKNOWN", before[("SV1", "FAM1")]
     rows = {(r["variant_id"], r["family"]): r for r in table(os.path.join(out, "Made_Up_SV_Missing_SV_Class.tsv"))}
     sv1 = rows[("SV1", "FAM1")]
-    assert sv1["class"] == "Pathogenic" and "PS2" in sv1["criteria"].split(";"), sv1
-    print("sv_workflow with missing reference genotypes and gVCFs: filled by depth, SV1 de novo again")
+    k = counts(os.path.join(out, "Made_Up_SV_Missing_SV_Class_Counts.tsv"))
+    if de_novo == "filled":
+        assert sv1["class"] == "Pathogenic" and "PS2" in sv1["criteria"].split(";"), sv1
+        assert k["de_novo_genotypes"] == "as_in_the_evidence" and k["rows_with:PS2"] == "1", k
+    else:
+        assert sv1["class"] == "Likely pathogenic" and sv1["PS2"] == "0" and sv1["source"] == "DENOVO", sv1
+        assert k["de_novo_genotypes"] == "as_called" and k["rows_with:PS2"] == "0", k
+    # the second set of 24 November: the control counts of the cohort's
+    # unaffected people, the phase table, and the new criteria columns
+    con = {r["variant_id"]: r for r in table(os.path.join(out, "Made_Up_SV_Missing_Cohort_Controls.tsv"))}
+    assert set(con) == {"SV1", "SV5", "SV8"} and int(con["SV1"]["control_AN"]) > 0, con
+    assert con["SV1"]["control_AC"] == "0", con["SV1"]
+    assert k["controls_table_given"] == "yes" and k["phase_table_given"] == "yes" and k["pp1_table_given"] == "no", k
+    ph = table(os.path.join(out, "SV_Missing_SV_Phase.tsv"))
+    assert {(r["variant_id"], r["family"]) for r in ph} == set(rows), ph
+    assert all(r["in_trans_pathogenic"] == "0" for r in ph), ph
+    assert all(sv1[c] == "0" for c in ("PM1", "PP1", "PM3", "BP2")), sv1
+    assert not os.path.exists(os.path.join(out, "Made_Up_SV_Missing_SV_Class_Before_Phase.tsv"))
+    ranked = table(os.path.join(out, "SV_Missing_SV_Ranked.tsv"))
+    assert all(r["control_common_source"] == "." for r in ranked), ranked
+    print("sv_workflow with missing reference genotypes and gVCFs: filled by depth; PS2 from %s genotypes" % de_novo)
 
 
 def check_sv_stix_people(out):
@@ -750,7 +773,7 @@ def main():
     elif a[:1] == ["--check-sv-annotation"]:
         check_sv_annotation(a[1])
     elif a[:1] == ["--check-sv-reference-fill"]:
-        check_sv_reference_fill(a[1])
+        check_sv_reference_fill(a[1], *a[2:3])
     elif a[:1] == ["--check-sv-stix-binomial"]:
         check_sv_stix_binomial(a[1])
     elif a[:1] == ["--check-sv-stix-set-filters"]:

@@ -4,7 +4,7 @@
 # through Nextflow on
 # the made-up inputs. Needs nextflow, python3 (with pyBigWig; it only makes
 # the made-up inputs and checks the outputs), and history_matcher and
-# variant_judge (or cargo, to build them) on PATH. A stand-in answers for
+# privasv (or cargo, to build them) on PATH. A stand-in answers for
 # PriVA's program priva.
 # Run: bash tests/Run_Tests.sh
 set -euo pipefail
@@ -12,13 +12,13 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-if ! command -v variant_judge >/dev/null; then
-    cargo build --release --manifest-path "$repo/variant_judge/Cargo.toml" \
+if ! command -v privasv >/dev/null; then
+    cargo build --release --manifest-path "$repo/privasv/Cargo.toml" \
         --target-dir "$tmp/cargo_judge"
     export PATH="$tmp/cargo_judge/release:$PATH"
 fi
 if command -v cargo >/dev/null; then
-    cargo test -q --release --manifest-path "$repo/variant_judge/Cargo.toml" \
+    cargo test -q --release --manifest-path "$repo/privasv/Cargo.toml" \
         --target-dir "$tmp/cargo_judge"
 else
     echo "note: cargo not on PATH, Rust unit tests skipped"
@@ -95,7 +95,7 @@ test "$(awk -F'\t' '$NF == "yes"' "$tmp/out/Gene_Gate.tsv" | wc -l)" -eq 5
 python3 -B "$repo/tests/test_acmg_criteria.py"
 python3 -B "$repo/tests/test_acmg_criteria.py" \
     --write-fixture "$tmp/criteria"
-variant_judge acmg-criteria \
+privasv acmg-criteria \
     --concepts "$tmp/criteria/Made_Up_Concepts.tsv" \
     --gene-gate "$tmp/criteria/gate.tsv" \
     --exon-af "$tmp/criteria/exon_af.tsv.gz" \
@@ -174,6 +174,18 @@ nf --action sv_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
     --gvcf_table "$tmp/cohort/Made_Up_gVCF_Table.tsv" \
     --workflow_name SV_Missing --judge_memory '1 GB'
 python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-reference-fill "$tmp/out"
+# the same with PS2 and PM6 read from the filled genotypes
+nf --action sv_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
+    --sv_vcf "$tmp/cohort/Made_Up_SV_Missing.vcf" \
+    --nirvana_json "$tmp/cohort/Made_Up_SV_Missing.json.gz" \
+    --annotation "$tmp/cohort/Made_Up.gtf" \
+    --population_table "$tmp/cohort/Made_Up_Population.tsv" \
+    --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
+    --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --gvcf_table "$tmp/cohort/Made_Up_gVCF_Table.tsv" \
+    --de_novo_genotypes filled \
+    --workflow_name SV_Missing --judge_memory '1 GB'
+python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-reference-fill "$tmp/out" filled
 nf --action sv_workflow --filter_a_source annotation \
     --ped "$tmp/cohort/Made_Up_Cohort.ped" --sv_vcf "$tmp/cohort/Made_Up_SV.vcf" \
     --annotation "$tmp/cohort/Made_Up.gtf" \
@@ -329,7 +341,7 @@ gzip -dc "$tmp/cohort/Made_Up_TR_Cohort.vcf.gz" > "$tmp/cohort/Made_Up_TR_Once.v
 { cat "$tmp/cohort/Made_Up_TR_Once.vcf"
   grep -m 1 -v '^#' "$tmp/cohort/Made_Up_TR_Once.vcf"
 } > "$tmp/cohort/Made_Up_TR_Twice.vcf"
-if variant_judge tr-class --vcf "$tmp/cohort/Made_Up_TR_Twice.vcf" \
+if privasv tr-class --vcf "$tmp/cohort/Made_Up_TR_Twice.vcf" \
     --ped "$tmp/cohort/Made_Up_Cohort.ped" \
     --strchive "$tmp/out/STRchive_Loci.tsv" --out "$tmp/cohort/twice_class.tsv" \
     --out-loci "$tmp/cohort/twice_loci.tsv" \

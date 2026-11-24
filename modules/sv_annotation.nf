@@ -70,6 +70,7 @@ process PRIVA_CACHE_ANNOTATION {
     path gene_gate
     path exon_af
     path repeats
+    path pm1_regions
 
     output:
     tuple val(stem), path("${stem}_Domain_Lookup.tsv"), emit: domains
@@ -79,6 +80,7 @@ process PRIVA_CACHE_ANNOTATION {
     path "${stem}_*_Counts.tsv", emit: counts
 
     script:
+    def pm1 = pm1_regions ? "--pm1-regions \"${pm1_regions}\"" : ''
     """
     tissue_args=()
     for f in tissues/*.bw; do
@@ -86,24 +88,24 @@ process PRIVA_CACHE_ANNOTATION {
             tissue_args+=(--pext-tissue "\$f")
         fi
     done
-    variant_judge nirvana-query --json "${nirvana_json}" \\
+    privasv nirvana-query --json "${nirvana_json}" \\
         --index "${nirvana_index}" --ids "${ids}" \\
         --per variants.transcripts \\
         --where ".source=${params.transcript_source}" \\
-        --fields "\$(variant_judge nirvana-fields --for concepts)" \\
+        --fields "\$(privasv nirvana-fields --for concepts)" \\
         --out nirvana_transcripts.tsv.gz \\
         --counts "${stem}_Concepts_Reader_Counts.tsv"
-    variant_judge domain-lookup --nmd-table "${nmd_table}" \\
+    privasv domain-lookup --nmd-table "${nmd_table}" \\
         --spans "${domain_spans}" --intolerant "${intolerant_list}" \\
         --judgement "${domain_judgement}" \\
         --out "${stem}_Domain_Lookup.tsv" \\
         --counts "${stem}_Domain_Lookup_Counts.tsv"
-    variant_judge expression-lookup --nmd-table "${nmd_table}" \\
+    privasv expression-lookup --nmd-table "${nmd_table}" \\
         --annotation "${annotation}" --pext-mean "${pext_mean}" \\
         --out "${stem}_Expression_Lookup.tsv" \\
         --counts "${stem}_Expression_Lookup_Counts.tsv" \\
         \${tissue_args[@]+"\${tissue_args[@]}"}
-    variant_judge join-concepts --nmd-table "${nmd_table}" \\
+    privasv join-concepts --nmd-table "${nmd_table}" \\
         --nirvana-transcripts nirvana_transcripts.tsv.gz \\
         --biotypes "${params.biotypes}" \\
         --outside-consequences "${params.outside_consequences}" \\
@@ -111,9 +113,9 @@ process PRIVA_CACHE_ANNOTATION {
         --expression-lookup "${stem}_Expression_Lookup.tsv" \\
         --out "${stem}_Concepts.tsv" \\
         --counts "${stem}_Concepts_Counts.tsv"
-    variant_judge acmg-criteria --concepts "${stem}_Concepts.tsv" \\
+    privasv acmg-criteria --concepts "${stem}_Concepts.tsv" \\
         --gene-gate "${gene_gate}" --exon-af "${exon_af}" \\
-        --repeats "${repeats}" \\
+        --repeats "${repeats}" ${pm1} \\
         --out "${stem}_ACMG_Criteria.tsv" \\
         --counts "${stem}_ACMG_Criteria_Counts.tsv"
     """
@@ -140,7 +142,7 @@ process KEPT_RECORDS_VCF {
 
     script:
     """
-    variant_judge keep-records --vcf "${vcf}" --keep-ids "${ids}" \\
+    privasv keep-records --vcf "${vcf}" --keep-ids "${ids}" \\
         --out "${stem}_Kept.vcf.gz"
     """
 }
@@ -158,7 +160,7 @@ process BREAKPOINT_DEPTH {
 
     script:
     """
-    variant_judge breakpoint-depth --vcf "${kept_vcf}" --gvcf "${gvcf}" \\
+    privasv breakpoint-depth --vcf "${kept_vcf}" --gvcf "${gvcf}" \\
         --person "${person}" \\
         --out "${stem}_${person}_Breakpoint_Depth.tsv.gz"
     """
@@ -181,11 +183,12 @@ process REFERENCE_FILL {
 
     script:
     def pass = params.reference_need_pass ? '--need-pass' : ''
+    def block = params.reference_block_only ? '--block-only' : ''
     """
-    variant_judge reference-fill --vcf "${kept_vcf}" \\
+    privasv reference-fill --vcf "${kept_vcf}" \\
         --cohort-vcf "${cohort_vcf}" --depth depth/* \\
         --min-depth ${params.reference_min_depth} \\
-        --min-gq ${params.reference_min_gq} ${pass} \\
+        --min-gq ${params.reference_min_gq} ${pass} ${block} \\
         --window ${params.reference_window} \\
         --out "${stem}_Kept_Filled.vcf.gz" \\
         --out-table "${stem}_Reference_Fill.tsv" \\
@@ -210,7 +213,7 @@ process FAMILY_EVIDENCE_FILLED {
 
     script:
     """
-    variant_judge family --vcf "${vcf}" --ped "${ped}" --kind sv \\
+    privasv family --vcf "${vcf}" --ped "${ped}" --kind sv \\
         --out-evidence "${stem}_Filled_Family_Evidence.tsv" \\
         --out-cohort cohort.tsv --out-ids ids.txt \\
         --counts "${stem}_Filled_Family_Counts.tsv"
@@ -235,11 +238,11 @@ process CLINVAR_CRITERIA {
 
     script:
     """
-    variant_judge nirvana-query --json "${nirvana_json}" \\
+    privasv nirvana-query --json "${nirvana_json}" \\
         --index "${nirvana_index}" --ids "${ids}" \\
-        --fields "\$(variant_judge nirvana-fields --for clinvar)" \\
+        --fields "\$(privasv nirvana-fields --for clinvar)" \\
         --out nirvana_clinvar.tsv.gz
-    variant_judge clinvar-criteria --nirvana-clinvar nirvana_clinvar.tsv.gz \\
+    privasv clinvar-criteria --nirvana-clinvar nirvana_clinvar.tsv.gz \\
         --min-mutual-overlap ${params.clinvar_min_mutual_overlap} \\
         --out "${stem}_ClinVar_Criteria.tsv" \\
         --counts "${stem}_ClinVar_Criteria_Counts.tsv"
@@ -248,6 +251,89 @@ process CLINVAR_CRITERIA {
 
 // The genes section of a Nirvana JSON as a small table: gnomAD
 // constraint and ClinGen haploinsufficiency per gene, for the ranking.
+// ---- PriVA's control counts, PP1 and phase (24 November 2026) ----
+// The cohort's own unaffected people as controls (PriVA's fallback when no
+// control VCF is given): allele counts per kept record, from the VCF with
+// the filled reference genotypes when there is one.
+process COHORT_CONTROLS {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(vcf), path(ids)
+    path ped
+
+    output:
+    tuple val(stem), path("${stem}_Cohort_Controls.tsv"), emit: table
+    path "${stem}_Cohort_Controls_Counts.tsv", emit: counts
+
+    script:
+    def keep = ids ? "--keep-ids \"${ids}\"" : ''
+    """
+    privasv cohort-controls --vcf "${vcf}" --ped "${ped}" ${keep} \\
+        --out "${stem}_Cohort_Controls.tsv" \\
+        --counts "${stem}_Cohort_Controls_Counts.tsv"
+    """
+}
+
+// PriVA's co-segregation counts over a multi-family VCF (--pp1_vcf with
+// --pp1_ped); the task exists only when both are given.
+process PP1_SEGREGATION {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    tuple val(stem), path(ids)
+    path pp1_vcf
+    path pp1_ped
+
+    output:
+    tuple val(stem), path("${stem}_PP1_Segregation.tsv"), emit: table
+    path "${stem}_PP1_Segregation_Counts.tsv", emit: counts
+
+    script:
+    """
+    privasv pp1-segregation --vcf "${pp1_vcf}" --ped "${pp1_ped}" \\
+        --keep-ids "${ids}" \\
+        --out "${stem}_PP1_Segregation.tsv" \\
+        --counts "${stem}_PP1_Segregation_Counts.tsv"
+    """
+}
+
+// Cis or trans with a pathogenic variant of the same gene, for BP2 and PM3:
+// the classed SV records of all cohort files against each other and, with
+// --small_variant_tables, against the pathogenic small variants of the
+// same people (PriVA's family tables).
+process SV_PHASE {
+    publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
+
+    input:
+    path class_tables, stageAs: 'class/*'
+    path vcfs, stageAs: 'vcf/*'
+    path ped
+    path small_variants, stageAs: 'small/*'
+    val name
+
+    output:
+    path "${name}_SV_Phase.tsv", emit: table
+    path "${name}_SV_Phase_Counts.tsv", emit: counts
+
+    script:
+    def small = small_variants
+        ? "--small-variants small/* --small-variant-gene-column \"${params.small_variant_gene_column}\"" : ''
+    """
+    privasv sv-phase --class class/* --vcf vcf/* --ped "${ped}" ${small} \\
+        --out "${name}_SV_Phase.tsv" \\
+        --counts "${name}_SV_Phase_Counts.tsv"
+    """
+}
+
 process GENE_VALUES {
     tag "${stem}"
     memory params.judge_memory
@@ -261,9 +347,9 @@ process GENE_VALUES {
 
     script:
     """
-    variant_judge nirvana-query --json "${nirvana_json}" \\
+    privasv nirvana-query --json "${nirvana_json}" \\
         --index "${nirvana_index}" --section genes \\
-        --fields "\$(variant_judge nirvana-fields --for genes)" \\
+        --fields "\$(privasv nirvana-fields --for genes)" \\
         --out "${stem}_Gene_Values.tsv"
     """
 }
@@ -284,6 +370,7 @@ process SV_RANK {
     path phenotype_genes, stageAs: 'phenotype_genes'
     path dispensable_genes
     path relevant_genes
+    path control_tables, stageAs: 'controls/*'
     val name
 
     output:
@@ -296,9 +383,11 @@ process SV_RANK {
     def ph = phenotype_genes ? '--phenotype-genes-dir phenotype_genes' : ''
     def dis = dispensable_genes ? "--dispensable-genes \"${dispensable_genes}\"" : ''
     def rel = relevant_genes ? "--relevant-genes \"${relevant_genes}\"" : ''
+    def con = control_tables ? '--controls controls/*' : ''
     """
-    variant_judge sv-rank --class class/* --frequency frequency/* \\
-        --genes genes/* ${inh} ${ph} ${dis} ${rel} --top ${params.rank_top} \\
+    privasv sv-rank --class class/* --frequency frequency/* \\
+        --genes genes/* ${inh} ${ph} ${dis} ${rel} ${con} \\
+        --top ${params.rank_top} \\
         --out "${name}_SV_Ranked.tsv" \\
         --out-candidates "${name}_SV_Candidates.tsv" \\
         --counts "${name}_SV_Rank_Counts.tsv"

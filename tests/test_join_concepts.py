@@ -11,8 +11,8 @@ import sys
 import tempfile
 import unittest
 
-# the Rust program of the steps (variant_judge on PATH, or its path)
-JUDGE = os.environ.get("VARIANT_JUDGE", "variant_judge")
+# the Rust program of the steps (privasv on PATH, or its path)
+JUDGE = os.environ.get("VARIANT_JUDGE", "privasv")
 NMD_HEADER = [
     "record", "variant_id", "chrom", "pos", "end", "notation",
     "variant_class", "precision", "breakpoint_window_reaches_exon",

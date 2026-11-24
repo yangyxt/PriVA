@@ -12,10 +12,14 @@ include { REFERENCE_FILL } from './modules/sv_annotation'
 include { FAMILY_EVIDENCE_FILLED } from './modules/sv_annotation'
 include { CLINVAR_CRITERIA } from './modules/sv_annotation'
 include { GENE_VALUES } from './modules/sv_annotation'
+include { COHORT_CONTROLS } from './modules/sv_annotation'
+include { PP1_SEGREGATION } from './modules/sv_annotation'
+include { SV_PHASE } from './modules/sv_annotation'
 include { SV_RANK } from './modules/sv_annotation'
 include { FETCH_ENSEMBL_CORE_TABLES } from './modules/domain_spans'
 include { BUILD_DOMAIN_SPANS } from './modules/domain_spans'
 include { EXPORT_PRIVA_INTOLERANT_LIST } from './modules/domain_lookup'
+include { EXPORT_PRIVA_PM1_REGIONS } from './modules/domain_lookup'
 include { JUDGE_DOMAIN_FUNCTION } from './modules/domain_lookup'
 include { DOMAIN_LOOKUP } from './modules/domain_lookup'
 include { EXPRESSION_LOOKUP } from './modules/expression_lookup'
@@ -42,6 +46,7 @@ include { SITES_VCF as ANNOTSV_SITES } from './modules/cohort_steps'
 include { POPULATION_FILTER } from './modules/cohort_steps'
 include { FREQUENCY_FILTER } from './modules/cohort_steps'
 include { SV_CLASSIFY } from './modules/cohort_steps'
+include { SV_CLASSIFY as SV_CLASSIFY_BEFORE_PHASE } from './modules/cohort_steps'
 include { CNV_CLASSIFY } from './modules/cohort_steps'
 include { TR_CLASSIFY } from './modules/cohort_steps'
 include { WORKFLOW_REPORT } from './modules/cohort_steps'
@@ -76,6 +81,22 @@ def cache(name, in_bundle) {
         error "--${name} or --cache_bundle is required for --action ${params.action}"
     }
     return "${params.cache_bundle}/${in_bundle}"
+}
+
+// PriVA's PM1 regions for the criteria task: --pm1_regions, or the
+// bundle's table when it is there; without either PM1 uses the functional
+// domains only.
+def pm1Regions() {
+    if( params.pm1_regions ) {
+        return file(params.pm1_regions, checkIfExists: true)
+    }
+    if( params.cache_bundle ) {
+        def f = file("${params.cache_bundle}/PriVA_PM1_Regions.tsv.gz")
+        if( f.exists() ) {
+            return f
+        }
+    }
+    return []
 }
 
 // The people and their gVCFs of --gvcf_table (columns sample, gvcf; a file
@@ -137,6 +158,10 @@ workflow {
     else if( params.action == 'export_intolerant_list' ) {
         EXPORT_PRIVA_INTOLERANT_LIST(
             file(need('intolerant_cache'), checkIfExists: true))
+    }
+    else if( params.action == 'export_pm1_regions' ) {
+        EXPORT_PRIVA_PM1_REGIONS(
+            file(need('pm1_cache'), checkIfExists: true))
     }
     else if( params.action == 'judge_domain_function' ) {
         JUDGE_DOMAIN_FUNCTION(
@@ -286,7 +311,11 @@ workflow {
         // and, since 24 November: before the class, reference genotypes
         // for the kept records from each person's gVCF depth at the
         // breakpoints (--gvcf_table) and the ClinVar criteria from the
-        // JSON; after it, PriVA's ranking per family and the candidates
+        // JSON; after it, PriVA's ranking per family and the candidates.
+        // Second set of 24 November: the cohort's unaffected people as
+        // controls (BS2 and the ranking), PM1 in the criteria task, PP1
+        // when --pp1_vcf and --pp1_ped are given, and BP2 and PM3 from
+        // the phase task; the class task runs before and after the phase
         vcfs = channel.fromPath(need('sv_vcf'), checkIfExists: true)
             .map { x -> tuple(x.name.replaceAll(/\.vcf(\.gz)?$/, ''), x) }
         ped = file(need('ped'), checkIfExists: true)
@@ -386,9 +415,35 @@ workflow {
             filled = FAMILY_EVIDENCE_FILLED(fill.vcf, ped)
             evidence = filled.evidence
             counts = counts.mix(fill.counts, filled.counts)
+            genotypes = fill.vcf.map { s, v -> tuple(s, v, []) }
         }
         else {
             evidence = fb.evidence
+            genotypes = vcfs.join(freq.ids)
+        }
+        // PS2 and PM6 read the parents as the caller reported them unless
+        // --de_novo_genotypes filled: a filled-in 0/0 of a parent is not a
+        // genotype call (whole cohort run of 24 November: 14,399 "de novo"
+        // rows from filled genotypes)
+        if( !(params.de_novo_genotypes in ['as_called', 'filled']) ) {
+            error "--de_novo_genotypes must be as_called or filled"
+        }
+        calledEvidence = (params.gvcf_table
+                && params.de_novo_genotypes == 'as_called')
+            ? fb.evidence : freq.ids.map { s, _i -> tuple(s, []) }
+        // the cohort's unaffected people as controls
+        con = COHORT_CONTROLS(genotypes, ped)
+        counts = counts.mix(con.counts)
+        // PP1: only with both files
+        if( params.pp1_vcf || params.pp1_ped ) {
+            seg = PP1_SEGREGATION(freq.ids,
+                file(need('pp1_vcf'), checkIfExists: true),
+                file(need('pp1_ped'), checkIfExists: true))
+            pp1 = seg.table
+            counts = counts.mix(seg.counts)
+        }
+        else {
+            pp1 = freq.ids.map { s, _i -> tuple(s, []) }
         }
         // ClinVar criteria from the JSON's ClinVar entries
         if( params.filter_a_source == 'nirvana' ) {
@@ -410,6 +465,10 @@ workflow {
                 'hpo_condition_mechanism_cache.json.gz'),
                 checkIfExists: true)).table : []
         classInput = evidence.join(freq.table).join(freq.ids).join(clinvar)
+            .join(con.table).join(pp1).join(calledEvidence)
+        small = params.small_variant_tables
+            ? channel.fromPath(params.small_variant_tables,
+                checkIfExists: true).collect() : []
         classed = false
         if( params.nmd_repo ) {
             if( params.filter_a_source != 'nirvana' ) {
@@ -440,18 +499,27 @@ workflow {
                 file(cache('exon_af', 'PriVA_ClinVar_Exon_AF.tsv.gz'),
                     checkIfExists: true),
                 file(cache('repeats', 'ucsc.hg38.fasta.repeat.bed.gz'),
-                    checkIfExists: true))
-            cls = SV_CLASSIFY(classInput,
-                ann.criteria.map { _s, f -> f }.collect(), inh, bp5)
-            counts = counts.mix(nmd.counts, ann.counts.flatten(), cls.counts)
+                    checkIfExists: true),
+                pm1Regions())
+            criteria = ann.criteria.map { _s, f -> f }.collect()
+            counts = counts.mix(nmd.counts, ann.counts.flatten())
             classed = true
         }
         else if( params.criteria_table ) {
             criteria = channel.fromPath(params.criteria_table,
                 checkIfExists: true).collect()
-            cls = SV_CLASSIFY(classInput, criteria, inh, bp5)
-            counts = counts.mix(cls.counts)
             classed = true
+        }
+        if( classed ) {
+            // the class without the phase, the phase of all files
+            // together, then the class again with BP2 and PM3
+            draft = SV_CLASSIFY_BEFORE_PHASE(classInput, criteria, inh, bp5,
+                [], 'Before_Phase')
+            ph = SV_PHASE(draft.table.map { _s, f -> f }.collect(),
+                genotypes.map { _s, v, _i -> v }.collect(), ped, small,
+                params.workflow_name ?: 'SV')
+            cls = SV_CLASSIFY(classInput, criteria, inh, bp5, ph.table, '')
+            counts = counts.mix(ph.counts, cls.counts)
         }
         // PriVA's ranking per family over all files, and the candidates
         if( classed && params.filter_a_source == 'nirvana' ) {
@@ -468,6 +536,7 @@ workflow {
                     : [],
                 params.relevant_genes
                     ? file(params.relevant_genes, checkIfExists: true) : [],
+                con.table.map { _s, f -> f }.collect(),
                 params.workflow_name ?: 'SV')
             counts = counts.mix(rk.counts)
         }
@@ -571,9 +640,10 @@ workflow {
         inh = params.gene_inheritance_cache
             ? GENE_INHERITANCE_TABLE(file(params.gene_inheritance_cache,
                 checkIfExists: true)).table : []
-        SV_CLASSIFY(rows.map { s, e, f, i -> tuple(s, e, f, i, []) },
+        SV_CLASSIFY(rows.map { s, e, f, i ->
+                tuple(s, e, f, i, [], [], [], []) },
             channel.fromPath(need('criteria_table'),
-                checkIfExists: true).collect(), inh, [])
+                checkIfExists: true).collect(), inh, [], [], '')
     }
     else if( params.action == 'stix_index' ) {
         // STIX index of public 1000 Genomes high-coverage samples

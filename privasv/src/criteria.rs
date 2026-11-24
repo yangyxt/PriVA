@@ -23,6 +23,22 @@
 //! Strength values as in PriVA: 4 PVS1, 3 PVS1_Strong, 2 PVS1_Moderate,
 //! 1 PVS1_Supporting, 0 not met. PM4 is 2 or 0, BP3 is 1 or 0.
 //!
+//! PM1 (user, 24 November 2026, on PriVA's pm1_criteria in
+//! acmg_pm1_pp2_bp1_missense.rs): moderate (2) when
+//!   - the record is a deletion, an insertion, a substitution, a deletion
+//!     with insertion, or an inversion (nmd_projector's variant_class);
+//!   - it changes the protein (a truncation, or an in-frame change);
+//!   - the changed stretch of the protein hits a functional domain (the
+//!     domain lookup's functional_domain_hit, PriVA's loc_intol_domain) or
+//!     a PM1 region of PriVA's cache (--pm1-regions: an HCSeeker hotspot
+//!     or a missense-constrained region of gnomAD);
+//!   - and PVS1 is not met at any strength. The usual reason is a gene
+//!     without loss-of-function history (gene gate closed); pm1_reason
+//!     names the reason. PriVA's own PM1 serves missense and small in-frame
+//!     variants and only asks for PVS1 below moderate.
+//! Without --pm1-regions only the domain route is used. A row PVS1 could
+//! not be assessed for gets no PM1 value either.
+//!
 //! With --annotsv (the table of annotsv-collect), AnnotSV's ClinGen/ACMG
 //! copy-number scoring is added to every row of the record (user, 2026-11-16:
 //! "Yes, reuse it"), beside PriVA's criteria, not mixed into them, and so are
@@ -49,6 +65,9 @@ pub struct Args {
     /// annotsv-collect table
     #[arg(long)]
     pub annotsv: Option<String>,
+    /// PM1 regions of priva-pm1-regions: transcript_id, source, aa_start, aa_end
+    #[arg(long)]
+    pub pm1_regions: Option<String>,
     #[arg(long)]
     pub out: String,
     #[arg(long)]
@@ -59,12 +78,13 @@ pub struct Args {
 const EXON_PATHO_AF_THRESHOLD: f64 = 0.01;
 const TEN_PERCENT: f64 = 0.1;
 const LARGE_BASES: i64 = 50;
-const OUT_COLUMNS: [&str; 18] = ["record", "variant_id", "transcript_id", "gene_name", "effect_class",
+const OUT_COLUMNS: [&str; 20] = ["record", "variant_id", "transcript_id", "gene_name", "effect_class",
     "lof_mechanism", "gate_sources", "functional_domain_hit", "priva_truncate_fraction", "exon_rare_pathogenic",
-    "large_change", "in_repeat_region", "pvs1", "pvs1_label", "pvs1_reason", "pm4", "bp3", "criteria_basis"];
+    "large_change", "in_repeat_region", "pvs1", "pvs1_label", "pvs1_reason", "pm4", "bp3", "criteria_basis", "pm1",
+    "pm1_reason"];
 const ANNOTSV_COLUMNS: [&str; 4] =
     ["annotsv_acmg_class", "annotsv_ranking_score", "annotsv_ranking_criteria", "annotsv_2a_basis"];
-const NEEDED: [&str; 20] = ["record", "variant_id", "chrom", "pos", "end", "transcript_id", "gene_name", "decay",
+const NEEDED: [&str; 21] = ["record", "variant_id", "variant_class", "chrom", "pos", "end", "transcript_id", "gene_name", "decay",
     "frame", "stop_status", "start_codon", "ref_protein_length", "alt_protein_length", "protein_position",
     "exons_affected", "ref_exon_count", "stop_exon", "functional_domain_hit", "domains_hit", "note"];
 const NO_CHANGE_NOTES: [&str; 6] = ["no exon or canonical splice-site change", "duplication inside an intron",
@@ -342,6 +362,86 @@ fn in_frame(r: &Row, tx: &str, deletion: bool, gate: Option<bool>, exon_af: &Exo
     v
 }
 
+/// PriVA's PM1 regions per transcript: (source, first residue, last residue).
+#[derive(Default)]
+struct Pm1Regions(HashMap<String, Vec<(String, i64, i64)>>);
+
+impl Pm1Regions {
+    fn load(path: &str, wanted: &HashSet<String>) -> Res<Pm1Regions> {
+        let mut all = Pm1Regions::default();
+        let mut t = Table::open(path, &["transcript_id", "source", "aa_start", "aa_end"])?;
+        let c = t.cols(&["transcript_id", "source", "aa_start", "aa_end"]);
+        while let Some(f) = t.next()? {
+            let tx = bare(&f[c[0]]).to_string();
+            if !wanted.contains(&tx) {
+                continue;
+            }
+            let number = |s: &str| int(s).ok_or(format!("{}: '{}' is not a residue number", path, s));
+            all.0.entry(tx).or_default().push((f[c[1]].clone(), number(&f[c[2]])?, number(&f[c[3]])?));
+        }
+        Ok(all)
+    }
+    /// The sources whose regions the stretch first..=last touches.
+    fn hit(&self, tx: &str, first: i64, last: i64) -> Vec<&str> {
+        let mut found: Vec<&str> = Vec::new();
+        for (source, a, b) in self.0.get(tx).into_iter().flatten() {
+            if *a <= last && first <= *b && !found.contains(&source.as_str()) {
+                found.push(source);
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+}
+
+/// The stretch of the reference protein a row changes: first and last
+/// residue. A truncation changes everything from its position on.
+fn changed_stretch(position: &str, truncation: bool) -> Option<(i64, i64)> {
+    let (first, last, length) = exon_range(position)?;
+    let end = if truncation { length.max(first) } else { last };
+    Some((first as i64, end as i64))
+}
+
+const PM1_VARIANT_CLASSES: [&str; 5] = ["deletion", "insertion", "substitution", "deletion_insertion", "inversion"];
+const PM1_EFFECT_CLASSES: [&str; 5] =
+    ["truncation", "in_frame_deletion", "in_frame_insertion", "in_frame_same_length", "stop_lost"];
+
+/// PM1 of one row: the strength (None: not assessed) and the reason.
+fn pm1(variant_class: &str, class: &str, pvs1: Option<i64>, gate: Option<bool>, domain_hit: &str, hotspots: &[&str],
+    regions_given: bool) -> (Option<i64>, String) {
+    let Some(pvs1) = pvs1 else { return (None, "PVS1 not assessed".into()) };
+    if !PM1_VARIANT_CLASSES.contains(&variant_class) {
+        return (Some(0), "SV type not eligible".into());
+    }
+    if !PM1_EFFECT_CLASSES.contains(&class) {
+        return (Some(0), "no protein change".into());
+    }
+    if pvs1 > 0 {
+        return (Some(0), "PVS1 met".into());
+    }
+    let mut hits: Vec<String> = Vec::new();
+    if domain_hit == "yes" {
+        hits.push("functional domain".into());
+    }
+    for source in hotspots {
+        hits.push(match *source { "hcseeker" => "mutational hotspot".into(), "rmc" => "missense-constrained region".into(),
+            other => other.to_string() });
+    }
+    let why = match gate { Some(false) => "gene without loss-of-function history", Some(true) => "PVS1 not met in a gene with \
+        loss-of-function history", None => "transcript not in the gene gate table" };
+    if hits.is_empty() {
+        let mut reason = "no functional domain or PM1 region changed".to_string();
+        if !matches!(domain_hit, "yes" | "no") {
+            reason.push_str("; domain lookup not assessed");
+        }
+        if !regions_given {
+            reason.push_str("; no PM1 region table given");
+        }
+        return (Some(0), reason);
+    }
+    (Some(2), format!("{} changed; {}", hits.join(" and "), why))
+}
+
 fn judge(r: &Row, class: &str, tx: &str, gate: Option<bool>, exon_af: &ExonAf, repeats: &Regions) -> Verdict {
     match class {
         "not_assessed" => not_assessed("nmd_projector did not assess the row"),
@@ -390,6 +490,7 @@ pub fn run(a: Args) -> Res<()> {
         }
     }
     let exon_af = ExonAf::load(&a.exon_af, &wanted)?;
+    let pm1_regions = match &a.pm1_regions { Some(p) => Pm1Regions::load(p, &wanted)?, None => Pm1Regions::default() };
     let repeats = Regions::load(&a.repeats, &chroms)?;
 
     let mut counts = Tally::default();
@@ -408,11 +509,19 @@ pub fn run(a: Args) -> Res<()> {
         let number = |pick: fn((i64, i64, i64)) -> i64| v.strengths.map_or(EMPTY.to_string(), |s| pick(s).to_string());
         let (pvs1, pm4, bp3) = (number(|s| s.0), number(|s| s.1), number(|s| s.2));
         let name = v.strengths.map_or("not_assessed", |s| label(s.0));
+        let truncating = class == "truncation";
+        let hotspots = match changed_stretch(r.get("protein_position"), truncating) {
+            Some((first, last)) => pm1_regions.hit(tx, first, last),
+            None => Vec::new(),
+        };
+        let (pm1_value, pm1_reason) = pm1(r.get("variant_class"), class, v.strengths.map(|s| s.0), gene.map(|g| g.0),
+            r.get("functional_domain_hit"), &hotspots, a.pm1_regions.is_some());
+        let pm1_text = pm1_value.map_or(EMPTY.to_string(), |x| x.to_string());
         let mut row: Vec<&str> = vec![or_empty(r.get("record")), or_empty(r.get("variant_id")),
             or_empty(r.get("transcript_id")), or_empty(r.get("gene_name")), class,
             gene.map_or(EMPTY, |g| yes_no(g.0)), gene.map_or(EMPTY, |g| g.1.as_str()),
             or_empty(r.get("functional_domain_hit")), &fraction, answer(v.exon_rare), answer(v.large),
-            answer(v.in_repeat), &pvs1, name, or_empty(&v.reason), &pm4, &bp3, v.basis];
+            answer(v.in_repeat), &pvs1, name, or_empty(&v.reason), &pm4, &bp3, v.basis, &pm1_text, &pm1_reason];
         if a.annotsv.is_some() {
             let values = annotsv.get(or_empty(r.get("variant_id")));
             counts.add(if values.is_some() { "annotsv_scored_rows" } else { "annotsv_rows_without_score" }, 1);
@@ -431,10 +540,17 @@ pub fn run(a: Args) -> Res<()> {
                 counts.add("bp3_met", 1);
             }
         }
+        if pm1_value == Some(2) {
+            counts.add("pm1_met", 1);
+            counts.add(format!("pm1_met:{}", if gene.map(|g| g.0) == Some(false) { "gene_without_lof_history" } else {
+                "pvs1_not_met_in_a_gene_with_lof_history" }), 1);
+        }
     }
     w.flush().map_err(|e| e.to_string())?;
     let mut items = counts.rows();
     items.push(item("transcripts_in_gate_table", gate.len()));
+    items.push(item("pm1_region_table_given", yes_no(a.pm1_regions.is_some())));
+    items.push(item("transcripts_with_a_pm1_region", pm1_regions.0.len()));
     write_items(&a.counts, &items)
 }
 
@@ -476,6 +592,29 @@ mod tests {
         assert!(!e.downstream_rare("T", 3, 2));
         assert_eq!(e.by_exon_text("T", "2/3"), 0.02);
         assert_eq!(e.by_exon_text("T", "2-3/3"), 0.0);
+    }
+
+    #[test]
+    fn pm1_for_sv_records() {
+        let mut regions = Pm1Regions::default();
+        regions.0.insert("T".into(), vec![("hcseeker".into(), 100, 110), ("rmc".into(), 300, 400)]);
+        assert_eq!(regions.hit("T", 105, 500), ["hcseeker", "rmc"]);
+        assert_eq!(regions.hit("T", 111, 299), Vec::<&str>::new());
+        assert_eq!(regions.hit("other", 1, 999), Vec::<&str>::new());
+        assert_eq!(changed_stretch("27/403", true), Some((27, 403)));
+        assert_eq!(changed_stretch("55-70/403", false), Some((55, 70)));
+        assert_eq!(changed_stretch("55/403", false), Some((55, 55)));
+        // a deletion that truncates the protein in a gene without loss-of-function history, domain lost
+        let (v, why) = pm1("deletion", "truncation", Some(0), Some(false), "yes", &[], false);
+        assert_eq!((v, why.as_str()), (Some(2), "functional domain changed; gene without loss-of-function history"));
+        // a hotspot alone is enough; PVS1 at any strength blocks; a duplication is not eligible
+        assert_eq!(pm1("inversion", "in_frame_same_length", Some(0), Some(true), "no", &["hcseeker"], true).0, Some(2));
+        assert_eq!(pm1("deletion", "truncation", Some(1), Some(true), "yes", &["rmc"], true).0, Some(0));
+        assert_eq!(pm1("tandem_duplication", "truncation", Some(0), Some(false), "yes", &[], true).0, Some(0));
+        assert_eq!(pm1("deletion", "no_protein_change", Some(0), Some(false), "yes", &[], true).0, Some(0));
+        assert_eq!(pm1("deletion", "in_frame_deletion", Some(0), Some(false), "no", &[], true).0, Some(0));
+        // PVS1 not assessed: PM1 not assessed
+        assert_eq!(pm1("deletion", "start_codon_lost", None, Some(false), "yes", &[], true).0, None);
     }
 
     #[test]

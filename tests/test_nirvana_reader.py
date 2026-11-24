@@ -15,8 +15,8 @@ import sys
 import tempfile
 import unittest
 
-# the Rust program of the steps (variant_judge on PATH, or its path)
-JUDGE = os.environ.get("VARIANT_JUDGE", "variant_judge")
+# the Rust program of the steps (privasv on PATH, or its path)
+JUDGE = os.environ.get("VARIANT_JUDGE", "privasv")
 HEADER = {
     "annotator": "Illumina Connected Annotations 3.25.1",
     "creationTime": "2026-01-01 00:00:00", "genomeAssembly": "GRCh38",

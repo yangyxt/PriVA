@@ -254,9 +254,87 @@ pub fn clinvar_transcripts(a: TranscriptArgs) -> Res<()> {
     Ok(())
 }
 
+#[derive(ClapArgs)]
+pub struct Pm1Args {
+    /// Lines of "priva cache-export pm1_regions_pkl" ('-': standard input)
+    #[arg(long)]
+    pub lines: String,
+    /// Region table to write (.tsv.gz)
+    #[arg(long)]
+    pub out: String,
+}
+
+/// PriVA's PM1 regions as a table: transcript_id (without version), source
+/// (hcseeker: a mutational hotspot of HCSeeker; rmc: a missense-constrained
+/// region of gnomAD, as PriVA's builder kept it), aa_start, aa_end. The
+/// cache lists single residues; neighbouring residues are joined into runs.
+/// The intolerant domains of the same cache are not written: the domain
+/// lookup has them from all_intolerant_domains.
+pub fn pm1_regions(a: Pm1Args) -> Res<()> {
+    let mut runs: BTreeSet<(String, &'static str, i64, i64)> = BTreeSet::new();
+    read(&a.lines, |key, value| {
+        let source = match key.text() {
+            Some("hcseeker_hotspots") => "hcseeker",
+            Some("rmc_constrained") => "rmc",
+            _ => return Ok(()),
+        };
+        for (transcript, residues) in value.pairs().ok_or("expected a dict of transcripts")? {
+            let transcript = transcript.text().ok_or("a transcript that is not text")?;
+            let transcript = transcript.split('.').next().unwrap_or(transcript);
+            let mut all: Vec<i64> = residues.items().ok_or("expected a set of residues")?.iter()
+                .map(|r| match r { Py::Int(n) => Ok(*n), other => Err(format!("unexpected residue: {:?}", other)) })
+                .collect::<Res<Vec<_>>>()?;
+            all.sort_unstable();
+            all.dedup();
+            let mut start = None;
+            let mut last = 0;
+            for r in all {
+                match start {
+                    Some(_) if r == last + 1 => {}
+                    Some(s) => {
+                        runs.insert((transcript.to_string(), source, s, last));
+                        start = Some(r);
+                    }
+                    None => start = Some(r),
+                }
+                last = r;
+            }
+            if let Some(s) = start {
+                runs.insert((transcript.to_string(), source, s, last));
+            }
+        }
+        Ok(())
+    })?;
+    let mut w = create_gz(&a.out)?;
+    writeln!(w, "transcript_id\tsource\taa_start\taa_end").map_err(|e| e.to_string())?;
+    for (t, s, a, b) in &runs {
+        writeln!(w, "{}\t{}\t{}\t{}", t, s, a, b).map_err(|e| e.to_string())?;
+    }
+    finish_gz(w)?;
+    eprintln!("PM1 regions written: {}", runs.len());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pm1_regions_as_runs() {
+        let dir = std::env::temp_dir().join(format!("privasv_pm1_regions_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let set = |v: &[i64]| format!("[\"set\",[{}]]", v.iter().map(|n| format!("[\"int\",\"{}\"]", n)).collect::<Vec<_>>().join(","));
+        std::fs::write(f("lines"), format!(
+            "[[\"str\",\"das_intolerant_domains\"],[\"set\",[[\"str\",\"G:Pfam:PF1\"]]]]\n\
+             [[\"str\",\"hcseeker_hotspots\"],[\"dict\",[[[\"str\",\"ENST1.3\"],{}]]]]\n\
+             [[\"str\",\"rmc_constrained\"],[\"dict\",[[[\"str\",\"ENST2\"],{}]]]]\n", set(&[12, 10, 11, 20]), set(&[5]))).unwrap();
+        pm1_regions(Pm1Args { lines: f("lines"), out: f("out.tsv.gz") }).unwrap();
+        let rows = crate::io::read_lines(&f("out.tsv.gz")).unwrap();
+        assert_eq!(rows, ["transcript_id\tsource\taa_start\taa_end", "ENST1\thcseeker\t10\t12", "ENST1\thcseeker\t20\t20",
+            "ENST2\trmc\t5\t5"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn tagged_values() {

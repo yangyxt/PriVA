@@ -14,12 +14,14 @@ import unittest
 
 # the Rust program of the steps (privasv on PATH, or its path)
 JUDGE = os.environ.get("VARIANT_JUDGE", "privasv")
+# stop_codon and the start search columns are nmd_projector's from 0.5.0
 COLUMNS = ["record", "variant_id", "variant_class", "chrom", "pos", "end",
            "transcript_id", "gene_name", "decay", "frame",
-           "stop_status", "start_codon", "ref_protein_length",
+           "stop_status", "stop_codon", "start_codon", "start_search",
+           "rescue_start_aa", "scan_first_atg", "ref_protein_length",
            "alt_protein_length", "protein_position", "exons_affected",
            "ref_exon_count", "stop_exon", "functional_domain_hit",
-           "domains_hit", "note"]
+           "domains_hit", "nirvana_row", "nirvana_consequence", "note"]
 OPEN, CLOSED, RARE_NO = ("ENST00000000001.1", "ENST00000000002.1",
                          "ENST00000000003.1")
 GATE = [
@@ -50,7 +52,10 @@ def case(name, expect, **over):
            "chrom": "chr5",
            "pos": "100", "end": "400", "transcript_id": OPEN,
            "gene_name": "OPENGENE", "decay": "not_applicable",
-           "frame": ".", "stop_status": ".", "start_codon": "kept",
+           "frame": ".", "stop_status": ".", "stop_codon": ".",
+           "start_codon": "kept", "start_search": ".",
+           "rescue_start_aa": ".", "scan_first_atg": ".",
+           "nirvana_row": "yes", "nirvana_consequence": ".",
            "ref_protein_length": "1000", "alt_protein_length": ".",
            "protein_position": ".", "exons_affected": ".",
            "ref_exon_count": "9", "stop_exon": ".",
@@ -62,7 +67,8 @@ def case(name, expect, **over):
 
 def trunc(**over):
     base = {"decay": "escapes", "frame": "frameshift",
-            "stop_status": "new", "alt_protein_length": "120",
+            "stop_status": "new", "stop_codon": "new",
+            "alt_protein_length": "120",
             "protein_position": "100/1000", "exons_affected": "8/9",
             "stop_exon": "ref_exon_9(message_exon_9_of_9)"}
     base.update(over)
@@ -71,151 +77,217 @@ def trunc(**over):
 
 def inframe(**over):
     base = {"frame": "in_frame", "stop_status": "normal",
-            "alt_protein_length": "900",
+            "stop_codon": "kept", "alt_protein_length": "900",
             "protein_position": "100-250/1000",
             "exons_affected": "4-5/9"}
     base.update(over)
     return base
 
 
-# expect: (effect_class, pvs1_label, pm4, bp3, criteria_basis)
+def start(**over):
+    """A lost start codon with the ATG of residue 35 as the other start:
+    the protein is the reference one without its 34 front residues."""
+    base = inframe(start_codon="lost", start_search="in_frame_atg",
+                   rescue_start_aa="35", scan_first_atg="out_of_frame",
+                   alt_protein_length="966",
+                   protein_position="1-34/1000", exons_affected="1/9",
+                   nirvana_consequence="start_lost&5_prime_UTR_variant")
+    base.update(over)
+    return base
+
+
+# expect: (situation, pvs1_label, pm4, bp3, criteria_basis). The situation
+# is the row's place in the tree, tree_decay/tree_frame/tree_length, or
+# its message_state when no changed protein was built.
+NEW_STOP = "escapes/frameshift/truncation"
+SHORTER = "no_new_stop/in_frame/truncation"
+LONGER = "no_new_stop/in_frame/elongation"
 CASES = [
     case("stop_decay_expected",
-         ("truncation", "PVS1", "0", "0", "complete"),
+         ("expected/frameshift/truncation", "PVS1", "0", "0", "complete"),
          **trunc(decay="expected")),
     case("escapes_domain_lost",
-         ("truncation", "PVS1_Strong", "0", "0", "complete"),
+         (NEW_STOP, "PVS1_Strong", "0", "0", "complete"),
          **trunc(functional_domain_hit="yes")),
     case("escapes_ten_percent",
-         ("truncation", "PVS1_Strong", "0", "0", "complete"),
+         (NEW_STOP, "PVS1_Strong", "0", "0", "complete"),
          **trunc()),
     case("escapes_under_ten_percent",
-         ("truncation", "PVS1_Moderate", "0", "0", "complete"),
+         (NEW_STOP, "PVS1_Moderate", "0", "0", "complete"),
          **trunc(protein_position="950/1000")),
     # Exons 3 to 4 of COMMONGENE: no exon is rare, PVS1 fails and
     # the length change gives PM4.
     case("escapes_exons_common",
-         ("truncation", "not_met", "2", "0", "complete"),
+         (NEW_STOP, "not_met", "2", "0", "complete"),
          **trunc(transcript_id=RARE_NO, exons_affected="3/4",
                  ref_exon_count="4")),
     # From exon 2: exon 2 has no entry, which counts as rare.
     case("escapes_one_exon_rare",
-         ("truncation", "PVS1_Strong", "0", "0", "complete"),
+         (NEW_STOP, "PVS1_Strong", "0", "0", "complete"),
          **trunc(transcript_id=RARE_NO, exons_affected="2/4",
                  ref_exon_count="4")),
     # No structural exon change: the exon comes from stop_exon.
     case("escapes_exon_from_stop",
-         ("truncation", "not_met", "2", "0", "complete"),
+         (NEW_STOP, "not_met", "2", "0", "complete"),
          **trunc(transcript_id=RARE_NO, exons_affected=".",
                  ref_exon_count="4",
                  stop_exon="ref_exon_4(message_exon_4_of_4)")),
     case("gate_closed_escapes",
-         ("truncation", "not_met", "2", "0", "complete"),
+         (NEW_STOP, "not_met", "2", "0", "complete"),
          **trunc(transcript_id=CLOSED)),
     case("gate_closed_decay_expected",
-         ("truncation", "not_met", "0", "0", "complete"),
+         ("expected/frameshift/truncation", "not_met", "0", "0",
+          "complete"),
          **trunc(transcript_id=CLOSED, decay="expected")),
     case("escapes_domain_not_assessed",
-         ("truncation", "PVS1_Moderate", "0", "0", "lower_bound"),
+         (NEW_STOP, "PVS1_Moderate", "0", "0", "lower_bound"),
          **trunc(protein_position="950/1000",
                  functional_domain_hit=".")),
     case("escapes_domain_not_assessed_already_strong",
-         ("truncation", "PVS1_Strong", "0", "0", "complete"),
+         (NEW_STOP, "PVS1_Strong", "0", "0", "complete"),
          **trunc(functional_domain_hit=".")),
     case("inframe_large_domain",
-         ("in_frame_deletion", "PVS1_Strong", "0", "0", "complete"),
+         (SHORTER, "PVS1_Strong", "0", "0", "complete"),
          **inframe(functional_domain_hit="yes")),
     case("inframe_large_ten_percent",
-         ("in_frame_deletion", "PVS1_Strong", "0", "0", "complete"),
+         (SHORTER, "PVS1_Strong", "0", "0", "complete"),
          **inframe(exons_affected="4/9")),
     case("inframe_large_under_ten_percent",
-         ("in_frame_deletion", "PVS1_Moderate", "0", "0", "complete"),
+         (SHORTER, "PVS1_Moderate", "0", "0", "complete"),
          **inframe(protein_position="100-120/1000")),
     case("inframe_small",
-         ("in_frame_deletion", "not_met", "2", "0", "complete"),
+         (SHORTER, "not_met", "2", "0", "complete"),
          **inframe(pos="100", end="108", exons_affected="4/9",
                    protein_position="100-102/1000")),
     case("inframe_small_in_repeat",
-         ("in_frame_deletion", "not_met", "0", "1", "complete"),
+         (SHORTER, "not_met", "0", "1", "complete"),
          **inframe(pos="1001", end="1009", exons_affected="4/9",
                    protein_position="100-102/1000")),
     # One base beyond the repeat region: not contained.
     case("inframe_small_repeat_edge",
-         ("in_frame_deletion", "not_met", "2", "0", "complete"),
+         (SHORTER, "not_met", "2", "0", "complete"),
          **inframe(pos="1093", end="1101", exons_affected="4/9",
                    protein_position="100-102/1000")),
     case("insertion_in_repeat_functional",
-         ("in_frame_insertion", "not_met", "2", "0", "complete"),
+         (LONGER, "not_met", "2", "0", "complete"),
          **inframe(pos="1001", end="1001", exons_affected="4/9",
                    alt_protein_length="1010",
                    protein_position="100-101/1000",
                    functional_domain_hit="yes")),
     case("inframe_low_complexity",
-         ("in_frame_deletion", "not_met", "0", "1", "complete"),
+         (SHORTER, "not_met", "0", "1", "complete"),
          **inframe(pos="100", end="108", exons_affected="4/9",
                    protein_position="100-102/1000",
                    domains_hit="Low_complexity_(Seg):seg=3/10")),
     case("inframe_gate_closed",
-         ("in_frame_deletion", "not_met", "2", "0", "complete"),
+         (SHORTER, "not_met", "2", "0", "complete"),
          **inframe(transcript_id=CLOSED)),
     # The exon's own key is in the cache and not rare.
     case("inframe_exon_common",
-         ("in_frame_deletion", "not_met", "2", "0", "complete"),
+         (SHORTER, "not_met", "2", "0", "complete"),
          **inframe(transcript_id=RARE_NO, exons_affected="4/4",
                    ref_exon_count="4")),
     case("inframe_domain_not_assessed",
-         ("in_frame_deletion", "PVS1_Strong", "0", "0", "lower_bound"),
+         (SHORTER, "PVS1_Strong", "0", "0", "lower_bound"),
          **inframe(functional_domain_hit=".")),
-    case("stop_lost", ("stop_lost", "not_met", "2", "0", "complete"),
+    case("stop_lost", (LONGER, "not_met", "2", "0", "complete"),
          frame="in_frame_stop_lost", stop_status="none",
          alt_protein_length="1040"),
     case("no_change_frame",
-         ("no_protein_change", "not_met", "0", "0", "complete"),
+         ("unchanged", "not_met", "0", "0", "complete"),
          frame="no_protein_change", stop_status="normal"),
     case("no_change_note",
-         ("no_protein_change", "not_met", "0", "0", "complete"),
+         ("unchanged", "not_met", "0", "0", "complete"),
          note="no exon or canonical splice-site change: deleting x"),
     case("whole_duplicated",
-         ("no_protein_change", "not_met", "0", "0", "complete"),
+         ("unchanged", "not_met", "0", "0", "complete"),
          note="whole transcript duplicated: the exon structure of "
               "each copy is intact"),
     case("same_length",
-         ("in_frame_same_length", "not_met", "0", "0", "complete"),
+         ("no_new_stop/in_frame/substitution", "not_met", "0", "0", "complete"),
          frame="in_frame", stop_status="normal",
          alt_protein_length="1000", protein_position="5-6/1000"),
     case("whole_deleted",
          ("whole_transcript_deleted", "not_assessed", ".", ".",
           "not_assessed"), note="whole transcript deleted"),
     case("start_lost",
-         ("start_codon_lost", "not_assessed", ".", ".",
+         ("not_assessed", "not_assessed", ".", ".",
           "not_assessed"), start_codon="lost",
          note="start codon changed"),
     case("nmd_not_assessed",
          ("not_assessed", "not_assessed", ".", ".", "not_assessed"),
          decay="not_assessed", note="breakend"),
     case("no_stop_left",
-         ("no_stop_codon_left", "not_assessed", ".", ".",
+         (SHORTER, "not_assessed", ".", ".",
           "not_assessed"), frame="in_frame", stop_status="none",
-         alt_protein_length="700"),
+         stop_codon="none", alt_protein_length="700"),
     # PM1: a functional domain or a PM1 region changed, PVS1 not met.
     case("pm1_gate_closed_domain",
-         ("truncation", "not_met", "2", "0", "complete"),
+         (NEW_STOP, "not_met", "2", "0", "complete"),
          **trunc(transcript_id=CLOSED, functional_domain_hit="yes")),
     case("pm1_hotspot_inframe_small",
-         ("in_frame_deletion", "not_met", "2", "0", "complete"),
+         (SHORTER, "not_met", "2", "0", "complete"),
          **inframe(transcript_id=CLOSED, pos="100", end="120",
                    protein_position="100-106/1000", exons_affected="4/9",
                    alt_protein_length="993")),
     case("pm1_duplication_not_eligible",
-         ("truncation", "not_met", "2", "0", "complete"),
+         (NEW_STOP, "not_met", "2", "0", "complete"),
          **trunc(transcript_id=CLOSED, functional_domain_hit="yes",
                  variant_class="tandem_duplication")),
     case("unknown_situation",
-         ("other", "not_assessed", ".", ".", "not_assessed"),
+         ("not_recognised", "not_assessed", ".", ".", "not_assessed"),
          note="something new"),
     case("transcript_without_gate",
-         ("truncation", "not_assessed", ".", ".", "not_assessed"),
+         (NEW_STOP, "not_assessed", ".", ".", "not_assessed"),
          **trunc(transcript_id="ENST00000000099.1")),
+    # A frameshift whose new stop comes after the reference stop: the
+    # same rungs, and level 3 shows the longer protein.
+    case("frameshift_longer_protein",
+         ("escapes/frameshift/elongation", "PVS1_Strong", "0", "0",
+          "complete"), **trunc(alt_protein_length="1100")),
+    # A lost start codon (nmd_projector 0.5.0), PriVA's start-loss rule:
+    # 34 of 1000 residues lost and no functional domain: supporting.
+    case("start_lost_other_atg",
+         (SHORTER, "PVS1_Supporting", "0", "0", "complete"), **start()),
+    case("start_lost_domain",
+         (SHORTER, "PVS1_Moderate", "0", "0", "complete"),
+         **start(functional_domain_hit="yes")),
+    case("start_lost_over_ten_percent",
+         (SHORTER, "PVS1_Moderate", "0", "0", "complete"),
+         **start(rescue_start_aa="202", alt_protein_length="799",
+                 protein_position="1-201/1000")),
+    case("start_lost_over_ten_percent_and_domain",
+         (SHORTER, "PVS1_Strong", "0", "0", "complete"),
+         **start(rescue_start_aa="202", alt_protein_length="799",
+                 protein_position="1-201/1000",
+                 functional_domain_hit="yes")),
+    case("start_lost_gate_closed",
+         (SHORTER, "not_met", "0", "0", "complete"),
+         **start(transcript_id=CLOSED)),
+    # The record lies in a repeat: no BP3 and no PM4, the start rule
+    # alone decides.
+    case("start_lost_in_repeat",
+         (SHORTER, "PVS1_Supporting", "0", "0", "complete"),
+         **start(pos="1001", end="1009")),
+    case("start_lost_domain_not_assessed",
+         (SHORTER, "PVS1_Supporting", "0", "0", "lower_bound"),
+         **start(functional_domain_hit=".")),
+    case("start_lost_no_other_atg",
+         ("no_protein", "PVS1", "0", "0", "complete"),
+         start_codon="lost", start_search="none",
+         scan_first_atg="out_of_frame", exons_affected="1/9"),
+    case("start_lost_no_other_atg_gate_closed",
+         ("no_protein", "not_met", "0", "0", "complete"),
+         start_codon="lost_by_exon_skipping", start_search="none",
+         transcript_id=CLOSED),
+    # The stop codon is read through to a later stop: nmd_projector
+    # calls it a new stop that escapes decay; PM4 only.
+    case("stop_read_through",
+         ("escapes/in_frame/elongation", "not_met", "2", "0", "complete"),
+         decay="escapes", frame="in_frame_new_stop", stop_status="new",
+         stop_codon="read_through", alt_protein_length="1008",
+         stop_exon="ref_exon_9(message_exon_9_of_9)",
+         nirvana_consequence="stop_lost"),
 ]
 
 
@@ -259,8 +331,12 @@ class CriteriaTests(unittest.TestCase):
             col = {n: i for i, n in enumerate(rows[0])}
             self.assertEqual(len(rows) - 1, len(CASES))
             for got, (row, expect) in zip(rows[1:], CASES):
+                place = got[col["message_state"]]
+                if place == "changed":
+                    place = "/".join(got[col[c]] for c in (
+                        "tree_decay", "tree_frame", "tree_length"))
                 self.assertEqual(
-                    (got[col["effect_class"]], got[col["pvs1_label"]],
+                    (place, got[col["pvs1_label"]],
                      got[col["pm4"]], got[col["bp3"]],
                      got[col["criteria_basis"]]),
                     expect, row["variant_id"])
@@ -272,7 +348,28 @@ class CriteriaTests(unittest.TestCase):
             self.assertEqual(by_name["inframe_large_ten_percent"][
                 col["priva_truncate_fraction"]], "0.1510")
             self.assertEqual(by_name["escapes_exons_common"][
-                col["exon_rare_pathogenic"]], "no")
+                col["exon_rare_downstream"]], "no")
+            # level 5: the start codon and the stop codon, beside
+            # Nirvana's own terms
+            state = {n: (r[col["start_codon_state"]],
+                         r[col["stop_codon_state"]],
+                         r[col["nirvana_start_lost"]],
+                         r[col["nirvana_stop_lost"]])
+                     for n, r in by_name.items()}
+            self.assertEqual(state["start_lost_other_atg"],
+                             ("lost_in_frame_atg", "kept", "yes", "no"))
+            # no protein, and no consequence text in the Nirvana entry
+            self.assertEqual(state["start_lost_no_other_atg"],
+                             ("lost_no_atg", ".", ".", "."))
+            self.assertEqual(state["start_lost"][0], "lost_not_searched")
+            self.assertEqual(state["stop_read_through"],
+                             ("kept", "read_through", "no", "yes"))
+            self.assertEqual(state["stop_lost"][1], "none_in_frame")
+            self.assertEqual(state["no_stop_left"][1], "none")
+            self.assertEqual(by_name["start_lost_other_atg"][
+                col["priva_truncate_fraction"]], "0.0340")
+            self.assertEqual(by_name["start_lost_other_atg"][
+                col["rescue_start_aa"]], "35")
             self.assertEqual(by_name["inframe_small_in_repeat"][
                 col["in_repeat_region"]], "yes")
             self.assertEqual(by_name["inframe_small_repeat_edge"][

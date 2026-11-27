@@ -121,7 +121,8 @@ const NO_CHANGE_NOTES: [&str; 5] = [
 ];
 
 /// Query side: the concept table's nmd_projector and Nirvana columns.
-/// Follows effect_class() in privasv/src/criteria.rs, with two additions:
+/// Follows effect_class() of privasv 0.8.0 (privasv/src/criteria.rs before
+/// the judgement columns of 0.9.0), with two additions:
 /// whole-transcript changes are named first, and "no stop codon left"
 /// is a stop loss (VEP calls both stop_lost).
 pub fn from_concepts(get: &dyn Fn(&str) -> String) -> Effect {

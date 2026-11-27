@@ -22,23 +22,28 @@ NMD_HEADER = [
     "start_codon", "ref_protein_length",
     "alt_protein_length", "protein_position",
     "protein_truncated_fraction", "frame", "stop_status", "decay",
-    "decay_rule", "note"]
+    "decay_rule", "note",
+    # nmd_projector 0.5.0: the start codon search and the stop codon
+    "start_search", "rescue_start_aa", "scan_first_atg",
+    "atgs_before_rescue", "rescue_kozak", "stop_codon"]
 T1, T2 = "ENST00000000011.1", "ENST00000000041.3"
 NMD = [
     ["1", "DEL_1", "chr7", "1000", "1009", "written_out", "deletion",
      "precise", ".", T1, "GENEA", "+", "liftoff", "2/3", "1", ".",
      "3", "ref_exon_2(message_exon_2_of_3)",
      "kept", "403", "60", "50/403", "0.878", "frameshift", "new",
-     "expected", "stop_over_50_bases_before_last_junction", "."],
+     "expected", "stop_over_50_bases_before_last_junction", ".",
+     ".", ".", ".", ".", ".", "new"],
     ["2", "DUP_1", "chr7", "5000", "9000", "symbolic",
      "tandem_duplication", "imprecise", "no", T2, "GENED", "-", ".",
      ".", ".", ".", "5", ".", ".", "200", ".", ".", ".", ".", ".",
-     "not_applicable", ".", "whole transcript duplicated"],
+     "not_applicable", ".", "whole transcript duplicated"]
+    + ["."] * 6,
     # A transcript beside an imprecise record: Nirvana has no row.
     ["2", "DUP_1", "chr7", "5000", "9000", "symbolic",
      "tandem_duplication", "imprecise", "yes", T1, "GENEA", "+", ".",
      ".", ".", ".", "3", ".", ".", "403", ".", ".", ".", ".", ".",
-     "not_assessed", ".", "window reaches an exon"],
+     "not_assessed", ".", "window reaches an exon"] + ["."] * 6,
 ]
 NIRVANA_HEADER = [
     "variant_id", "chrom", "pos", "end", "variant_type",
@@ -98,7 +103,9 @@ OUT_HEADER = (
                        "nirvana_gene_fusion_count",
                        "nirvana_gene_fusion_in_frame"]
     + ["structure_method", "decay", "decay_rule", "frame",
-       "stop_status", "start_codon", "ref_protein_length",
+       "stop_status", "stop_codon", "start_codon", "start_search",
+       "rescue_start_aa", "scan_first_atg", "atgs_before_rescue",
+       "rescue_kozak", "ref_protein_length",
        "alt_protein_length", "protein_position",
        "protein_truncated_fraction", "exons_affected",
        "exons_affected_count", "exons_skipped_splice_site",
@@ -109,18 +116,19 @@ OUT = [
                    "50-53/403", "yes", "no", "0", "."]
     + ["liftoff", "expected",
        "stop_over_50_bases_before_last_junction", "frameshift", "new",
-       "kept", "403", "60", "50/403", "0.878", "2/3", "1", ".", "3",
+       "new", "kept", ".", ".", ".", ".", ".",
+       "403", "60", "50/403", "0.878", "2/3", "1", ".", "3",
        "ref_exon_2(message_exon_2_of_3)"]
     + DOMAIN[0][3:] + EXPRESSION[0][3:] + ["."],
     NMD[1][:12] + ["yes", "transcript_amplification", "modifier", ".",
                    ".", ".", "yes", "yes", "0", "."]
-    + [".", "not_applicable", ".", ".", ".", ".", "200", ".", ".",
-       ".", ".", ".", ".", "5", "."]
+    + [".", "not_applicable", ".", ".", "."] + ["."] * 7
+    + ["200", ".", ".", ".", ".", ".", ".", "5", "."]
     + DOMAIN[1][3:] + EXPRESSION[1][3:]
     + ["whole transcript duplicated"],
     NMD[2][:12] + ["no"] + ["."] * 9
-    + [".", "not_assessed", ".", ".", ".", ".", "403", ".", ".", ".",
-       ".", ".", ".", "3", "."]
+    + [".", "not_assessed", ".", ".", "."] + ["."] * 7
+    + ["403", ".", ".", ".", ".", ".", ".", "3", "."]
     + DOMAIN[2][3:] + EXPRESSION[2][3:] + ["window reaches an exon"],
 ]
 

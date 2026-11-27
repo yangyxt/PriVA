@@ -91,7 +91,9 @@ fn from_query(f: &[String], c: &[usize], biotypes: &Option<HashSet<&str>>, outsi
 const KEY: [&str; 3] = ["record", "variant_id", "transcript_id"];
 const IDENTITY: [&str; 12] = ["record", "variant_id", "chrom", "pos", "end", "notation", "variant_class",
     "precision", "breakpoint_window_reaches_exon", "transcript_id", "gene_name", "strand"];
-const NMD_CONCEPTS: [&str; 15] = ["structure_method", "decay", "decay_rule", "frame", "stop_status", "start_codon",
+/// start_search to rescue_kozak and stop_codon are nmd_projector's from version 0.5.0.
+const NMD_CONCEPTS: [&str; 21] = ["structure_method", "decay", "decay_rule", "frame", "stop_status", "stop_codon",
+    "start_codon", "start_search", "rescue_start_aa", "scan_first_atg", "atgs_before_rescue", "rescue_kozak",
     "ref_protein_length", "alt_protein_length", "protein_position", "protein_truncated_fraction", "exons_affected",
     "exons_affected_count", "exons_skipped_splice_site", "ref_exon_count", "stop_exon"];
 pub const POPULATION_COLUMNS: [&str; 22] = ["annotsv_status", "annotsv_benign_containing_sources",

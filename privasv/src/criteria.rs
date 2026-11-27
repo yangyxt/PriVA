@@ -1,24 +1,83 @@
-//! Matches ACMG criteria PVS1, PM4 and BP3 from the concept table.
+//! Matches ACMG criteria PVS1, PM4, BP3 and PM1 from the concept table.
 //!
-//! The rules are PriVA's (Rust code, branch feature/nextflow-rust-migration
-//! at dd377a6f: pvs1_criteria, span_functional_domains and
-//! downstream_exon_patho_af in rust/src/acmg_step/acmg_pvs1_null_variant.rs;
-//! pm4_bp3_criteria and variants_in_repeats in acmg_pm4_bp3_protein_length.rs;
-//! truncate_fraction in acmg_consequence.rs). PriVA reads VEP's consequence
-//! terms; here the same branches are entered from the concept columns:
+//! Two passes (user, 27 November 2026: "first create all the intermediate
+//! judgement in batch, then perform the vectorized logical arithmetic
+//! operation to match ACMG criteria").
 //!
-//!   truncation         a new stop codon (decay expected or escapes):
-//!                      PriVA's frameshift and stop_gained branch
-//!   in_frame_deletion  original stop kept, protein shorter: PriVA's
-//!                      inframe_deletion branch
-//!   in_frame_insertion original stop kept, protein longer (PM4, BP3)
-//!   stop_lost          reading runs past the stop (PM4)
-//!   no_protein_change  nothing changes in the protein: criteria not met
+//! Pass 1 fills the judgement columns of every row. No row leaves early and
+//! no single label stands for a row.
 //!
-//! Situations PriVA has no rule for are 'not_assessed', never 'not met': a
-//! lost start codon (PriVA's rule needs a search for another start codon, not
-//! built here), a whole transcript deleted, no stop codon left, and rows
-//! nmd_projector could not assess.
+//!   level 0  message_state     changed | unchanged | no_protein |
+//!                              whole_transcript_deleted | not_assessed |
+//!                              not_recognised
+//!   level 1  tree_decay        expected | escapes | no_new_stop |
+//!                              not_assessed | none
+//!   level 2  tree_frame        frameshift | in_frame | none
+//!   level 3  tree_length       truncation (shorter) | elongation (longer) |
+//!                              substitution (same length) | none
+//!   level 4  exons_affected, protein_position, functional_domain_hit,
+//!            priva_truncate_fraction
+//!   level 5  start_codon_state kept | lost_in_frame_atg | lost_no_atg |
+//!                              lost_not_searched | absent
+//!            stop_codon_state  kept | new | read_through | none_in_frame |
+//!                              none
+//!            nirvana_start_lost, nirvana_stop_lost (Nirvana's own terms)
+//!   looked up lof_mechanism and gate_sources (gene gate),
+//!            exon_rare_downstream, exon_rare_affected, large_change,
+//!            in_repeat_region, pm1_region_hit
+//!
+//! 'no_new_stop' is the branch the user's two decay branches do not hold: a
+//! changed protein without a new stop codon, so the decay question does not
+//! arise. Levels 1 to 3 come from nmd_projector's decay, frame and protein
+//! lengths; level 5 from its start_codon, start_search and stop_codon columns
+//! (nmd_projector 0.5.0) beside Nirvana's consequence terms.
+//!
+//! Pass 2 computes each criterion for all rows at once, as conditions over
+//! those columns (the masks in `criteria`). The rules are PriVA's (Rust code,
+//! branch feature/nextflow-rust-migration: pvs1_criteria,
+//! span_functional_domains and downstream_exon_patho_af in
+//! rust/src/acmg_step/acmg_pvs1_null_variant.rs; adjust_pvs1_for_start_lost
+//! in alternative_start_codon.rs; pm4_bp3_criteria and variants_in_repeats in
+//! acmg_pm4_bp3_protein_length.rs; truncate_fraction in acmg_consequence.rs).
+//! PriVA writes them as masks over VEP's consequence terms; here the same
+//! masks are built from the judgement columns.
+//!
+//! The branches of pass 2 (a row is in at most one):
+//!
+//!   start lost, other ATG   start_codon_state = lost_in_frame_atg. PriVA's
+//!                           start-loss rule: gate closed 0; more than 10%
+//!                           of the protein lost and a functional domain in
+//!                           the lost front stretch 3; one of the two 2;
+//!                           neither 1. No PM4.
+//!   start lost, no ATG      lost_no_atg: gate open 4, closed 0.
+//!   read through            stop_codon_state = read_through: the whole
+//!                           reference protein is kept and extended. PM4 only
+//!                           (PriVA's stop_lost).
+//!   new stop                tree_decay expected or escapes: PriVA's
+//!                           frameshift and stop_gained branch. Gate closed
+//!                           0; decay expected 4; escapes: functional domain
+//!                           3, exon rare with 10% or more lost 3, rare with
+//!                           less 2, else 0. PM4 when decay escapes and PVS1
+//!                           is below moderate.
+//!   in frame, stop kept     no_new_stop with stop_codon_state = kept. A
+//!                           shorter protein (PriVA's inframe_deletion) that
+//!                           is large in a gene with the gate open goes down
+//!                           the same three rungs with the affected exon;
+//!                           PM4 unless in a repeat without a functional
+//!                           domain, then BP3. A longer protein: PM4 or BP3
+//!                           only. Same length: nothing.
+//!   stop lost, in frame     none_in_frame: PM4.
+//!   unchanged               nothing met.
+//!
+//! Not assessed, never 'not met': rows nmd_projector could not assess, a
+//! lost start codon without a search result (a table of nmd_projector before
+//! 0.5.0), a whole transcript deleted, no stop codon left (PriVA has no
+//! rule), a new stop, a shorter in-frame protein or a lost start codon in a
+//! transcript missing from the gene gate table, and rows no branch holds.
+//!
+//! A row with a lost start codon is judged by the start rule alone, although
+//! the protein read from the other ATG is also a shorter in-frame protein:
+//! PriVA and ClinGen give a lost start codon its own PVS1 branch and no PM4.
 //!
 //! Strength values as in PriVA: 4 PVS1, 3 PVS1_Strong, 2 PVS1_Moderate,
 //! 1 PVS1_Supporting, 0 not met. PM4 is 2 or 0, BP3 is 1 or 0.
@@ -27,7 +86,7 @@
 //! acmg_pm1_pp2_bp1_missense.rs): moderate (2) when
 //!   - the record is a deletion, an insertion, a substitution, a deletion
 //!     with insertion, or an inversion (nmd_projector's variant_class);
-//!   - it changes the protein (a truncation, or an in-frame change);
+//!   - the row is in one of the branches above that change the protein;
 //!   - the changed stretch of the protein hits a functional domain (the
 //!     domain lookup's functional_domain_hit, PriVA's loc_intol_domain) or
 //!     a PM1 region of PriVA's cache (--pm1-regions: an HCSeeker hotspot
@@ -78,15 +137,20 @@ pub struct Args {
 const EXON_PATHO_AF_THRESHOLD: f64 = 0.01;
 const TEN_PERCENT: f64 = 0.1;
 const LARGE_BASES: i64 = 50;
-const OUT_COLUMNS: [&str; 20] = ["record", "variant_id", "transcript_id", "gene_name", "effect_class",
-    "lof_mechanism", "gate_sources", "functional_domain_hit", "priva_truncate_fraction", "exon_rare_pathogenic",
-    "large_change", "in_repeat_region", "pvs1", "pvs1_label", "pvs1_reason", "pm4", "bp3", "criteria_basis", "pm1",
-    "pm1_reason"];
+const OUT_COLUMNS: [&str; 33] = ["record", "variant_id", "transcript_id", "gene_name", "message_state",
+    "tree_decay", "tree_frame", "tree_length", "exons_affected", "protein_position", "functional_domain_hit",
+    "priva_truncate_fraction", "start_codon_state", "rescue_start_aa", "scan_first_atg", "stop_codon_state",
+    "nirvana_start_lost", "nirvana_stop_lost", "lof_mechanism", "gate_sources", "exon_rare_downstream",
+    "exon_rare_affected", "large_change", "in_repeat_region", "pm1_region_hit", "pvs1", "pvs1_label", "pvs1_reason",
+    "pm4", "bp3", "criteria_basis", "pm1", "pm1_reason"];
 const ANNOTSV_COLUMNS: [&str; 4] =
     ["annotsv_acmg_class", "annotsv_ranking_score", "annotsv_ranking_criteria", "annotsv_2a_basis"];
-const NEEDED: [&str; 21] = ["record", "variant_id", "variant_class", "chrom", "pos", "end", "transcript_id", "gene_name", "decay",
-    "frame", "stop_status", "start_codon", "ref_protein_length", "alt_protein_length", "protein_position",
-    "exons_affected", "ref_exon_count", "stop_exon", "functional_domain_hit", "domains_hit", "note"];
+/// The concept columns read; start_search, rescue_start_aa, scan_first_atg and stop_codon are
+/// nmd_projector's from version 0.5.0.
+const NEEDED: [&str; 27] = ["record", "variant_id", "variant_class", "chrom", "pos", "end", "transcript_id", "gene_name",
+    "decay", "frame", "stop_status", "stop_codon", "start_codon", "start_search", "rescue_start_aa", "scan_first_atg",
+    "ref_protein_length", "alt_protein_length", "protein_position", "exons_affected", "ref_exon_count", "stop_exon",
+    "functional_domain_hit", "domains_hit", "nirvana_row", "nirvana_consequence", "note"];
 const NO_CHANGE_NOTES: [&str; 6] = ["no exon or canonical splice-site change", "duplication inside an intron",
     "inversion inside an intron", "duplication with one end outside the transcript", "whole transcript duplicated",
     "whole transcript inverted"];
@@ -113,51 +177,15 @@ impl Row<'_> {
     }
 }
 
-/// The protein effect of a row from its concept columns.
-fn effect_class(r: &Row) -> &'static str {
-    let (decay, frame, note) = (r.get("decay"), r.get("frame"), r.get("note"));
-    if matches!(r.get("start_codon"), "lost" | "lost_by_exon_skipping" | "changed") {
-        return "start_codon_lost";
-    }
-    match decay {
-        "expected" | "escapes" => return "truncation",
-        "not_assessed" => return "not_assessed",
-        _ => {}
-    }
-    match frame {
-        "no_protein_change" => return "no_protein_change",
-        "in_frame_stop_lost" => return "stop_lost",
-        _ => {}
-    }
-    if r.get("stop_status") == "none" {
-        return "no_stop_codon_left";
-    }
-    if frame == "in_frame" && r.get("stop_status") == "normal" {
-        return match (int(r.get("ref_protein_length")), int(r.get("alt_protein_length"))) {
-            (Some(reference), Some(alt)) if alt < reference => "in_frame_deletion",
-            (Some(reference), Some(alt)) if alt > reference => "in_frame_insertion",
-            (Some(_), Some(_)) => "in_frame_same_length",
-            _ => "other",
-        };
-    }
-    if WHOLE_DELETION_NOTES.iter().any(|n| note.starts_with(n)) {
-        "whole_transcript_deleted"
-    } else if NO_CHANGE_NOTES.iter().any(|n| note.starts_with(n)) {
-        "no_protein_change"
-    } else {
-        "other"
-    }
-}
-
 /// PriVA's truncate_fraction from a protein position ("pos/length" or
-/// "start-end/length"): 1 - position / length for a truncation, else
-/// span / length.
-fn truncate_fraction(position: &str, truncation: bool) -> Option<f64> {
+/// "start-end/length"): 1 - position / length when everything from the
+/// position on is lost (`to_end`), else span / length.
+fn truncate_fraction(position: &str, to_end: bool) -> Option<f64> {
     let (first, last, length) = exon_range(position)?;
     if length == 0 {
         return None;
     }
-    if truncation {
+    if to_end {
         return Some(1.0 - first as f64 / length as f64);
     }
     let span = if position.contains('-') { first.abs_diff(last) + 1 } else { 1 };
@@ -248,120 +276,6 @@ impl Regions {
     }
 }
 
-/// The criteria of one row.
-#[derive(Default)]
-struct Verdict {
-    strengths: Option<(i64, i64, i64)>,
-    reason: String,
-    basis: &'static str,
-    fraction: Option<f64>,
-    exon_rare: Option<bool>,
-    large: Option<bool>,
-    in_repeat: Option<bool>,
-}
-
-fn not_assessed(reason: &str) -> Verdict {
-    Verdict { reason: reason.into(), basis: "not_assessed", ..Default::default() }
-}
-
-/// PVS1 of a change whose domain, exon and length decide: Strong for a lost
-/// functional domain, or (exon rare in pathogenic variants) for 10% or more
-/// of the protein; Moderate for less. None when the exon test fails.
-fn by_domain_exon_length(functional: bool, rare: bool, fraction: Option<f64>) -> Option<(i64, usize)> {
-    match (functional, rare, fraction) {
-        (true, _, _) => Some((3, 0)),
-        (false, true, Some(x)) if x >= TEN_PERCENT => Some((3, 1)),
-        (false, true, Some(_)) => Some((2, 2)),
-        _ => None,
-    }
-}
-
-fn truncation(r: &Row, tx: &str, gate_open: bool, exon_af: &ExonAf) -> Verdict {
-    let fraction = truncate_fraction(r.get("protein_position"), true);
-    let escapes = r.get("decay") == "escapes";
-    let hit = r.get("functional_domain_hit");
-    let mut v = Verdict { basis: "complete", fraction, ..Default::default() };
-    let pvs1 = if !gate_open {
-        v.reason = "gene gate closed".into();
-        0
-    } else if !escapes {
-        v.reason = "new stop, decay expected".into();
-        4
-    } else {
-        let (first, total) = match exon_range(r.get("exons_affected")) {
-            Some((first, _, total)) => (Some(first), Some(total)),
-            None => {
-                let digits: String = r.get("stop_exon").strip_prefix("ref_exon_").unwrap_or("")
-                    .chars().take_while(char::is_ascii_digit).collect();
-                (digits.parse().ok(), int(r.get("ref_exon_count")).and_then(|n| usize::try_from(n).ok()))
-            }
-        };
-        // PriVA: no exon text means the exon test fails
-        let rare = matches!((first, total), (Some(a), Some(b)) if exon_af.downstream_rare(tx, a, b));
-        v.exon_rare = Some(rare);
-        let words = ["decay escapes, functional domain lost", "decay escapes, 10% or more of the protein lost",
-            "decay escapes, under 10% of the protein lost"];
-        let pvs1 = match by_domain_exon_length(hit == "yes", rare, fraction) {
-            Some((strength, why)) => {
-                v.reason = words[why].into();
-                strength
-            }
-            None => {
-                v.reason = "decay escapes, exon condition not met".into();
-                0
-            }
-        };
-        if !matches!(hit, "yes" | "no") && pvs1 < 3 {
-            v.basis = "lower_bound";
-            v.reason.push_str("; domain lookup not assessed");
-        }
-        pvs1
-    };
-    // PM4: a truncation that escapes decay still changes the protein length
-    v.strengths = Some((pvs1, if escapes && pvs1 < 2 { 2 } else { 0 }, 0));
-    v
-}
-
-fn in_frame(r: &Row, tx: &str, deletion: bool, gate: Option<bool>, exon_af: &ExonAf, repeats: &Regions) -> Verdict {
-    let fraction = truncate_fraction(r.get("protein_position"), false);
-    let affected = r.get("exons_affected");
-    let span = match (int(r.get("pos")), int(r.get("end"))) { (Some(p), Some(e)) => Some((p, e)), _ => None };
-    let large = (affected.contains('-') && exon_range(affected).is_some())
-        || span.is_some_and(|(p, e)| e - p + 1 > LARGE_BASES);
-    let in_repeat = span.is_some_and(|(p, e)| repeats.contains(r.get("chrom"), p, e))
-        || r.get("domains_hit").contains("Low_complexity");
-    let hit = r.get("functional_domain_hit");
-    let functional = hit == "yes";
-    let mut v = Verdict { basis: "complete", fraction, large: Some(large), in_repeat: Some(in_repeat),
-        reason: "in-frame change".into(), ..Default::default() };
-    let mut pvs1 = 0;
-    if deletion && large && gate == Some(true) {
-        let rare = exon_af.by_exon_text(tx, affected) < EXON_PATHO_AF_THRESHOLD;
-        v.exon_rare = Some(rare);
-        let words = ["large in-frame deletion, intolerant domain lost",
-            "large in-frame deletion, 10% or more of the protein lost",
-            "large in-frame deletion, under 10% of the protein lost"];
-        match by_domain_exon_length(functional, rare, fraction) {
-            Some((strength, why)) => {
-                pvs1 = strength;
-                v.reason = words[why].into();
-            }
-            None => v.reason = "large in-frame deletion, exon condition not met".into(),
-        }
-    } else if deletion && gate == Some(false) {
-        v.reason = "gene gate closed".into();
-    }
-    let eligible = pvs1 < 3 && (!in_repeat || functional);
-    let pm4 = if eligible && pvs1 < 2 { 2 } else { 0 };
-    let bp3 = (in_repeat && !functional && !eligible && pm4 == 0) as i64;
-    if !matches!(hit, "yes" | "no") {
-        v.basis = "lower_bound";
-        v.reason.push_str("; domain lookup not assessed");
-    }
-    v.strengths = Some((pvs1, pm4, bp3));
-    v
-}
-
 /// PriVA's PM1 regions per transcript: (source, first residue, last residue).
 #[derive(Default)]
 struct Pm1Regions(HashMap<String, Vec<(String, i64, i64)>>);
@@ -395,37 +309,417 @@ impl Pm1Regions {
 }
 
 /// The stretch of the reference protein a row changes: first and last
-/// residue. A truncation changes everything from its position on.
-fn changed_stretch(position: &str, truncation: bool) -> Option<(i64, i64)> {
+/// residue. `to_end`: everything from the position on is changed.
+fn changed_stretch(position: &str, to_end: bool) -> Option<(i64, i64)> {
     let (first, last, length) = exon_range(position)?;
-    let end = if truncation { length.max(first) } else { last };
+    let end = if to_end { length.max(first) } else { last };
     Some((first as i64, end as i64))
 }
 
 const PM1_VARIANT_CLASSES: [&str; 5] = ["deletion", "insertion", "substitution", "deletion_insertion", "inversion"];
-const PM1_EFFECT_CLASSES: [&str; 5] =
-    ["truncation", "in_frame_deletion", "in_frame_insertion", "in_frame_same_length", "stop_lost"];
+const LOST_START: [&str; 3] = ["lost", "lost_by_exon_skipping", "changed"];
 
-/// PM1 of one row: the strength (None: not assessed) and the reason.
-fn pm1(variant_class: &str, class: &str, pvs1: Option<i64>, gate: Option<bool>, domain_hit: &str, hotspots: &[&str],
-    regions_given: bool) -> (Option<i64>, String) {
-    let Some(pvs1) = pvs1 else { return (None, "PVS1 not assessed".into()) };
-    if !PM1_VARIANT_CLASSES.contains(&variant_class) {
-        return (Some(0), "SV type not eligible".into());
+// ---- pass 1: the judgements of one row ----
+
+/// Level 2: the reading frame of a changed protein.
+fn tree_frame(frame: &str) -> &'static str {
+    match frame {
+        "frameshift" => "frameshift",
+        "in_frame" | "in_frame_new_stop" | "in_frame_stop_lost" => "in_frame",
+        _ => "none",
     }
-    if !PM1_EFFECT_CLASSES.contains(&class) {
-        return (Some(0), "no protein change".into());
+}
+
+/// Level 1: decay of the message. A changed protein without a new stop
+/// codon is 'no_new_stop'.
+fn tree_decay(decay: &str, frame: &str) -> &'static str {
+    match decay {
+        "expected" => "expected",
+        "escapes" => "escapes",
+        "not_assessed" => "not_assessed",
+        _ if frame != "none" => "no_new_stop",
+        _ => "none",
     }
-    if pvs1 > 0 {
-        return (Some(0), "PVS1 met".into());
+}
+
+/// Level 3: the changed protein against the reference protein.
+fn tree_length(frame: &str, reference: &str, alt: &str) -> &'static str {
+    match (frame, int(reference), int(alt)) {
+        ("none", _, _) => "none",
+        (_, Some(r), Some(a)) if a < r => "truncation",
+        (_, Some(r), Some(a)) if a > r => "elongation",
+        (_, Some(_), Some(_)) => "substitution",
+        _ => "none",
     }
+}
+
+/// Level 5: the start codon, with the result of nmd_projector's search.
+fn start_state(start: &str, search: &str) -> &'static str {
+    match (LOST_START.contains(&start), start, search) {
+        (true, _, "in_frame_atg") => "lost_in_frame_atg",
+        (true, _, "none") => "lost_no_atg",
+        (true, _, _) => "lost_not_searched",
+        (false, "absent", _) => "absent",
+        _ => "kept",
+    }
+}
+
+/// Level 5: the stop codon on the changed message.
+fn stop_state(stop_codon: &str, stop_status: &str, frame: &str) -> &'static str {
+    match (stop_codon, stop_status) {
+        ("read_through", _) => "read_through",
+        (_, "normal") => "kept",
+        (_, "new") => "new",
+        (_, "none") if frame == "in_frame_stop_lost" => "none_in_frame",
+        (_, "none") => "none",
+        _ => EMPTY,
+    }
+}
+
+/// Level 0: is there a changed protein to describe?
+fn message_state(decay: &str, frame: &str, start: &str, note: &str) -> &'static str {
+    if start == "lost_no_atg" {
+        "no_protein"
+    } else if start == "lost_not_searched" || decay == "not_assessed" {
+        "not_assessed"
+    } else if tree_frame(frame) != "none" {
+        "changed"
+    } else if frame == "no_protein_change" {
+        "unchanged"
+    } else if WHOLE_DELETION_NOTES.iter().any(|n| note.starts_with(n)) {
+        "whole_transcript_deleted"
+    } else if NO_CHANGE_NOTES.iter().any(|n| note.starts_with(n)) {
+        "unchanged"
+    } else {
+        "not_recognised"
+    }
+}
+
+/// Whether Nirvana's consequence of the row holds a term; empty without a
+/// Nirvana entry.
+fn nirvana_term(row: &str, consequence: &str, term: &str) -> &'static str {
+    if row == "no" || consequence.is_empty() {
+        EMPTY
+    } else {
+        yes_no(consequence.split(['&', ',']).any(|t| t == term))
+    }
+}
+
+/// The judgement columns of all rows, one vector per column.
+#[derive(Default)]
+struct Judgements {
+    /// record, variant_id, transcript_id, gene_name
+    identity: Vec<[String; 4]>,
+    variant_class: Vec<String>,
+    message_state: Vec<&'static str>,
+    tree_decay: Vec<&'static str>,
+    tree_frame: Vec<&'static str>,
+    tree_length: Vec<&'static str>,
+    exons_affected: Vec<String>,
+    protein_position: Vec<String>,
+    domain_hit: Vec<String>,
+    fraction: Vec<Option<f64>>,
+    start_state: Vec<&'static str>,
+    rescue_start_aa: Vec<String>,
+    scan_first_atg: Vec<String>,
+    stop_state: Vec<&'static str>,
+    nirvana_start_lost: Vec<&'static str>,
+    nirvana_stop_lost: Vec<&'static str>,
+    gate: Vec<Option<bool>>,
+    gate_sources: Vec<String>,
+    rare_downstream: Vec<Option<bool>>,
+    rare_affected: Vec<Option<bool>>,
+    large: Vec<bool>,
+    in_repeat: Vec<bool>,
+    /// sources of the PM1 regions the changed stretch touches; None without a changed stretch
+    pm1_regions: Vec<Option<Vec<String>>>,
+}
+
+/// The looked-up tables of pass 1.
+struct Lookups {
+    gate: HashMap<String, (bool, String)>,
+    exon_af: ExonAf,
+    repeats: Regions,
+    pm1_regions: Pm1Regions,
+}
+
+impl Judgements {
+    fn len(&self) -> usize {
+        self.message_state.len()
+    }
+
+    fn push(&mut self, r: &Row, look: &Lookups) {
+        let tx = bare(r.get("transcript_id"));
+        let (decay, frame_text) = (r.get("decay"), r.get("frame"));
+        let frame = tree_frame(frame_text);
+        let start = start_state(r.get("start_codon"), r.get("start_search"));
+        let stop = stop_state(r.get("stop_codon"), r.get("stop_status"), frame_text);
+        let decay_level = tree_decay(decay, frame);
+        let (position, affected) = (r.get("protein_position"), r.get("exons_affected"));
+        // 'a/L' means one residue when the stop codon is kept, else everything from a on
+        let to_end = stop != "kept";
+        self.identity.push(["record", "variant_id", "transcript_id", "gene_name"].map(|c| r.get(c).to_string()));
+        self.variant_class.push(r.get("variant_class").to_string());
+        self.message_state.push(message_state(decay, frame_text, start, r.get("note")));
+        self.tree_decay.push(decay_level);
+        self.tree_frame.push(frame);
+        self.tree_length.push(tree_length(frame, r.get("ref_protein_length"), r.get("alt_protein_length")));
+        self.exons_affected.push(affected.to_string());
+        self.protein_position.push(position.to_string());
+        self.domain_hit.push(r.get("functional_domain_hit").to_string());
+        self.fraction.push(truncate_fraction(position, to_end));
+        self.start_state.push(start);
+        self.rescue_start_aa.push(r.get("rescue_start_aa").to_string());
+        self.scan_first_atg.push(r.get("scan_first_atg").to_string());
+        self.stop_state.push(stop);
+        let (nirvana_row, consequence) = (r.get("nirvana_row"), r.get("nirvana_consequence"));
+        self.nirvana_start_lost.push(nirvana_term(nirvana_row, consequence, "start_lost"));
+        self.nirvana_stop_lost.push(nirvana_term(nirvana_row, consequence, "stop_lost"));
+        let gene = look.gate.get(tx);
+        self.gate.push(gene.map(|g| g.0));
+        self.gate_sources.push(gene.map_or(String::new(), |g| g.1.clone()));
+        // PriVA's downstream_exon_patho_af: any exon from the first affected one to the last exon
+        // is rare in pathogenic variants. Without an exon change the exon of the new stop is used;
+        // no exon text means the test fails.
+        self.rare_downstream.push(matches!(decay_level, "expected" | "escapes").then(|| {
+            let (first, total) = match exon_range(affected) {
+                Some((first, _, total)) => (Some(first), Some(total)),
+                None => {
+                    let digits: String = r.get("stop_exon").strip_prefix("ref_exon_").unwrap_or("")
+                        .chars().take_while(char::is_ascii_digit).collect();
+                    (digits.parse().ok(), int(r.get("ref_exon_count")).and_then(|n| usize::try_from(n).ok()))
+                }
+            };
+            matches!((first, total), (Some(a), Some(b)) if look.exon_af.downstream_rare(tx, a, b))
+        }));
+        // PriVA's exon test of an in-frame deletion: the affected exon text as key; an exon
+        // without pathogenic variants counts as rare
+        self.rare_affected.push((frame != "none").then(|| look.exon_af.by_exon_text(tx, affected) < EXON_PATHO_AF_THRESHOLD));
+        let span = match (int(r.get("pos")), int(r.get("end"))) { (Some(p), Some(e)) => Some((p, e)), _ => None };
+        self.large.push((affected.contains('-') && exon_range(affected).is_some())
+            || span.is_some_and(|(p, e)| e - p + 1 > LARGE_BASES));
+        self.in_repeat.push(span.is_some_and(|(p, e)| look.repeats.contains(r.get("chrom"), p, e))
+            || r.get("domains_hit").contains("Low_complexity"));
+        self.pm1_regions.push(changed_stretch(position, to_end)
+            .map(|(first, last)| look.pm1_regions.hit(tx, first, last).into_iter().map(String::from).collect()));
+    }
+}
+
+// ---- pass 2: the criteria of all rows, as conditions over the columns ----
+
+/// One yes or no per row.
+#[derive(Clone)]
+struct Mask(Vec<bool>);
+
+impl Mask {
+    fn of<T>(column: &[T], test: impl Fn(&T) -> bool) -> Mask {
+        Mask(column.iter().map(test).collect())
+    }
+    fn and(&self, other: &Mask) -> Mask {
+        Mask(self.0.iter().zip(&other.0).map(|(a, b)| *a && *b).collect())
+    }
+    fn or(&self, other: &Mask) -> Mask {
+        Mask(self.0.iter().zip(&other.0).map(|(a, b)| *a || *b).collect())
+    }
+    fn not(&self) -> Mask {
+        Mask(self.0.iter().map(|a| !*a).collect())
+    }
+}
+
+fn is(column: &[&'static str], value: &str) -> Mask {
+    Mask::of(column, |v| *v == value)
+}
+
+/// PVS1 of all rows. Each branch sets its rows once; a row in two branches
+/// is an error of the branch conditions, not of the data.
+struct Pvs1 {
+    /// None: not assessed
+    value: Vec<Option<i64>>,
+    reason: Vec<String>,
+    set: Vec<bool>,
+}
+
+impl Pvs1 {
+    fn put(&mut self, rows: &Mask, value: Option<i64>, reason: &str) -> Res<()> {
+        for (i, _) in rows.0.iter().enumerate().filter(|(_, m)| **m) {
+            if self.set[i] {
+                return Err(format!("row {}: the branches '{}' and '{}' both hold", i + 2, self.reason[i], reason));
+            }
+            (self.value[i], self.set[i]) = (value, true);
+            self.reason[i] = reason.to_string();
+        }
+        Ok(())
+    }
+}
+
+/// The three rungs shared by a new stop that escapes decay and a large
+/// in-frame deletion: Strong for a lost functional domain, or for an exon
+/// rare in pathogenic variants with 10% or more of the protein lost;
+/// Moderate for such an exon with less; else not met. `words`: the reasons
+/// of the four outcomes.
+fn rungs(p: &mut Pvs1, rows: &Mask, functional: &Mask, rare: &Mask, fraction: &[Option<f64>], words: [&str; 4]) -> Res<()> {
+    let ten = Mask::of(fraction, |f| f.is_some_and(|x| x >= TEN_PERCENT));
+    let less = Mask::of(fraction, |f| f.is_some_and(|x| x < TEN_PERCENT));
+    let other = rows.and(&functional.not());
+    let (much, little) = (other.and(rare).and(&ten), other.and(rare).and(&less));
+    p.put(&rows.and(functional), Some(3), words[0])?;
+    p.put(&much, Some(3), words[1])?;
+    p.put(&little, Some(2), words[2])?;
+    p.put(&other.and(&much.not()).and(&little.not()), Some(0), words[3])
+}
+
+/// The criteria columns.
+struct Criteria {
+    pvs1: Vec<Option<i64>>,
+    reason: Vec<String>,
+    pm4: Vec<Option<i64>>,
+    bp3: Vec<Option<i64>>,
+    basis: Vec<&'static str>,
+    pm1: Vec<Option<i64>>,
+    pm1_reason: Vec<String>,
+}
+
+fn criteria(j: &Judgements, regions_given: bool) -> Res<Criteria> {
+    let n = j.len();
+    // the facts of a row, each from one judgement column
+    let start_atg = is(&j.start_state, "lost_in_frame_atg");
+    let start_none = is(&j.start_state, "lost_no_atg");
+    let start_unsearched = is(&j.start_state, "lost_not_searched");
+    let start_lost = start_atg.or(&start_none).or(&start_unsearched);
+    let gate_open = Mask::of(&j.gate, |g| *g == Some(true));
+    let gate_closed = Mask::of(&j.gate, |g| *g == Some(false));
+    let gate_unknown = Mask::of(&j.gate, |g| g.is_none());
+    let functional = Mask::of(&j.domain_hit, |d| d == "yes");
+    let domain_known = Mask::of(&j.domain_hit, |d| d == "yes" || d == "no");
+    let over_ten = Mask::of(&j.fraction, |f| f.is_some_and(|x| x > TEN_PERCENT));
+    let rare_downstream = Mask::of(&j.rare_downstream, |r| *r == Some(true));
+    let rare_affected = Mask::of(&j.rare_affected, |r| *r == Some(true));
+    let (large, repeat) = (Mask(j.large.clone()), Mask(j.in_repeat.clone()));
+
+    // the branches: a changed protein read from the reference start codon ...
+    let body = is(&j.message_state, "changed").and(&start_lost.not());
+    let through = body.and(&is(&j.stop_state, "read_through"));
+    let rest = body.and(&through.not());
+    let expected = rest.and(&is(&j.tree_decay, "expected"));
+    let escapes = rest.and(&is(&j.tree_decay, "escapes"));
+    let new_stop = expected.or(&escapes);
+    let no_new_stop = rest.and(&is(&j.tree_decay, "no_new_stop"));
+    let stop_lost = no_new_stop.and(&is(&j.stop_state, "none_in_frame"));
+    let no_stop = no_new_stop.and(&is(&j.stop_state, "none"));
+    let in_frame = no_new_stop.and(&is(&j.stop_state, "kept"));
+    let shorter = in_frame.and(&is(&j.tree_length, "truncation"));
+    let longer = in_frame.and(&is(&j.tree_length, "elongation"));
+    let same = in_frame.and(&is(&j.tree_length, "substitution"));
+    let length_change = shorter.or(&longer);
+    // ... an unchanged protein, or a lost start codon
+    let unchanged = is(&j.message_state, "unchanged");
+
+    let mut p = Pvs1 { value: vec![None; n], reason: vec![String::new(); n], set: vec![false; n] };
+    // not assessed
+    p.put(&is(&j.message_state, "not_assessed").and(&start_unsearched.not()), None,
+        "nmd_projector did not assess the row")?;
+    p.put(&start_unsearched, None, "start codon lost: no start codon search in the nmd_projector table (needs 0.5.0)")?;
+    p.put(&is(&j.message_state, "whole_transcript_deleted"), None, "whole transcript deleted: PriVA has no rule")?;
+    p.put(&is(&j.message_state, "not_recognised"), None, "situation not recognised")?;
+    p.put(&no_stop, None, "no stop codon left: PriVA has no rule")?;
+    let needs_gate = new_stop.or(&shorter).or(&start_atg).or(&start_none);
+    p.put(&needs_gate.and(&gate_unknown), None, "transcript not in the gene gate table")?;
+    // a new stop codon: PriVA's frameshift and stop_gained branch
+    p.put(&new_stop.and(&gate_closed), Some(0), "gene gate closed")?;
+    p.put(&expected.and(&gate_open), Some(4), "new stop, decay expected")?;
+    rungs(&mut p, &escapes.and(&gate_open), &functional, &rare_downstream, &j.fraction,
+        ["decay escapes, functional domain lost", "decay escapes, 10% or more of the protein lost",
+            "decay escapes, under 10% of the protein lost", "decay escapes, exon condition not met"])?;
+    // in frame with the stop codon kept: PriVA's inframe_deletion branch for a large shorter protein
+    rungs(&mut p, &shorter.and(&large).and(&gate_open), &functional, &rare_affected, &j.fraction,
+        ["large in-frame deletion, intolerant domain lost", "large in-frame deletion, 10% or more of the protein lost",
+            "large in-frame deletion, under 10% of the protein lost", "large in-frame deletion, exon condition not met"])?;
+    p.put(&shorter.and(&gate_closed), Some(0), "gene gate closed")?;
+    p.put(&shorter.and(&large.not()).and(&gate_open), Some(0), "in-frame change")?;
+    p.put(&longer, Some(0), "in-frame change")?;
+    p.put(&same, Some(0), "same protein length")?;
+    // the stop codon read through or lost, and no change
+    p.put(&through, Some(0), "stop codon read through: the whole protein is kept and extended")?;
+    p.put(&stop_lost, Some(0), "stop codon lost: protein extended")?;
+    p.put(&unchanged, Some(0), "no protein change")?;
+    // a lost start codon: PriVA's adjust_pvs1_for_start_lost
+    let other_atg = start_atg.and(&gate_open);
+    p.put(&start_atg.and(&gate_closed), Some(0), "gene gate closed")?;
+    p.put(&other_atg.and(&over_ten).and(&functional), Some(3),
+        "start codon lost, another ATG in frame: over 10% of the protein and a functional domain lost")?;
+    p.put(&other_atg.and(&over_ten).and(&functional.not()), Some(2),
+        "start codon lost, another ATG in frame: over 10% of the protein lost")?;
+    p.put(&other_atg.and(&over_ten.not()).and(&functional), Some(2),
+        "start codon lost, another ATG in frame: functional domain lost")?;
+    p.put(&other_atg.and(&over_ten.not()).and(&functional.not()), Some(1),
+        "start codon lost, another ATG in frame: 10% of the protein or less lost, no functional domain")?;
+    p.put(&start_none.and(&gate_open), Some(4), "start codon lost, no other ATG in the reading frame")?;
+    p.put(&start_none.and(&gate_closed), Some(0), "gene gate closed")?;
+    // rows no branch holds
+    let unset = Mask::of(&p.set, |s| !*s);
+    p.put(&unset, None, "situation not recognised")?;
+
+    let assessed = Mask::of(&p.value, |v| v.is_some());
+    let below = |k: i64| Mask::of(&p.value, |v| v.is_some_and(|x| x < k));
+    // PM4 (PriVA's pm4_bp3_criteria): a length change in frame outside a repeat or in a functional
+    // domain, a stop codon lost or read through, or a new stop that escapes decay; only with
+    // PVS1 below moderate
+    let pm4_eligible = length_change.and(&below(3)).and(&repeat.not().or(&functional))
+        .or(&through).or(&stop_lost).or(&escapes);
+    let pm4_met = pm4_eligible.and(&below(2));
+    // BP3: a length change in frame inside a repeat, without a functional domain and without PM4
+    let bp3_met = length_change.and(&assessed).and(&repeat).and(&functional.not()).and(&pm4_met.not());
+    // a result the domain lookup could still raise
+    let lower = escapes.and(&gate_open).and(&below(3))
+        .or(&length_change.and(&assessed))
+        .or(&other_atg.and(&below(3)))
+        .and(&domain_known.not());
+    for (reason, _) in p.reason.iter_mut().zip(&lower.0).filter(|(_, l)| **l) {
+        reason.push_str("; domain lookup not assessed");
+    }
+    let strength = |met: &Mask, value: i64| -> Vec<Option<i64>> {
+        (0..n).map(|i| assessed.0[i].then(|| if met.0[i] { value } else { 0 })).collect()
+    };
+    let basis = (0..n).map(|i| match (assessed.0[i], lower.0[i]) {
+        (false, _) => "not_assessed",
+        (true, true) => "lower_bound",
+        (true, false) => "complete",
+    }).collect();
+
+    // PM1
+    let eligible_type = Mask::of(&j.variant_class, |c| PM1_VARIANT_CLASSES.contains(&c.as_str()));
+    let changes_protein = new_stop.or(&in_frame).or(&stop_lost).or(&through).or(&start_atg).or(&start_none);
+    let pvs1_met = Mask::of(&p.value, |v| v.is_some_and(|x| x > 0));
+    let (mut pm1, mut pm1_reason) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for i in 0..n {
+        let (value, reason) = if !assessed.0[i] {
+            (None, "PVS1 not assessed".to_string())
+        } else if !eligible_type.0[i] {
+            (Some(0), "SV type not eligible".to_string())
+        } else if !changes_protein.0[i] {
+            (Some(0), "no protein change".to_string())
+        } else if pvs1_met.0[i] {
+            (Some(0), "PVS1 met".to_string())
+        } else {
+            pm1_hits(j.gate[i], &j.domain_hit[i], j.pm1_regions[i].as_deref().unwrap_or(&[]), regions_given)
+        };
+        pm1.push(value);
+        pm1_reason.push(reason);
+    }
+    Ok(Criteria { pm4: strength(&pm4_met, 2), bp3: strength(&bp3_met, 1), pvs1: p.value, reason: p.reason, basis, pm1,
+        pm1_reason })
+}
+
+/// PM1 of a row that changes the protein without PVS1: met when a
+/// functional domain or a PM1 region is changed.
+fn pm1_hits(gate: Option<bool>, domain_hit: &str, regions: &[String], regions_given: bool) -> (Option<i64>, String) {
     let mut hits: Vec<String> = Vec::new();
     if domain_hit == "yes" {
         hits.push("functional domain".into());
     }
-    for source in hotspots {
-        hits.push(match *source { "hcseeker" => "mutational hotspot".into(), "rmc" => "missense-constrained region".into(),
-            other => other.to_string() });
+    for source in regions {
+        hits.push(match source.as_str() { "hcseeker" => "mutational hotspot".into(),
+            "rmc" => "missense-constrained region".into(), other => other.to_string() });
     }
     let why = match gate { Some(false) => "gene without loss-of-function history", Some(true) => "PVS1 not met in a gene with \
         loss-of-function history", None => "transcript not in the gene gate table" };
@@ -440,25 +734,6 @@ fn pm1(variant_class: &str, class: &str, pvs1: Option<i64>, gate: Option<bool>, 
         return (Some(0), reason);
     }
     (Some(2), format!("{} changed; {}", hits.join(" and "), why))
-}
-
-fn judge(r: &Row, class: &str, tx: &str, gate: Option<bool>, exon_af: &ExonAf, repeats: &Regions) -> Verdict {
-    match class {
-        "not_assessed" => not_assessed("nmd_projector did not assess the row"),
-        "other" => not_assessed("situation not recognised"),
-        "start_codon_lost" => not_assessed("start codon lost: PriVA's start-loss rule is not built here"),
-        "no_stop_codon_left" => not_assessed("no stop codon left: PriVA has no rule"),
-        "whole_transcript_deleted" => not_assessed("whole transcript deleted: PriVA has no rule"),
-        "truncation" | "in_frame_deletion" if gate.is_none() => not_assessed("transcript not in the gene gate table"),
-        "truncation" => truncation(r, tx, gate == Some(true), exon_af),
-        "in_frame_deletion" | "in_frame_insertion" =>
-            in_frame(r, tx, class == "in_frame_deletion", gate, exon_af, repeats),
-        "stop_lost" => Verdict { strengths: Some((0, 2, 0)), reason: "stop codon lost: protein extended".into(),
-            basis: "complete", ..Default::default() },
-        _ => Verdict { strengths: Some((0, 0, 0)), basis: "complete",
-            reason: if class == "no_protein_change" { "no protein change" } else { "same protein length" }.into(),
-            ..Default::default() },
-    }
 }
 
 pub fn run(a: Args) -> Res<()> {
@@ -489,68 +764,79 @@ pub fn run(a: Args) -> Res<()> {
             gate.insert(f[g[0]].clone(), (f[g[1]] == "yes", f[g[2]].clone()));
         }
     }
-    let exon_af = ExonAf::load(&a.exon_af, &wanted)?;
-    let pm1_regions = match &a.pm1_regions { Some(p) => Pm1Regions::load(p, &wanted)?, None => Pm1Regions::default() };
-    let repeats = Regions::load(&a.repeats, &chroms)?;
+    let look = Lookups { gate, exon_af: ExonAf::load(&a.exon_af, &wanted)?, repeats: Regions::load(&a.repeats, &chroms)?,
+        pm1_regions: match &a.pm1_regions { Some(p) => Pm1Regions::load(p, &wanted)?, None => Pm1Regions::default() } };
+
+    // pass 1: the judgement columns of every row
+    let mut j = Judgements::default();
+    let mut concepts = Table::open(&a.concepts, &NEEDED)?;
+    while let Some(f) = concepts.next()? {
+        j.push(&Row { f: &f, at: &at }, &look);
+    }
+    // pass 2: the criteria, column by column
+    let c = criteria(&j, a.pm1_regions.is_some())?;
 
     let mut counts = Tally::default();
-    let mut concepts = Table::open(&a.concepts, &NEEDED)?;
     let mut w = create(&a.out)?;
     put_str(&mut w, &columns)?;
     let no_score: Vec<String> = vec![EMPTY.to_string(); joined.len()];
-    while let Some(f) = concepts.next()? {
-        let r = Row { f: &f, at: &at };
-        let tx = bare(r.get("transcript_id"));
-        let class = effect_class(&r);
-        let gene = gate.get(tx);
-        let v = judge(&r, class, tx, gene.map(|g| g.0), &exon_af, &repeats);
+    for i in 0..j.len() {
         let answer = |b: Option<bool>| b.map_or(EMPTY, yes_no);
-        let fraction = v.fraction.map_or(EMPTY.to_string(), |x| format!("{:.4}", x));
-        let number = |pick: fn((i64, i64, i64)) -> i64| v.strengths.map_or(EMPTY.to_string(), |s| pick(s).to_string());
-        let (pvs1, pm4, bp3) = (number(|s| s.0), number(|s| s.1), number(|s| s.2));
-        let name = v.strengths.map_or("not_assessed", |s| label(s.0));
-        let truncating = class == "truncation";
-        let hotspots = match changed_stretch(r.get("protein_position"), truncating) {
-            Some((first, last)) => pm1_regions.hit(tx, first, last),
-            None => Vec::new(),
+        let number = |v: Option<i64>| v.map_or(EMPTY.to_string(), |x| x.to_string());
+        let fraction = j.fraction[i].map_or(EMPTY.to_string(), |x| format!("{:.4}", x));
+        let (pvs1, pm4, bp3, pm1) = (number(c.pvs1[i]), number(c.pm4[i]), number(c.bp3[i]), number(c.pm1[i]));
+        let name = c.pvs1[i].map_or("not_assessed", label);
+        let regions = match &j.pm1_regions[i] {
+            None => EMPTY.to_string(),
+            Some(sources) if sources.is_empty() => "no".to_string(),
+            Some(sources) => sources.join(","),
         };
-        let (pm1_value, pm1_reason) = pm1(r.get("variant_class"), class, v.strengths.map(|s| s.0), gene.map(|g| g.0),
-            r.get("functional_domain_hit"), &hotspots, a.pm1_regions.is_some());
-        let pm1_text = pm1_value.map_or(EMPTY.to_string(), |x| x.to_string());
-        let mut row: Vec<&str> = vec![or_empty(r.get("record")), or_empty(r.get("variant_id")),
-            or_empty(r.get("transcript_id")), or_empty(r.get("gene_name")), class,
-            gene.map_or(EMPTY, |g| yes_no(g.0)), gene.map_or(EMPTY, |g| g.1.as_str()),
-            or_empty(r.get("functional_domain_hit")), &fraction, answer(v.exon_rare), answer(v.large),
-            answer(v.in_repeat), &pvs1, name, or_empty(&v.reason), &pm4, &bp3, v.basis, &pm1_text, &pm1_reason];
+        let id = &j.identity[i];
+        let mut row: Vec<&str> = vec![or_empty(&id[0]), or_empty(&id[1]), or_empty(&id[2]), or_empty(&id[3]),
+            j.message_state[i], j.tree_decay[i], j.tree_frame[i], j.tree_length[i], or_empty(&j.exons_affected[i]),
+            or_empty(&j.protein_position[i]), or_empty(&j.domain_hit[i]), &fraction, j.start_state[i],
+            or_empty(&j.rescue_start_aa[i]), or_empty(&j.scan_first_atg[i]), j.stop_state[i], j.nirvana_start_lost[i],
+            j.nirvana_stop_lost[i], answer(j.gate[i]), or_empty(&j.gate_sources[i]), answer(j.rare_downstream[i]),
+            answer(j.rare_affected[i]), yes_no(j.large[i]), yes_no(j.in_repeat[i]), &regions, &pvs1, name,
+            or_empty(&c.reason[i]), &pm4, &bp3, c.basis[i], &pm1, &c.pm1_reason[i]];
         if a.annotsv.is_some() {
-            let values = annotsv.get(or_empty(r.get("variant_id")));
+            let values = annotsv.get(or_empty(&id[1]));
             counts.add(if values.is_some() { "annotsv_scored_rows" } else { "annotsv_rows_without_score" }, 1);
             row.extend(values.unwrap_or(&no_score).iter().map(String::as_str));
         }
         put_str(&mut w, &row)?;
         counts.add("rows", 1);
-        counts.add(format!("effect_class:{}", class), 1);
-        counts.add(format!("pvs1:{}", name), 1);
-        counts.add(format!("criteria_basis:{}", v.basis), 1);
-        if let Some((_, pm4, bp3)) = v.strengths {
-            if pm4 > 0 {
-                counts.add("pm4_met", 1);
-            }
-            if bp3 > 0 {
-                counts.add("bp3_met", 1);
+        counts.add(format!("message_state:{}", j.message_state[i]), 1);
+        if j.message_state[i] == "changed" {
+            counts.add(format!("tree:{}/{}/{}", j.tree_decay[i], j.tree_frame[i], j.tree_length[i]), 1);
+        }
+        counts.add(format!("start_codon_state:{}", j.start_state[i]), 1);
+        counts.add(format!("stop_codon_state:{}", j.stop_state[i]), 1);
+        for (term, value) in [("start_lost", j.nirvana_start_lost[i]), ("stop_lost", j.nirvana_stop_lost[i])] {
+            if value == "yes" {
+                let state = if term == "start_lost" { j.start_state[i] } else { j.stop_state[i] };
+                counts.add(format!("nirvana_{}:{}", term, state), 1);
             }
         }
-        if pm1_value == Some(2) {
+        counts.add(format!("pvs1:{}", name), 1);
+        counts.add(format!("criteria_basis:{}", c.basis[i]), 1);
+        if c.pm4[i] == Some(2) {
+            counts.add("pm4_met", 1);
+        }
+        if c.bp3[i] == Some(1) {
+            counts.add("bp3_met", 1);
+        }
+        if c.pm1[i] == Some(2) {
             counts.add("pm1_met", 1);
-            counts.add(format!("pm1_met:{}", if gene.map(|g| g.0) == Some(false) { "gene_without_lof_history" } else {
+            counts.add(format!("pm1_met:{}", if j.gate[i] == Some(false) { "gene_without_lof_history" } else {
                 "pvs1_not_met_in_a_gene_with_lof_history" }), 1);
         }
     }
     w.flush().map_err(|e| e.to_string())?;
     let mut items = counts.rows();
-    items.push(item("transcripts_in_gate_table", gate.len()));
+    items.push(item("transcripts_in_gate_table", look.gate.len()));
     items.push(item("pm1_region_table_given", yes_no(a.pm1_regions.is_some())));
-    items.push(item("transcripts_with_a_pm1_region", pm1_regions.0.len()));
+    items.push(item("transcripts_with_a_pm1_region", look.pm1_regions.0.len()));
     write_items(&a.counts, &items)
 }
 
@@ -566,6 +852,8 @@ mod tests {
         assert_eq!(truncate_fraction("10/100", false), Some(0.01));
         assert_eq!(truncate_fraction("?-5/100", false), None);
         assert_eq!(truncate_fraction("5/0", true), None);
+        // a lost start codon with the ATG of residue 35: the 34 residues before it
+        assert_eq!(truncate_fraction("1-34/403", false), Some(34.0 / 403.0));
     }
 
     #[test]
@@ -595,6 +883,193 @@ mod tests {
     }
 
     #[test]
+    fn the_levels_of_one_row() {
+        // levels 1 to 3 of a frameshift whose new stop comes later than the reference stop
+        assert_eq!(tree_frame("frameshift"), "frameshift");
+        assert_eq!(tree_decay("escapes", "frameshift"), "escapes");
+        assert_eq!(tree_length("frameshift", "100", "112"), "elongation");
+        // a changed protein without a new stop codon is the third branch of level 1
+        assert_eq!(tree_decay("not_applicable", tree_frame("in_frame")), "no_new_stop");
+        assert_eq!(tree_decay("not_applicable", tree_frame("no_protein_change")), "none");
+        assert_eq!(tree_length("in_frame", "100", "100"), "substitution");
+        assert_eq!(tree_length("none", "100", "90"), "none");
+        // level 5
+        assert_eq!(start_state("lost", "in_frame_atg"), "lost_in_frame_atg");
+        assert_eq!(start_state("lost_by_exon_skipping", "none"), "lost_no_atg");
+        assert_eq!(start_state("lost", ""), "lost_not_searched");
+        assert_eq!(start_state("absent", ""), "absent");
+        assert_eq!(stop_state("read_through", "new", "in_frame_new_stop"), "read_through");
+        assert_eq!(stop_state("none", "none", "in_frame_stop_lost"), "none_in_frame");
+        assert_eq!(stop_state("none", "none", "in_frame"), "none");
+        assert_eq!(stop_state("", "", ""), EMPTY);
+        // level 0
+        assert_eq!(message_state("not_applicable", "in_frame", "lost_in_frame_atg", ""), "changed");
+        assert_eq!(message_state("not_applicable", "", "lost_no_atg", ""), "no_protein");
+        assert_eq!(message_state("not_applicable", "", "kept", "whole transcript deleted"), "whole_transcript_deleted");
+        assert_eq!(message_state("not_applicable", "", "kept", "inversion inside an intron: no exon change"), "unchanged");
+        assert_eq!(message_state("not_applicable", "", "kept", "no exon of the transcript is left"), "not_recognised");
+        // Nirvana's own terms
+        assert_eq!(nirvana_term("yes", "splice_donor_variant&start_lost&intron_variant", "start_lost"), "yes");
+        assert_eq!(nirvana_term("yes", "frameshift_variant", "stop_lost"), "no");
+        assert_eq!(nirvana_term("no", "", "stop_lost"), EMPTY);
+    }
+
+    /// One row of judgements; `set` changes the defaults (a deletion in a
+    /// gene with the gate open, protein unchanged).
+    fn judgements(rows: &[&dyn Fn(&mut Judgements)]) -> Judgements {
+        let mut all = Judgements::default();
+        for set in rows {
+            let mut j = Judgements::default();
+            j.identity.push(Default::default());
+            j.variant_class.push("deletion".into());
+            j.message_state.push("changed");
+            j.tree_decay.push("no_new_stop");
+            j.tree_frame.push("in_frame");
+            j.tree_length.push("truncation");
+            j.exons_affected.push("4/9".into());
+            j.protein_position.push("100-250/1000".into());
+            j.domain_hit.push("no".into());
+            j.fraction.push(Some(0.151));
+            j.start_state.push("kept");
+            j.rescue_start_aa.push(String::new());
+            j.scan_first_atg.push(String::new());
+            j.stop_state.push("kept");
+            j.nirvana_start_lost.push("no");
+            j.nirvana_stop_lost.push("no");
+            j.gate.push(Some(true));
+            j.gate_sources.push("loeuf".into());
+            j.rare_downstream.push(None);
+            j.rare_affected.push(Some(true));
+            j.large.push(true);
+            j.in_repeat.push(false);
+            j.pm1_regions.push(Some(Vec::new()));
+            set(&mut j);
+            macro_rules! append { ($($f:ident),*) => { $(all.$f.append(&mut j.$f);)* } }
+            append!(identity, variant_class, message_state, tree_decay, tree_frame, tree_length, exons_affected,
+                protein_position, domain_hit, fraction, start_state, rescue_start_aa, scan_first_atg, stop_state,
+                nirvana_start_lost, nirvana_stop_lost, gate, gate_sources, rare_downstream, rare_affected, large,
+                in_repeat, pm1_regions);
+        }
+        all
+    }
+
+    fn new_stop(j: &mut Judgements, decay: &'static str) {
+        (j.tree_decay[0], j.tree_frame[0], j.stop_state[0]) = (decay, "frameshift", "new");
+        (j.rare_downstream[0], j.fraction[0]) = (Some(true), Some(0.9));
+    }
+
+    #[test]
+    fn a_new_stop_codon() {
+        let j = judgements(&[
+            &|j| new_stop(j, "expected"),
+            &|j| new_stop(j, "escapes"),
+            &|j| { new_stop(j, "escapes"); j.fraction[0] = Some(0.05) },
+            &|j| { new_stop(j, "escapes"); j.rare_downstream[0] = Some(false) },
+            &|j| { new_stop(j, "escapes"); j.gate[0] = Some(false) },
+            &|j| { new_stop(j, "expected"); j.gate[0] = None },
+            &|j| { new_stop(j, "escapes"); j.fraction[0] = Some(0.05); j.domain_hit[0] = String::new() },
+            // a frameshift with a longer protein goes down the same rungs; the column shows the elongation
+            &|j| { new_stop(j, "escapes"); j.tree_length[0] = "elongation"; j.domain_hit[0] = "yes".into() },
+        ]);
+        let c = criteria(&j, true).unwrap();
+        assert_eq!(c.pvs1, [Some(4), Some(3), Some(2), Some(0), Some(0), None, Some(2), Some(3)]);
+        assert_eq!(c.pm4, [Some(0), Some(0), Some(0), Some(2), Some(2), None, Some(0), Some(0)]);
+        assert_eq!(c.basis, ["complete", "complete", "complete", "complete", "complete", "not_assessed", "lower_bound",
+            "complete"]);
+        assert_eq!(c.reason[5], "transcript not in the gene gate table");
+        assert_eq!(c.reason[6], "decay escapes, under 10% of the protein lost; domain lookup not assessed");
+    }
+
+    #[test]
+    fn in_frame_with_the_stop_codon_kept() {
+        let j = judgements(&[
+            &|_| {},
+            &|j| j.domain_hit[0] = "yes".into(),
+            &|j| j.fraction[0] = Some(0.021),
+            &|j| j.large[0] = false,
+            &|j| { j.large[0] = false; j.in_repeat[0] = true },
+            &|j| { j.large[0] = false; j.in_repeat[0] = true; j.domain_hit[0] = "yes".into() },
+            &|j| j.gate[0] = Some(false),
+            &|j| j.gate[0] = None,
+            &|j| { j.tree_length[0] = "elongation"; j.gate[0] = None },
+            &|j| j.tree_length[0] = "substitution",
+            &|j| j.tree_length[0] = "none",
+        ]);
+        let c = criteria(&j, true).unwrap();
+        assert_eq!(c.pvs1, [Some(3), Some(3), Some(2), Some(0), Some(0), Some(0), Some(0), None, Some(0), Some(0), None]);
+        assert_eq!(c.pm4, [Some(0), Some(0), Some(0), Some(2), Some(0), Some(2), Some(2), None, Some(2), Some(0), None]);
+        assert_eq!(c.bp3, [Some(0), Some(0), Some(0), Some(0), Some(1), Some(0), Some(0), None, Some(0), Some(0), None]);
+        assert_eq!(c.reason[6], "gene gate closed");
+        assert_eq!(c.reason[9], "same protein length");
+        assert_eq!(c.reason[10], "situation not recognised");
+    }
+
+    fn start_lost(j: &mut Judgements, residue: &str, fraction: f64) {
+        (j.start_state[0], j.fraction[0]) = ("lost_in_frame_atg", Some(fraction));
+        j.rescue_start_aa[0] = residue.into();
+    }
+
+    #[test]
+    fn a_lost_start_codon_by_privas_rule() {
+        let j = judgements(&[
+            // PriVA's strength_tree: (over 10%, domain) 3; one of the two 2; neither 1; gate closed 0
+            &|j| { start_lost(j, "201", 0.2); j.domain_hit[0] = "yes".into() },
+            &|j| start_lost(j, "201", 0.2),
+            &|j| { start_lost(j, "101", 0.1); j.domain_hit[0] = "yes".into() },
+            &|j| start_lost(j, "35", 0.084),
+            &|j| { start_lost(j, "35", 0.084); j.gate[0] = Some(false) },
+            &|j| { start_lost(j, "35", 0.084); j.gate[0] = None },
+            // no other ATG: no protein
+            &|j| { j.start_state[0] = "lost_no_atg"; j.message_state[0] = "no_protein" },
+            &|j| { j.start_state[0] = "lost_no_atg"; j.message_state[0] = "no_protein"; j.gate[0] = Some(false) },
+            // a table of nmd_projector before 0.5.0
+            &|j| { j.start_state[0] = "lost_not_searched"; j.message_state[0] = "not_assessed" },
+            // the row is also a large shorter in-frame protein in a repeat: the start rule alone decides
+            &|j| { start_lost(j, "35", 0.084); j.in_repeat[0] = true },
+        ]);
+        let c = criteria(&j, true).unwrap();
+        assert_eq!(c.pvs1, [Some(3), Some(2), Some(2), Some(1), Some(0), None, Some(4), Some(0), None, Some(1)]);
+        assert!(c.pm4.iter().zip(&c.bp3).all(|(a, b)| matches!((a, b), (Some(0), Some(0)) | (None, None))));
+        assert_eq!(c.reason[6], "start codon lost, no other ATG in the reading frame");
+        assert!(c.reason[8].starts_with("start codon lost: no start codon search"));
+        // PM1: gate closed, PVS1 not met, a functional domain in the lost front stretch
+        let j = judgements(&[&|j| { start_lost(j, "35", 0.084); j.gate[0] = Some(false); j.domain_hit[0] = "yes".into() }]);
+        assert_eq!(criteria(&j, true).unwrap().pm1, [Some(2)]);
+    }
+
+    #[test]
+    fn the_stop_codon_read_through_lost_or_gone() {
+        let j = judgements(&[
+            // read through to a later stop: nmd_projector calls it a new stop that escapes decay
+            &|j| { new_stop(j, "escapes"); j.stop_state[0] = "read_through"; j.tree_length[0] = "elongation" },
+            // read through without a later stop
+            &|j| { j.stop_state[0] = "read_through"; j.tree_length[0] = "elongation" },
+            &|j| j.stop_state[0] = "none_in_frame",
+            &|j| j.stop_state[0] = "none",
+        ]);
+        let c = criteria(&j, true).unwrap();
+        assert_eq!(c.pvs1, [Some(0), Some(0), Some(0), None]);
+        assert_eq!(c.pm4, [Some(2), Some(2), Some(2), None]);
+        assert_eq!(c.reason[3], "no stop codon left: PriVA has no rule");
+    }
+
+    #[test]
+    fn rows_without_a_changed_protein() {
+        let j = judgements(&[
+            &|j| j.message_state[0] = "unchanged",
+            &|j| j.message_state[0] = "whole_transcript_deleted",
+            &|j| j.message_state[0] = "not_assessed",
+            &|j| j.message_state[0] = "not_recognised",
+        ]);
+        let c = criteria(&j, true).unwrap();
+        assert_eq!(c.pvs1, [Some(0), None, None, None]);
+        assert_eq!(c.reason, ["no protein change", "whole transcript deleted: PriVA has no rule",
+            "nmd_projector did not assess the row", "situation not recognised"]);
+        assert_eq!(c.pm1_reason[0], "no protein change");
+        assert_eq!(c.pm1[1], None);
+    }
+
+    #[test]
     fn pm1_for_sv_records() {
         let mut regions = Pm1Regions::default();
         regions.0.insert("T".into(), vec![("hcseeker".into(), 100, 110), ("rmc".into(), 300, 400)]);
@@ -604,25 +1079,25 @@ mod tests {
         assert_eq!(changed_stretch("27/403", true), Some((27, 403)));
         assert_eq!(changed_stretch("55-70/403", false), Some((55, 70)));
         assert_eq!(changed_stretch("55/403", false), Some((55, 55)));
-        // a deletion that truncates the protein in a gene without loss-of-function history, domain lost
-        let (v, why) = pm1("deletion", "truncation", Some(0), Some(false), "yes", &[], false);
-        assert_eq!((v, why.as_str()), (Some(2), "functional domain changed; gene without loss-of-function history"));
-        // a hotspot alone is enough; PVS1 at any strength blocks; a duplication is not eligible
-        assert_eq!(pm1("inversion", "in_frame_same_length", Some(0), Some(true), "no", &["hcseeker"], true).0, Some(2));
-        assert_eq!(pm1("deletion", "truncation", Some(1), Some(true), "yes", &["rmc"], true).0, Some(0));
-        assert_eq!(pm1("tandem_duplication", "truncation", Some(0), Some(false), "yes", &[], true).0, Some(0));
-        assert_eq!(pm1("deletion", "no_protein_change", Some(0), Some(false), "yes", &[], true).0, Some(0));
-        assert_eq!(pm1("deletion", "in_frame_deletion", Some(0), Some(false), "no", &[], true).0, Some(0));
-        // PVS1 not assessed: PM1 not assessed
-        assert_eq!(pm1("deletion", "start_codon_lost", None, Some(false), "yes", &[], true).0, None);
-    }
-
-    #[test]
-    fn strong_moderate_or_neither() {
-        assert_eq!(by_domain_exon_length(true, false, None).map(|x| x.0), Some(3));
-        assert_eq!(by_domain_exon_length(false, true, Some(0.1)).map(|x| x.0), Some(3));
-        assert_eq!(by_domain_exon_length(false, true, Some(0.0999)).map(|x| x.0), Some(2));
-        assert_eq!(by_domain_exon_length(false, false, Some(0.9)), None);
-        assert_eq!(by_domain_exon_length(false, true, None), None);
+        let closed = |j: &mut Judgements| { new_stop(j, "escapes"); j.gate[0] = Some(false) };
+        let j = judgements(&[
+            // a deletion that truncates the protein in a gene without loss-of-function history, domain lost
+            &|j| { closed(j); j.domain_hit[0] = "yes".into() },
+            // a hotspot alone is enough
+            &|j| { j.variant_class[0] = "inversion".into(); j.tree_length[0] = "substitution";
+                j.pm1_regions[0] = Some(vec!["hcseeker".into()]) },
+            // PVS1 at any strength blocks
+            &|j| { new_stop(j, "escapes"); j.pm1_regions[0] = Some(vec!["rmc".into()]) },
+            // a duplication is not eligible
+            &|j| { closed(j); j.domain_hit[0] = "yes".into(); j.variant_class[0] = "tandem_duplication".into() },
+            &|j| { j.message_state[0] = "unchanged"; j.domain_hit[0] = "yes".into() },
+            &|j| { j.large[0] = false; j.gate[0] = Some(false) },
+        ]);
+        let c = criteria(&j, true).unwrap();
+        assert_eq!(c.pm1, [Some(2), Some(2), Some(0), Some(0), Some(0), Some(0)]);
+        assert_eq!(c.pm1_reason[0], "functional domain changed; gene without loss-of-function history");
+        assert_eq!(c.pm1_reason[2], "PVS1 met");
+        assert_eq!(c.pm1_reason[3], "SV type not eligible");
+        assert_eq!(c.pm1_reason[5], "no functional domain or PM1 region changed");
     }
 }

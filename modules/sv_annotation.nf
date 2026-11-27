@@ -37,6 +37,11 @@ process NMD_PROJECTOR {
     bash "${nmd_repo}/nmd_projector.sh" -v kept.vcf.gz -f "${fasta}" \\
         -a "${annotation}" -g ${params.nmd_transcript_set} \\
         -t ${task.cpus} -b "${bin}" -o run
+    # the start codon search and the stop_codon column are read downstream
+    if ! head -1 run/nmd_projector.tsv | tr '\\t' '\\n' | grep -qx start_search; then
+        echo "nmd_projector 0.5.0 or later is needed: \$("${bin}" --version)" >&2
+        exit 1
+    fi
     mv run/nmd_projector.tsv "${stem}_NMD_Projector.tsv"
     mv run/nmd_projector.log "${stem}_NMD_Projector.log"
     printf 'count\\tvalue\\nnmd_projector\\t%s\\nkept_records\\t%s\\nrows\\t%s\\n' \\

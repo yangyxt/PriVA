@@ -48,7 +48,7 @@ pub struct Args {
     /// Class tables of sv-class (made without --phase)
     #[arg(long, num_args = 1.., required = true)]
     pub class: Vec<String>,
-    /// VCFs holding the genotypes of the classed records (after reference-fill)
+    /// VCFs holding the genotypes of the classed records
     #[arg(long, num_args = 1.., required = true)]
     pub vcf: Vec<String>,
     #[arg(long)]

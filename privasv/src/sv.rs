@@ -38,10 +38,6 @@
 //!   BP2, PM3  PriVA's bp2_pm3_criteria_with on the phase against a
 //!         pathogenic variant of the same gene (--phase, the table of
 //!         sv-phase); without the table 0
-//!   PS2, PM6  with --de-novo-evidence the parents' genotypes are read
-//!         from that family evidence (the one made before the reference
-//!         fill), so that a filled-in 0/0 of a parent cannot make a record
-//!         look new; everything else reads --evidence.
 //! Inheritance comes from PriVA's condition cache, summed per gene.
 use crate::io::{create, field, put, put_str, read_ids, write_counts, Res, Tsv};
 use clap::Args as ClapArgs;
@@ -81,10 +77,6 @@ pub struct Args {
     /// Table of sv-phase (variant_id, family, in_cis_pathogenic, in_trans_pathogenic)
     #[arg(long)]
     pub phase: Option<String>,
-    /// Family evidence whose parental genotypes decide PS2 and PM6 (the
-    /// evidence made before the reference fill)
-    #[arg(long)]
-    pub de_novo_evidence: Option<String>,
     #[arg(long)]
     pub out: String,
     #[arg(long)]
@@ -477,18 +469,6 @@ pub fn run(a: Args) -> Res<()> {
             phase.insert((field(&r, c[0]).to_string(), field(&r, c[1]).to_string()), (n(2), n(3)));
         }
     }
-    // (record, family) -> father and mother as the caller saw them
-    let mut called_parents: HashMap<(String, String), (String, String)> = HashMap::new();
-    if let Some(p) = &a.de_novo_evidence {
-        let mut t = Tsv::open(p)?;
-        let c: Vec<usize> = ["variant_id", "family", "father_status", "mother_status"].iter().map(|n| t.col(n))
-            .collect::<Res<Vec<_>>>()?;
-        while let Some(r) = t.row()? {
-            if keep.as_ref().is_some_and(|k| !k.contains(field(&r, c[0]))) { continue; }
-            called_parents.insert((field(&r, c[0]).to_string(), field(&r, c[1]).to_string()),
-                (field(&r, c[2]).to_string(), field(&r, c[3]).to_string()));
-        }
-    }
     let mut e = Tsv::open(&a.evidence)?;
     let ec: Vec<usize> = ["variant_id", "family", "chrom_type", "proband_sex", "proband_zygosity", "father_status",
         "mother_status", "affected_noncarriers", "unaffected_carriers", "source"].iter().map(|n| e.col(n)).collect::<Res<Vec<_>>>()?;
@@ -505,11 +485,7 @@ pub fn run(a: Args) -> Res<()> {
         let f = freq.get(&id);
         let af_zero = f.map_or(true, |f| f.status != "matched" || f.af.map_or(true, |x| x == 0.0));
         let family = field(&r, ec[1]).to_string();
-        // with --de-novo-evidence a pair that table lacks gets no PS2 or PM6
-        let (father, mother) = match &a.de_novo_evidence {
-            Some(_) => called_parents.get(&(id.clone(), family.clone())).map_or(("missing", "missing"), |(f, m)| (f.as_str(), m.as_str())),
-            None => (field(&r, ec[5]), field(&r, ec[6])),
-        };
+        let (father, mother) = (field(&r, ec[5]), field(&r, ec[6]));
         let (ps2, pm6) = de_novo(ct, field(&r, ec[3]), field(&r, ec[4]), father, mother, af_zero);
         let (cis, trans) = phase.get(&(id.clone(), family.clone())).copied().unwrap_or((false, false));
         let rows = crit.get(&id);
@@ -569,7 +545,6 @@ pub fn run(a: Args) -> Res<()> {
     v.insert(4, ("controls_table_given".into(), given(&a.controls)));
     v.insert(5, ("pp1_table_given".into(), given(&a.pp1)));
     v.insert(6, ("phase_table_given".into(), given(&a.phase)));
-    v.insert(7, ("de_novo_genotypes".into(), if a.de_novo_evidence.is_some() { "as_called" } else { "as_in_the_evidence" }.to_string()));
     write_counts(&a.counts, &v)
 }
 

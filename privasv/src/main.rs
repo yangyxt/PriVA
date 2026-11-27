@@ -29,7 +29,6 @@ mod pp1;
 mod priva_cache;
 mod query;
 mod rank;
-mod reference;
 mod sites;
 mod spans;
 mod stix_check;
@@ -65,12 +64,6 @@ enum Cmd {
     SvRank(rank::Args),
     /// PS3, BS3, PP5 and BP6 of SV records from the ClinVar entries of the Nirvana JSON
     ClinvarCriteria(clinvar::Args),
-    /// The listed records of a VCF, with their genotypes
-    KeepRecords(reference::KeepArgs),
-    /// One person's gVCF depth at the breakpoints of the given records
-    BreakpointDepth(reference::DepthArgs),
-    /// Missing genotypes set to reference where the depth tables allow it
-    ReferenceFill(reference::FillArgs),
     /// The --fields a workflow step gives to nirvana-query
     NirvanaFields(query::FieldsArgs),
     /// Protein domain spans from Ensembl core tables
@@ -149,9 +142,6 @@ fn main() {
         Cmd::NirvanaFields(a) => query::fields(a),
         Cmd::ClinvarCriteria(a) => clinvar::run(a),
         Cmd::SvRank(a) => rank::run(a),
-        Cmd::KeepRecords(a) => reference::keep(a),
-        Cmd::BreakpointDepth(a) => reference::depth(a),
-        Cmd::ReferenceFill(a) => reference::fill(a),
         Cmd::DomainSpans(a) => spans::run(a),
         Cmd::DomainFunction(a) => domain_function::run(a),
         Cmd::PrivaIntolerantList(a) => priva_cache::intolerant_list(a),

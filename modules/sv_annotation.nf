@@ -121,106 +121,6 @@ process PRIVA_CACHE_ANNOTATION {
     """
 }
 
-// ---- reference genotypes from each person's gVCF (24 November 2026) ----
-// In a merged cohort SV file a person without the record has a missing
-// genotype, not 0/0 (each person's SV file reports its own records only).
-// For the records the STIX filter kept: the kept records with their
-// genotypes, each person's gVCF depth at their breakpoints, the fill, and
-// the family evidence again with the filled genotypes (user, 23 November
-// 2026: "check the depth of SV event's breakpoints, if >= 10, then we can
-// manually update ./. to 0/0").
-process KEPT_RECORDS_VCF {
-    tag "${stem}"
-    memory params.judge_memory
-    time params.judge_time
-
-    input:
-    tuple val(stem), path(vcf), path(ids)
-
-    output:
-    tuple val(stem), path("${stem}_Kept.vcf.gz"), emit: vcf
-
-    script:
-    """
-    privasv keep-records --vcf "${vcf}" --keep-ids "${ids}" \\
-        --out "${stem}_Kept.vcf.gz"
-    """
-}
-
-process BREAKPOINT_DEPTH {
-    tag "${stem}:${person}"
-    memory '4 GB'
-    time params.judge_time
-
-    input:
-    tuple val(stem), path(kept_vcf), val(person), path(gvcf)
-
-    output:
-    tuple val(stem), path("${stem}_${person}_Breakpoint_Depth.tsv.gz"), emit: table
-
-    script:
-    """
-    privasv breakpoint-depth --vcf "${kept_vcf}" --gvcf "${gvcf}" \\
-        --person "${person}" \\
-        --out "${stem}_${person}_Breakpoint_Depth.tsv.gz"
-    """
-}
-
-process REFERENCE_FILL {
-    tag "${stem}"
-    publishDir params.outdir, mode: 'copy'
-    memory params.judge_memory
-    time params.judge_time
-
-    input:
-    tuple val(stem), path(kept_vcf), path(depth, stageAs: 'depth/*'),
-        path(cohort_vcf)
-
-    output:
-    tuple val(stem), path("${stem}_Kept_Filled.vcf.gz"), emit: vcf
-    path "${stem}_Reference_Fill.tsv.gz", emit: table
-    path "${stem}_Reference_Fill_Counts.tsv", emit: counts
-
-    script:
-    def pass = params.reference_need_pass ? '--need-pass' : ''
-    def block = params.reference_block_only ? '--block-only' : ''
-    """
-    privasv reference-fill --vcf "${kept_vcf}" \\
-        --cohort-vcf "${cohort_vcf}" --depth depth/* \\
-        --min-depth ${params.reference_min_depth} \\
-        --min-gq ${params.reference_min_gq} ${pass} ${block} \\
-        --window ${params.reference_window} \\
-        --out "${stem}_Kept_Filled.vcf.gz" \\
-        --out-table "${stem}_Reference_Fill.tsv" \\
-        --counts "${stem}_Reference_Fill_Counts.tsv"
-    gzip -n "${stem}_Reference_Fill.tsv"
-    """
-}
-
-process FAMILY_EVIDENCE_FILLED {
-    tag "${stem}"
-    publishDir params.outdir, mode: 'copy'
-    memory params.judge_memory
-    time params.judge_time
-
-    input:
-    tuple val(stem), path(vcf)
-    path ped
-
-    output:
-    tuple val(stem), path("${stem}_Filled_Family_Evidence.tsv.gz"), emit: evidence
-    path "${stem}_Filled_Family_Counts.tsv", emit: counts
-
-    script:
-    """
-    privasv family --vcf "${vcf}" --ped "${ped}" --kind sv \\
-        --out-evidence "${stem}_Filled_Family_Evidence.tsv" \\
-        --out-cohort cohort.tsv --out-ids ids.txt \\
-        --counts "${stem}_Filled_Family_Counts.tsv"
-    gzip -n "${stem}_Filled_Family_Evidence.tsv"
-    """
-}
-
 // PS3, BS3, PP5 and BP6 from the ClinVar entries the Nirvana JSON gives
 // the kept records (read through the index).
 process CLINVAR_CRITERIA {
@@ -253,8 +153,8 @@ process CLINVAR_CRITERIA {
 // constraint and ClinGen haploinsufficiency per gene, for the ranking.
 // ---- PriVA's control counts, PP1 and phase (24 November 2026) ----
 // The cohort's own unaffected people as controls (PriVA's fallback when no
-// control VCF is given): allele counts per kept record, from the VCF with
-// the filled reference genotypes when there is one.
+// control VCF is given): allele counts per kept record, from the cohort
+// VCF as the caller reported its genotypes.
 process COHORT_CONTROLS {
     tag "${stem}"
     publishDir params.outdir, mode: 'copy'

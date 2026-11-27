@@ -6,10 +6,6 @@ include { NIRVANA_READER } from './modules/nirvana_reader'
 include { NIRVANA_INDEX } from './modules/nirvana_reader'
 include { NMD_PROJECTOR } from './modules/sv_annotation'
 include { PRIVA_CACHE_ANNOTATION } from './modules/sv_annotation'
-include { KEPT_RECORDS_VCF } from './modules/sv_annotation'
-include { BREAKPOINT_DEPTH } from './modules/sv_annotation'
-include { REFERENCE_FILL } from './modules/sv_annotation'
-include { FAMILY_EVIDENCE_FILLED } from './modules/sv_annotation'
 include { CLINVAR_CRITERIA } from './modules/sv_annotation'
 include { GENE_VALUES } from './modules/sv_annotation'
 include { COHORT_CONTROLS } from './modules/sv_annotation'
@@ -97,23 +93,6 @@ def pm1Regions() {
         }
     }
     return []
-}
-
-// The people and their gVCFs of --gvcf_table (columns sample, gvcf; a file
-// name without a folder is looked up beside the table).
-def gvcfRows() {
-    def table = file(params.gvcf_table, checkIfExists: true)
-    def lines = table.readLines().findAll { l -> l.trim() && !l.startsWith('#') }
-    def head = lines[0].split('\t') as List
-    def (si, gi) = [head.indexOf('sample'), head.indexOf('gvcf')]
-    if( si < 0 || gi < 0 ) {
-        error "--gvcf_table ${table.name}: columns sample and gvcf are needed"
-    }
-    return lines.drop(1).collect { l ->
-        def f = l.split('\t', -1)
-        def g = f[gi].startsWith('/') ? f[gi] : "${table.parent}/${f[gi]}"
-        tuple(f[si], file(g, checkIfExists: true))
-    }
 }
 
 // The evidence files of a STIX index: STIX opens them at query time by
@@ -308,10 +287,9 @@ workflow {
         // 10 the annotations looked up in the PriVA cache bundle (domains,
         //    expression, PVS1/PM4/BP3 criteria)
         // 11 class by PriVA's rules
-        // and, since 24 November: before the class, reference genotypes
-        // for the kept records from each person's gVCF depth at the
-        // breakpoints (--gvcf_table) and the ClinVar criteria from the
-        // JSON; after it, PriVA's ranking per family and the candidates.
+        // and, since 24 November: before the class, the ClinVar criteria
+        // from the JSON; after it, PriVA's ranking per family and the
+        // candidates.
         // Second set of 24 November: the cohort's unaffected people as
         // controls (BS2 and the ranking), PM1 in the criteria task, PP1
         // when --pp1_vcf and --pp1_ped are given, and BP2 and PM3 from
@@ -404,33 +382,11 @@ workflow {
             .join(stSets).join(pf.table), ped, params.frequency_decide_by)
         counts = readerCounts.mix(fa.counts, fb.counts, popCounts,
             pf.counts, stSetCounts, freq.counts)
-        // reference genotypes for the records the STIX filter kept, from
-        // each person's gVCF depth at their breakpoints; then the family
-        // evidence again with the filled genotypes
-        if( params.gvcf_table ) {
-            kept = KEPT_RECORDS_VCF(vcfs.join(freq.ids)).vcf
-            depth = BREAKPOINT_DEPTH(
-                kept.combine(channel.fromList(gvcfRows()))).table
-            fill = REFERENCE_FILL(kept.join(depth.groupTuple()).join(vcfs))
-            filled = FAMILY_EVIDENCE_FILLED(fill.vcf, ped)
-            evidence = filled.evidence
-            counts = counts.mix(fill.counts, filled.counts)
-            genotypes = fill.vcf.map { s, v -> tuple(s, v, []) }
-        }
-        else {
-            evidence = fb.evidence
-            genotypes = vcfs.join(freq.ids)
-        }
-        // PS2 and PM6 read the parents as the caller reported them unless
-        // --de_novo_genotypes filled: a filled-in 0/0 of a parent is not a
-        // genotype call (whole cohort run of 24 November: 14,399 "de novo"
-        // rows from filled genotypes)
-        if( !(params.de_novo_genotypes in ['as_called', 'filled']) ) {
-            error "--de_novo_genotypes must be as_called or filled"
-        }
-        calledEvidence = (params.gvcf_table
-                && params.de_novo_genotypes == 'as_called')
-            ? fb.evidence : freq.ids.map { s, _i -> tuple(s, []) }
+        // the family evidence and the genotypes are those of the cohort
+        // file as the caller reported them: a missing genotype stays
+        // missing (no step fills it in)
+        evidence = fb.evidence
+        genotypes = vcfs.join(freq.ids)
         // the cohort's unaffected people as controls
         con = COHORT_CONTROLS(genotypes, ped)
         counts = counts.mix(con.counts)
@@ -465,7 +421,7 @@ workflow {
                 'hpo_condition_mechanism_cache.json.gz'),
                 checkIfExists: true)).table : []
         classInput = evidence.join(freq.table).join(freq.ids).join(clinvar)
-            .join(con.table).join(pp1).join(calledEvidence)
+            .join(con.table).join(pp1)
         small = params.small_variant_tables
             ? channel.fromPath(params.small_variant_tables,
                 checkIfExists: true).collect() : []
@@ -641,7 +597,7 @@ workflow {
             ? GENE_INHERITANCE_TABLE(file(params.gene_inheritance_cache,
                 checkIfExists: true)).table : []
         SV_CLASSIFY(rows.map { s, e, f, i ->
-                tuple(s, e, f, i, [], [], [], []) },
+                tuple(s, e, f, i, [], [], []) },
             channel.fromPath(need('criteria_table'),
                 checkIfExists: true).collect(), inh, [], [], '')
     }

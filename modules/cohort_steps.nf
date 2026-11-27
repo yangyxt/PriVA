@@ -263,8 +263,7 @@ process SV_CLASSIFY {
 
     input:
     tuple val(stem), path(evidence), path(frequency), path(ids),
-        path(clinvar), path(controls), path(pp1),
-        path(de_novo_evidence, stageAs: 'as_called/*')
+        path(clinvar), path(controls), path(pp1)
     path criteria, stageAs: 'criteria/*'
     path inheritance
     path bp5
@@ -282,12 +281,11 @@ process SV_CLASSIFY {
     def con = controls ? "--controls \"${controls}\"" : ''
     def seg = pp1 ? "--pp1 \"${pp1}\"" : ''
     def ph = phase ? "--phase \"${phase}\"" : ''
-    def dn = de_novo_evidence ? "--de-novo-evidence \"${de_novo_evidence}\"" : ''
     def out = "${stem}_SV_Class${kind ? '_' + kind : ''}"
     """
     privasv sv-class --evidence "${evidence}" --frequency "${frequency}" \\
         --keep-ids "${ids}" --criteria criteria/* ${inh} ${cv} ${b5} \\
-        ${con} ${seg} ${ph} ${dn} \\
+        ${con} ${seg} ${ph} \\
         --out "${out}.tsv" --counts "${out}_Counts.tsv"
     """
 }

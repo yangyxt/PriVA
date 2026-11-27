@@ -13,8 +13,7 @@
 //!                    homozygous person. Kept as PriVA has it.
 //!
 //! Two more columns count people, for reading: control_carriers and
-//! control_homozygous_people. The VCF should be the one with reference
-//! genotypes filled in (reference-fill): a missing genotype adds nothing to
+//! control_homozygous_people. A missing genotype adds nothing to
 //! control_AN. A carrier call that failed its filter is read as missing,
 //! as in the family step (--keep-failed-calls reads it as called).
 //!
@@ -32,7 +31,7 @@ use std::io::Write;
 
 #[derive(ClapArgs)]
 pub struct Args {
-    /// Cohort VCF with genotypes (after reference-fill)
+    /// Cohort VCF with genotypes
     #[arg(long)]
     pub vcf: String,
     #[arg(long)]

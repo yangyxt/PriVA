@@ -6,8 +6,13 @@
 // nmd_projector (github.com/yangyxt/nmd_projector) on the kept records:
 // each record's effect on every transcript of the chosen set, from the
 // changed sequence. Its tools come from its own environment
-// (params.nmd_env: bcftools, samtools, Liftoff, gffread, seqkit) and its
-// checkout (params.nmd_repo: nmd_projector.sh and the built binary).
+// (params.nmd_env: bcftools, samtools, gffread, seqkit, tabix) and its
+// checkout (params.nmd_repo: nmd_projector.sh and the built binary). With
+// --splice_site_map (0.8.0, the splice sites of every isoform; the separate
+// SPLICE_SITE_ANNOTATION task was moved into nmd_projector on 28 November
+// 2026) it also writes the sites each record changes and those nearby, the
+// isoforms that use each lost site and the sites other isoforms use near it
+// as outcomes; with --splicevault_table the outcomes RNA data have seen.
 process NMD_PROJECTOR {
     tag "${stem}"
     publishDir params.outdir, mode: 'copy'
@@ -22,68 +27,55 @@ process NMD_PROJECTOR {
     path annotation
     val nmd_env
     val nmd_repo
+    path site_map
+    path site_map_index
+    path splicevault
+    path splicevault_index
 
     output:
     tuple val(stem), path("${stem}_NMD_Projector.tsv"), emit: table
     path "${stem}_NMD_Projector.log", emit: log
     path "${stem}_NMD_Projector_Counts.tsv", emit: counts
+    tuple val(stem), path("${stem}_NMD_Projector_Splice_Sites.tsv"), emit: splice_sites, optional: true
+    tuple val(stem), path("${stem}_NMD_Projector_Splice_Outcomes.tsv"), emit: splice_outcomes, optional: true
 
     script:
     def bin = params.nmd_binary ?: "${nmd_repo}/target/release/nmd_projector"
+    def map = site_map ? "-m '${site_map}' -w ${params.splice_site_window}" : ''
+    def sv = splicevault ? "-s '${splicevault}'" : ''
+    def need = site_map ? 'splice_site_isoforms' : 'start_search'
+    def version = site_map ? '0.8.0' : '0.5.0'
     """
     export PATH="${nmd_env}/bin:\$PATH"
     # the kept records only, without genotypes
     bcftools view -G -i 'ID=@${ids}' -Oz -o kept.vcf.gz "${vcf}"
     bash "${nmd_repo}/nmd_projector.sh" -v kept.vcf.gz -f "${fasta}" \\
-        -a "${annotation}" -g ${params.nmd_transcript_set} \\
+        -a "${annotation}" -g ${params.nmd_transcript_set} ${map} ${sv} \\
         -t ${task.cpus} -b "${bin}" -o run
-    # the start codon search and the stop_codon column are read downstream
-    if ! head -1 run/nmd_projector.tsv | tr '\\t' '\\n' | grep -qx start_search; then
-        echo "nmd_projector 0.5.0 or later is needed: \$("${bin}" --version)" >&2
+    # the columns read downstream (and, with the site map, its own column)
+    if ! head -1 run/nmd_projector.tsv | tr '\\t' '\\n' | grep -qx ${need}; then
+        echo "nmd_projector ${version} or later is needed: \$("${bin}" --version)" >&2
         exit 1
     fi
     mv run/nmd_projector.tsv "${stem}_NMD_Projector.tsv"
     mv run/nmd_projector.log "${stem}_NMD_Projector.log"
-    printf 'count\\tvalue\\nnmd_projector\\t%s\\nkept_records\\t%s\\nrows\\t%s\\n' \\
-        "\$("${bin}" --version)" "\$(grep -c . "${ids}" || true)" \\
-        "\$((\$(wc -l < "${stem}_NMD_Projector.tsv") - 1))" \\
-        > "${stem}_NMD_Projector_Counts.tsv"
-    """
-}
-
-// The splice sites of every isoform (Splice_Sites_GRCh38.bed.gz: GENCODE's
-// transcripts, RefSeq and CHESS merged with IsoMatch, one line per site)
-// against each kept record: the sites whose two canonical bases the record
-// changes (affected; for a duplication, copied), with the transcripts that
-// use them, and the sites within --splice_site_window bases outside it
-// (nearby, unaffected) with their distance (bin/splice_site_annotation.sh).
-process SPLICE_SITE_ANNOTATION {
-    tag "${stem}"
-    publishDir params.outdir, mode: 'copy'
-    cpus 1
-    memory '8 GB'
-    time '4h'
-
-    input:
-    tuple val(stem), path(vcf), path(ids)
-    path site_map
-    path site_map_index
-    val site_env
-
-    output:
-    tuple val(stem), path("${stem}_Splice_Sites.tsv"), emit: table
-    path "${stem}_Splice_Sites_Counts.tsv", emit: counts
-
-    script:
-    """
-    export PATH="${site_env}/bin:\$PATH"
-    # the kept records only, without genotypes
-    bcftools view -G -i 'ID=@${ids}' -Oz -o kept.vcf.gz "${vcf}"
-    splice_site_annotation.sh -v kept.vcf.gz -s "${site_map}" \\
-        -w ${params.splice_site_window} -o "${stem}_Splice_Sites.tsv"
-    awk -F'\\t' 'NR > 1 { n++; if (\$6 > 0) a++; if (\$9 > 0) b++ }
-        END { printf "count\\tvalue\\nsplice_site_records\\t%d\\nrecords_changing_a_splice_site\\t%d\\nrecords_with_nearby_splice_sites\\t%d\\n", n, a, b }' \\
-        "${stem}_Splice_Sites.tsv" > "${stem}_Splice_Sites_Counts.tsv"
+    if [ -s run/nmd_projector_splice_sites.tsv ]; then
+        mv run/nmd_projector_splice_sites.tsv "${stem}_NMD_Projector_Splice_Sites.tsv"
+    fi
+    if [ -s run/nmd_projector_splice_outcomes.tsv ]; then
+        mv run/nmd_projector_splice_outcomes.tsv "${stem}_NMD_Projector_Splice_Outcomes.tsv"
+    fi
+    {
+        printf 'count\\tvalue\\nnmd_projector\\t%s\\nkept_records\\t%s\\nrows\\t%s\\n' \\
+            "\$("${bin}" --version)" "\$(grep -c . "${ids}" || true)" \\
+            "\$((\$(wc -l < "${stem}_NMD_Projector.tsv") - 1))"
+        # the record table: column 7 affected sites, column 10 nearby ones
+        if [ -s "${stem}_NMD_Projector_Splice_Sites.tsv" ]; then
+            awk -F'\\t' 'NR > 1 { n++; if (\$7 > 0) a++; if (\$10 > 0) b++ }
+                END { printf "splice_site_records\\t%d\\nrecords_changing_a_splice_site\\t%d\\nrecords_with_nearby_splice_sites\\t%d\\n", n, a, b }' \\
+                "${stem}_NMD_Projector_Splice_Sites.tsv"
+        fi
+    } > "${stem}_NMD_Projector_Counts.tsv"
     """
 }
 

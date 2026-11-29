@@ -5,7 +5,6 @@ include { MANE_SELECT_LIST } from './modules/nirvana_reader'
 include { NIRVANA_READER } from './modules/nirvana_reader'
 include { NIRVANA_INDEX } from './modules/nirvana_reader'
 include { NMD_PROJECTOR } from './modules/sv_annotation'
-include { SPLICE_SITE_ANNOTATION } from './modules/sv_annotation'
 include { PRIVA_CACHE_ANNOTATION } from './modules/sv_annotation'
 include { CLINVAR_CRITERIA } from './modules/sv_annotation'
 include { GENE_VALUES } from './modules/sv_annotation'
@@ -427,24 +426,27 @@ workflow {
             ? channel.fromPath(params.small_variant_tables,
                 checkIfExists: true).collect() : []
         classed = false
-        // the splice sites of every isoform against each kept record: those
-        // it changes and those nearby (only with --splice_site_map)
-        if( params.splice_site_map ) {
-            ss = SPLICE_SITE_ANNOTATION(vcfs.join(freq.ids),
-                file(params.splice_site_map, checkIfExists: true),
-                file("${params.splice_site_map}.tbi", checkIfExists: true),
-                need('splice_site_env'))
-            counts = counts.mix(ss.counts)
-        }
         if( params.nmd_repo ) {
             if( params.filter_a_source != 'nirvana' ) {
                 error "the annotation tasks read the Nirvana JSON: " +
                     "--filter_a_source nirvana"
             }
             fasta = file(need('reference_fasta'), checkIfExists: true)
+            // the splice sites of every isoform (--splice_site_map) and
+            // SpliceVault's table (--splicevault_table) go to nmd_projector,
+            // each only when given (the separate splice-site task was moved
+            // into nmd_projector 0.8.0 on 28 November 2026)
             nmd = NMD_PROJECTOR(vcfs.join(freq.ids), fasta,
                 file("${fasta}.fai", checkIfExists: true), gtf,
-                need('nmd_env'), params.nmd_repo)
+                need('nmd_env'), params.nmd_repo,
+                params.splice_site_map
+                    ? file(params.splice_site_map, checkIfExists: true) : [],
+                params.splice_site_map
+                    ? file("${params.splice_site_map}.tbi", checkIfExists: true) : [],
+                params.splicevault_table
+                    ? file(params.splicevault_table, checkIfExists: true) : [],
+                params.splicevault_table
+                    ? file("${params.splicevault_table}.tbi", checkIfExists: true) : [])
             tissues = (params.pext_tissues || params.cache_bundle)
                 ? files(cache('pext_tissues', 'pext/tissues/*.bw')) : []
             ann = PRIVA_CACHE_ANNOTATION(

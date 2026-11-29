@@ -1,6 +1,0 @@
-ID	CHROM	START	END	SVTYPE	affected_site_count	transcripts_with_an_affected_site	affected_sites	nearby_unaffected_site_count	nearby_unaffected_sites
-R5	chrT	1086	1086	BND	1	TA3	chrT:1085:donor:GENEA:decay:TA3	1	chrT:1101:donor:GENEA:basic,MANE:TA1,TA2:15b
-R1	chrT	1096	1110	DEL	1	TA1,TA2	chrT:1101:donor:GENEA:basic,MANE:TA1,TA2	2	chrT:1085:donor:GENEA:decay:TA3:11b;chrT:1200:acceptor:GENEA:basic,MANE,decay:TA1,TA3:90b
-R2	chrT	1251	1450	INV	2	TA1,TA2	chrT:1301:donor:GENEA:basic,MANE:TA1;chrT:1400:acceptor:GENEA:basic,MANE:TA1,TA2	1	chrT:1200:acceptor:GENEA:basic,MANE,decay:TA1,TA3:51b
-R4	chrT	2001	2009	DEL	0	-	-	0	-
-R3	chrT	5400	5401	INS	1	TB1	chrT:5400:donor:GENEB:basic:TB1	1	chrT:5301:acceptor:GENEB:basic:TB1:99b

@@ -5,6 +5,7 @@ include { MANE_SELECT_LIST } from './modules/nirvana_reader'
 include { NIRVANA_READER } from './modules/nirvana_reader'
 include { NIRVANA_INDEX } from './modules/nirvana_reader'
 include { NMD_PROJECTOR } from './modules/sv_annotation'
+include { VEP_PROTEIN_CHANGE } from './modules/sv_annotation'
 include { PRIVA_CACHE_ANNOTATION } from './modules/sv_annotation'
 include { CLINVAR_CRITERIA } from './modules/sv_annotation'
 include { GENE_VALUES } from './modules/sv_annotation'
@@ -189,7 +190,9 @@ workflow {
             file(need('domain_lookup_table'), checkIfExists: true),
             file(need('expression_lookup_table'), checkIfExists: true),
             params.annotsv_table
-                ? file(params.annotsv_table, checkIfExists: true) : [])
+                ? file(params.annotsv_table, checkIfExists: true) : [],
+            params.protein_change_table
+                ? file(params.protein_change_table, checkIfExists: true) : [])
     }
     else if( params.action == 'export_clinvar_caches' ) {
         EXPORT_PRIVA_CLINVAR_CACHES(
@@ -222,12 +225,15 @@ workflow {
             file(need('hgnc_table'), checkIfExists: true))
     }
     else if( params.action == 'build_protein_change_cache' ) {
+        def vfasta = file(need('vep_fasta'), checkIfExists: true)
         BUILD_PROTEIN_CHANGE_CACHE(
-            files(need('projected_tables'), checkIfExists: true),
+            file(need('large_clinvar_vcf'), checkIfExists: true),
             file(need('clinvar_summary'), checkIfExists: true),
             params.history_transcripts
                 ? file(params.history_transcripts, checkIfExists: true) : [],
-            need('history_release'))
+            need('history_release'), vfasta,
+            file("${vfasta}.fai", checkIfExists: true),
+            need('vep_env'), need('vep_cache'), need('vep_plugins'))
     }
     else if( params.action == 'build_effect_cache' ) {
         keep = params.history_transcripts
@@ -486,10 +492,29 @@ workflow {
                     ? file("${params.splicevault_table}.tbi", checkIfExists: true) : [],
                 params.promoter_bed
                     ? file(params.promoter_bed, checkIfExists: true) : [])
+            // PS1 and PM5 (29 November 2026): the protein change Ensembl VEP
+            // 116.3 writes for the kept records (VEP_PROTEIN_CHANGE), only
+            // with VEP's settings; without them every row has none
+            if( params.known_changes && !params.vep_cache ) {
+                error "PS1 and PM5 (--known_changes) need the protein change " +
+                    "from VEP: --vep_env, --vep_cache, --vep_plugins and --vep_fasta"
+            }
+            def changes
+            if( params.vep_cache ) {
+                def vfasta = file(need('vep_fasta'), checkIfExists: true)
+                vep = VEP_PROTEIN_CHANGE(vcfs.join(freq.ids), vfasta,
+                    file("${vfasta}.fai", checkIfExists: true),
+                    need('vep_env'), params.vep_cache, need('vep_plugins'))
+                changes = vep.table
+                counts = counts.mix(vep.counts)
+            }
+            else {
+                changes = nmd.table.map { s, _t -> tuple(s, []) }
+            }
             tissues = (params.pext_tissues || params.cache_bundle)
                 ? files(cache('pext_tissues', 'pext/tissues/*.bw')) : []
             ann = PRIVA_CACHE_ANNOTATION(
-                nmd.table.join(freq.ids).join(indexed),
+                nmd.table.join(changes).join(freq.ids).join(indexed),
                 file(cache('domain_spans', 'Ensembl_Domain_Spans.tsv.gz'),
                     checkIfExists: true),
                 file(cache('intolerant_list',

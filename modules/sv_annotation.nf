@@ -103,12 +103,60 @@ process NMD_PROJECTOR {
     """
 }
 
+// The protein change of each kept record on each Ensembl transcript, for
+// PS1 and PM5, written by Ensembl VEP 116.3 itself (PriVA's own install:
+// params.vep_env, vep_cache, vep_plugins, vep_fasta), the program that wrote
+// PriVA's ClinVar index, with the options that shape its HGVSp and
+// Protein_position (user, 29 November 2026: "THe mature tools features need
+// to be reused as much as possible instead of inventing wheels from scratch,
+// unless we have to", then "Check, then switch"; it replaces nmd_projector
+// 0.10.0's own text). Written-out records go to VEP as they are, symbolic
+// deletions, tandem duplications and inversions with exact ends written out
+// from the FASTA; breakends and other records get none (bin/
+// vep_protein_change.sh).
+process VEP_PROTEIN_CHANGE {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    cpus params.vep_cpus
+    memory params.vep_memory
+    time params.vep_time
+
+    input:
+    tuple val(stem), path(vcf), path(ids)
+    path fasta
+    path fasta_index
+    val vep_env
+    val vep_cache
+    val vep_plugins
+
+    output:
+    tuple val(stem), path("${stem}_VEP_Protein_Change.tsv.gz"), emit: table
+    path "${stem}_VEP_Protein_Change_Counts.tsv", emit: counts
+
+    script:
+    """
+    export PATH="${vep_env}/bin:\$PATH"
+    if [ -d "${vep_env}/libexec/bcftools" ]; then
+        export BCFTOOLS_PLUGINS="${vep_env}/libexec/bcftools"
+    fi
+    # the kept records only, without genotypes
+    bcftools view -G -i 'ID=@${ids}' -Oz -o kept.vcf.gz "${vcf}"
+    vep_protein_change.sh -i kept.vcf.gz -f "${fasta}" -c "${vep_cache}" \\
+        -p "${vep_plugins}" -r ${params.vep_cache_release} -t ${task.cpus} \\
+        -x ${params.vep_max_written_out} \\
+        -o "${stem}_VEP_Protein_Change.tsv.gz" \\
+        -k "${stem}_VEP_Protein_Change_Counts.tsv"
+    """
+}
+
 // Everything that is looked up in caches made from PriVA's own caches
 // (the bundle folder, see README), for the rows of the nmd_projector
 // table: the protein domains a change hits and whether PriVA calls them
 // functional or intolerant, the expression of the affected exons, the
 // transcript values of the Nirvana JSON (read for these records through
-// the index), and from all of them PriVA's criteria PVS1, PM4 and BP3.
+// the index), and from all of them PriVA's criteria PVS1, PM4 and BP3; with
+// VEP's protein change (VEP_PROTEIN_CHANGE, or [] without VEP) and the known
+// changes, PS1 and PM5.
 process PRIVA_CACHE_ANNOTATION {
     tag "${stem}"
     publishDir params.outdir, mode: 'copy'
@@ -116,8 +164,8 @@ process PRIVA_CACHE_ANNOTATION {
     time params.judge_time
 
     input:
-    tuple val(stem), path(nmd_table), path(ids), path(nirvana_json),
-        path(nirvana_index)
+    tuple val(stem), path(nmd_table), path(protein_change), path(ids),
+        path(nirvana_json), path(nirvana_index)
     path domain_spans
     path intolerant_list
     path domain_judgement
@@ -141,6 +189,7 @@ process PRIVA_CACHE_ANNOTATION {
     script:
     def pm1 = pm1_regions ? "--pm1-regions \"${pm1_regions}\"" : ''
     def gof = gof_hgvsp ? "--gof-hgvsp \"${gof_hgvsp}\"" : ''
+    def change = protein_change ? "--protein-change \"${protein_change}\"" : ''
     """
     # PS1 and PM5: each known-change file as its name (without .tsv.gz)=path
     known_args=()
@@ -172,7 +221,7 @@ process PRIVA_CACHE_ANNOTATION {
         --out "${stem}_Expression_Lookup.tsv" \\
         --counts "${stem}_Expression_Lookup_Counts.tsv" \\
         \${tissue_args[@]+"\${tissue_args[@]}"}
-    privasv join-concepts --nmd-table "${nmd_table}" \\
+    privasv join-concepts --nmd-table "${nmd_table}" ${change} \\
         --nirvana-transcripts nirvana_transcripts.tsv.gz \\
         --biotypes "${params.biotypes}" \\
         --outside-consequences "${params.outside_consequences}" \\

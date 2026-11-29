@@ -77,7 +77,8 @@ nf --action join_concepts \
     --nirvana_rows "$tmp/join/Join_Test_Nirvana_Rows.tsv.gz" \
     --domain_lookup_table "$tmp/join/Join_Test_Domain_Lookup.tsv" \
     --expression_lookup_table \
-        "$tmp/join/Join_Test_Expression_Lookup.tsv"
+        "$tmp/join/Join_Test_Expression_Lookup.tsv" \
+    --protein_change_table "$tmp/join/Join_Test_VEP_Protein_Change.tsv"
 diff "$tmp/join/expected_concepts.tsv" \
     "$tmp/out/Join_Test_Concepts.tsv"
 python3 -B "$repo/tests/test_gene_gate.py"
@@ -154,9 +155,15 @@ nf --action build_large_clinvar_vcf --history_release Test \
 nf --action build_projected_effect_cache --history_release Test \
     --projected_tables "$tmp/history/ClinVar_Large_NMD_Projector.tsv" \
     --allele_cache "$tmp/out/History_Allele_Cache_Test.tsv.gz"
+# PS1 and PM5: the large ClinVar records through VEP (here the stand-in,
+# tests/stand_in_vep; VEP itself runs on HGSC)
+bash "$repo/tests/test_vep_protein_change.sh"
 nf --action build_protein_change_cache --history_release Test \
-    --projected_tables "$tmp/history/ClinVar_Large_NMD_Projector_0_10_0.tsv" \
-    --clinvar_summary "$tmp/history/variant_summary_reviewed.txt.gz"
+    --large_clinvar_vcf "$tmp/history/ClinVar_Large_Records_Reviewed.vcf" \
+    --clinvar_summary "$tmp/history/variant_summary_reviewed.txt.gz" \
+    --vep_fasta "$tmp/history/reference.fa" --vep_env "$tmp/history/vep_env" \
+    --vep_cache "$tmp/history/vep_cache" --vep_plugins "$tmp/history/vep_plugins" \
+    --vep_cpus 1 --vep_memory '1 GB'
 nf --action match_effect --concepts "$tmp/history/Made_Up_Concepts.tsv" \
     --effect_cache "$tmp/out/History_*Effect_Cache_Test.tsv.gz"
 nf --action match_allele \

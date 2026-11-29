@@ -292,10 +292,12 @@ CASES = [
 
 
 # PS1 and PM5 (user, 29 November 2026: "PS1 and PM5 also needs some
-# evaluations", "Yes, build them"): made-up confident pathogenic ClinVar
+# evaluations", "Yes, build them"; then "Check, then switch": VEP writes the
+# protein change on both sides): made-up confident pathogenic ClinVar
 # protein changes in the 13 columns of PriVA's PM5 index ("small"), and in
-# the same columns plus the ClinVar VariationID ("large", history_matcher
-# protein-change-cache), and PriVA's gain-of-function list.
+# the same columns plus the ClinVar VariationID ("large", the file of
+# build_protein_change_cache), and PriVA's gain-of-function list. The rows'
+# protein change is VEP's text, with the protein ID.
 INDEX = ["transcript", "protein_position", "hgvsp", "consequence", "nmd",
          "symbol", "hgvsc", "chrom", "pos", "ref", "alt", "clnsig",
          "clnrevstat"]
@@ -321,21 +323,25 @@ SMALL = [
           version="2"),
 ]
 LARGE = [
-    [OPEN_TX, "165-267/1000", "p.Gly165_Lys267del", "inframe_deletion", "",
-     "OPENGENE", OPEN + ":", "chr5", "2000", ".", "<DEL>", "Pathogenic",
-     "reviewed_by_expert_panel", "1001", "9000"],
-    [CLOSED_TX, "400-450/1000", "p.Ala400_Leu450dup", "inframe_insertion",
-     "", "CLOSEDGENE", CLOSED + ":", "chr5", "3000", ".", "<DUP:TANDEM>",
-     "Pathogenic", TWO_STARS, "1002", "8000"],
+    [OPEN_TX, "165-267/1000", "ENSP%s.1:p.Gly165_Lys267del" % OPEN_TX[4:],
+     "inframe_deletion", "", "OPENGENE", OPEN + ":c.493_801del", "chr5",
+     "2000", ".", "<DEL>", "Pathogenic", "reviewed_by_expert_panel", "1001",
+     "9000"],
+    [CLOSED_TX, "400-450/1000", "ENSP%s.1:p.Ala400_Leu450dup" % CLOSED_TX[4:],
+     "inframe_insertion", "", "CLOSEDGENE", CLOSED + ":c.1198_1350dup",
+     "chr5", "3000", ".", "<DUP:TANDEM>", "Pathogenic", TWO_STARS, "1002",
+     "8000"],
 ]
 GOF = ["ENSP%s.1:p.Gly300Asp" % CLOSED_TX[4:]]
 CHANGE_COLUMNS = ["hgvsp", "hgvsp_consequence", "hgvsp_position"]
 
 
 def changed(name, hgvsp, consequence, position, **over):
-    over.update(hgvsp=hgvsp, hgvsp_consequence=consequence,
-                hgvsp_position=position)
+    over.update(hgvsp_consequence=consequence, hgvsp_position=position)
     row, _ = case(name, None, **over)
+    # VEP's HGVSp names the protein of the row's transcript
+    row["hgvsp"] = hgvsp if hgvsp == "." else \
+        "ENSP%s.1:%s" % (row["transcript_id"].split(".")[0][4:], hgvsp)
     return row
 
 
@@ -351,6 +357,15 @@ KNOWN_CASES = [
              "55-70/1000", **inframe()), ("3", "0", "same protein change")),
     (changed("ps1_start_lost", "p.Met1?", "start_lost", "1/1000",
              **start()), ("3", "0", "same protein change")),
+    # PriVA's pair: the same HGVSp at another Protein_position is not PS1
+    (changed("ps1_needs_the_same_position", "p.Arg55_Leu70delinsSer",
+             "inframe_deletion", "55-71/1000", **inframe()),
+     ("0", "0", "the row's change is not one PM5 counts")),
+    # a row read the most benign way: its protein change is not known
+    (changed("most_benign_row", "p.Gly165_Lys267del", "inframe_deletion",
+             "165-267/1000", **inframe(note="most benign reading: the "
+                                       "unknown middle is the shortest")),
+     ("0", "0", "read the most benign way")),
     # rule 1: a deletion covering a pathogenic missense residue
     (changed("pm5_deletion_covers_missense", "p.Leu110_Ala130del",
              "inframe_deletion", "110-130/1000",
@@ -385,7 +400,7 @@ KNOWN_CASES = [
     (changed("another_version", "p.Leu500Pro", "missense_variant",
              "500/1000", **inframe()),
      ("0", "0", "no confident pathogenic ClinVar change fits")),
-    # nothing written by nmd_projector
+    # nothing written by VEP
     (changed("no_change_written", ".", ".", ".", **inframe()),
      ("0", "0", "no protein change written for the row")),
 ]
@@ -475,11 +490,12 @@ class KnownChangeTests(unittest.TestCase):
             self.assertEqual((c["ps1_met"], c["pm5_met"]), ("3", "4"))
             self.assertEqual(c["known_change_files"], "2")
             self.assertEqual(c["gain_of_function_hgvsp_listed"], "1")
-            # the version-2 entry is left out for each of the six rows of
-            # its transcript that reach the comparison
+            # the version-2 entry is left out for each of the seven rows of
+            # its transcript that reach the comparison (the row read the most
+            # benign way does not)
             self.assertEqual(
                 (c["rows_with_entries_of_another_transcript_version"],
-                 c["entries_of_another_transcript_version"]), ("6", "6"))
+                 c["entries_of_another_transcript_version"]), ("7", "7"))
             self.assertEqual(c["rows_with_hgvsp"], str(len(KNOWN_CASES) - 1))
 
     def test_an_entry_that_is_not_confident_stops(self):

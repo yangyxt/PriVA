@@ -108,7 +108,7 @@
 //! matched from them in the class step).
 use crate::gtf::{bare, exon_range};
 use crate::io::{create, open, put_str, Res};
-use crate::join::{Table, NMD_PROTEIN_CHANGE, POPULATION_COLUMNS};
+use crate::join::{Table, POPULATION_COLUMNS, PROTEIN_CHANGE};
 use crate::known::{self, Known};
 use crate::text::{fields, filled, float, int, item, or_empty, write_items, yes_no, Tally, EMPTY};
 use clap::Args as ClapArgs;
@@ -805,10 +805,10 @@ pub fn run(a: Args) -> Res<()> {
         pm1_regions: match &a.pm1_regions { Some(p) => Pm1Regions::load(p, &wanted)?, None => Pm1Regions::default() } };
 
     // pass 1: the judgement columns of every row, and the protein change
-    // nmd_projector 0.10.0 writes (hgvsp, hgvsp_consequence, hgvsp_position)
+    // Ensembl VEP writes (hgvsp, hgvsp_consequence, hgvsp_position; join-concepts)
     let mut j = Judgements::default();
     let mut concepts = Table::open(&a.concepts, &NEEDED)?;
-    let pc: Vec<Option<usize>> = NMD_PROTEIN_CHANGE.iter().map(|n| concepts.at(n)).collect();
+    let pc: Vec<Option<usize>> = PROTEIN_CHANGE.iter().map(|n| concepts.at(n)).collect();
     let mut protein_change: Vec<[String; 3]> = Vec::new();
     while let Some(f) = concepts.next()? {
         j.push(&Row { f: &f, at: &at }, &look);
@@ -834,9 +834,16 @@ pub fn run(a: Args) -> Res<()> {
             Some(sources) => sources.join(","),
         };
         let id = &j.identity[i];
-        // PS1 and PM5 (PriVA's rules, known.rs); '.' without the known changes
+        // PS1 and PM5 (PriVA's rules, known.rs); '.' without the known changes;
+        // a row read the most benign way gets neither: its change is not known
         let [hgvsp, consequence, position] = &protein_change[i];
-        let judged = known.as_ref().map(|k| known::judge(k, &id[2], consequence, position, hgvsp, c.pvs1[i]));
+        let judged = known.as_ref().map(|k| {
+            if j.most_benign[i] {
+                known::Judged::not_known("read the most benign way (an incomplete insertion): its protein change is not known")
+            } else {
+                known::judge(k, &id[2], consequence, position, hgvsp, c.pvs1[i])
+            }
+        });
         let (ps1, pm5) = judged.as_ref().map_or((EMPTY.to_string(), EMPTY.to_string()),
             |x| (x.ps1.to_string(), x.pm5.to_string()));
         let mut row: Vec<&str> = vec![or_empty(&id[0]), or_empty(&id[1]), or_empty(&id[2]), or_empty(&id[3]),

@@ -10,7 +10,11 @@
 //!     nirvana_row = no;
 //!   - with --annotsv, the population frequency columns of the record from
 //!     the annotsv-collect table (by variant_id). Records the table lacks get
-//!     '.' and are counted.
+//!     '.' and are counted;
+//!   - with --protein-change, the protein change Ensembl VEP writes (the
+//!     table of bin/vep_protein_change.sh, task VEP_PROTEIN_CHANGE), by
+//!     variant_id and transcript, for PS1 and PM5: used only when VEP's
+//!     transcript version (from its HGVSc) is the row's; else '.' and counted.
 use crate::io::{create, open, put_str, Res};
 use crate::text::{fields, item, write_items, Tally, EMPTY};
 use clap::Args as ClapArgs;
@@ -43,6 +47,11 @@ pub struct Args {
     /// annotsv-collect table
     #[arg(long)]
     pub annotsv: Option<String>,
+    /// The protein change Ensembl VEP writes for each record and transcript
+    /// (bin/vep_protein_change.sh): its hgvsp, consequence and
+    /// protein_position become hgvsp, hgvsp_consequence and hgvsp_position
+    #[arg(long)]
+    pub protein_change: Option<String>,
     #[arg(long)]
     pub out: String,
     #[arg(long)]
@@ -96,9 +105,12 @@ const NMD_CONCEPTS: [&str; 21] = ["structure_method", "decay", "decay_rule", "fr
     "start_codon", "start_search", "rescue_start_aa", "scan_first_atg", "atgs_before_rescue", "rescue_kozak",
     "ref_protein_length", "alt_protein_length", "protein_position", "protein_truncated_fraction", "exons_affected",
     "exons_affected_count", "exons_skipped_splice_site", "ref_exon_count", "stop_exon"];
-/// nmd_projector's from version 0.10.0: the protein change as VEP writes it
-/// (for PS1 and PM5); '.' when the table is older.
-pub const NMD_PROTEIN_CHANGE: [&str; 3] = ["hgvsp", "hgvsp_consequence", "hgvsp_position"];
+/// The protein change Ensembl VEP writes (for PS1 and PM5; privasv 0.13.0,
+/// from --protein-change); '.' without it. From privasv 0.11.0 to 0.12.0
+/// these came from nmd_projector 0.10.0's own text, removed in 0.11.0.
+pub const PROTEIN_CHANGE: [&str; 3] = ["hgvsp", "hgvsp_consequence", "hgvsp_position"];
+/// The columns of the --protein-change table read here, in that order.
+const VEP_COLUMNS: [&str; 6] = ["variant_id", "transcript_id", "hgvsc", "hgvsp", "consequence", "protein_position"];
 pub const POPULATION_COLUMNS: [&str; 22] = ["annotsv_status", "annotsv_benign_containing_sources",
     "annotsv_benign_containing_af_max", "gnomad_sv_status", "gnomad_sv_site", "gnomad_sv_site_type",
     "gnomad_sv_filter", "gnomad_sv_overlap", "gnomad_sv_distance", "gnomad_sv_size_similarity", "gnomad_sv_af",
@@ -160,10 +172,14 @@ pub fn run(a: Args) -> Res<()> {
     let row_key = ["variant_id", "chrom", "pos", "transcript_id"];
     // keys of the base table, so only matching Nirvana rows are held
     let mut wanted: HashSet<Vec<String>> = HashSet::new();
+    // and (variant_id, transcript without version), for VEP's protein change
+    let mut wanted_change: HashSet<(String, String)> = HashSet::new();
     let mut nmd = Table::open(&a.nmd_table, &nmd_needed)?;
     let nmd_key = nmd.cols(&row_key);
     while let Some(f) = nmd.next()? {
-        wanted.insert(pick(&f, &nmd_key)?);
+        let key = pick(&f, &nmd_key)?;
+        wanted_change.insert((key[0].clone(), crate::gtf::bare(&key[3]).to_string()));
+        wanted.insert(key);
     }
     let mut nirvana: HashMap<Vec<String>, Vec<String>> = HashMap::new();
     let (mut total, mut unmatched, mut repeated) = (0u64, 0u64, 0u64);
@@ -209,6 +225,27 @@ pub fn run(a: Args) -> Res<()> {
         }
     }
     let pop_names: &[&str] = if a.annotsv.is_some() { &POPULATION_COLUMNS } else { &[] };
+    // VEP's protein change by (variant_id, transcript without version): the
+    // transcript version its HGVSc names, then hgvsp, consequence, position
+    let mut vep: HashMap<(String, String), (String, [String; 3])> = HashMap::new();
+    let mut vep_rows = 0u64;
+    if let Some(path) = &a.protein_change {
+        let mut t = Table::open(path, &VEP_COLUMNS)?;
+        let c = t.cols(&VEP_COLUMNS);
+        while let Some(f) = t.next()? {
+            vep_rows += 1;
+            let v = pick(&f, &c)?;
+            let key = (v[0].clone(), crate::gtf::bare(&v[1]).to_string());
+            if !wanted_change.contains(&key) {
+                continue;
+            }
+            let named = if v[2].contains(':') { v[2].split(':').next().unwrap_or("") } else { v[1].as_str() };
+            let version = crate::known::version(named).to_string();
+            if vep.insert(key, (version, [v[3].clone(), v[4].clone(), v[5].clone()])).is_some() {
+                return Err(format!("{}: a record and transcript appear twice", path));
+            }
+        }
+    }
 
     let mut counts = Tally::default();
     let mut nmd = Table::open(&a.nmd_table, &IDENTITY)?;
@@ -222,17 +259,15 @@ pub fn run(a: Args) -> Res<()> {
     let (dom_status, exp_status) = (dom.col("domain_lookup_status"), exp.col("expression_lookup_status"));
     let functional = dom.at("functional_domain_hit");
     let (identity, concepts) = (nmd.cols(&IDENTITY), nmd.cols(&NMD_CONCEPTS));
-    let protein_change: Vec<Option<usize>> = NMD_PROTEIN_CHANGE.iter().map(|n| nmd.at(n)).collect();
-    counts.add(format!("protein_change_columns:{}", if protein_change.iter().all(Option::is_some) { "present" }
-        else { "absent" }), 1);
     let (id, decay, note) = (nmd.col("variant_id"), nmd.col("decay"), nmd.col("note"));
+    let tx = nmd.col("transcript_id");
     let mut out = create(&a.out)?;
     let nirvana_names: Vec<String> = NIRVANA.iter().map(|n| format!("nirvana_{}", n)).collect();
     let mut header: Vec<&str> = IDENTITY.to_vec();
     header.push("nirvana_row");
     header.extend(nirvana_names.iter().map(String::as_str));
     header.extend(NMD_CONCEPTS);
-    header.extend(NMD_PROTEIN_CHANGE);
+    header.extend(PROTEIN_CHANGE);
     header.extend(dom_extra.iter().chain(&exp_extra).map(String::as_str));
     header.extend(pop_names);
     header.push("note");
@@ -256,7 +291,26 @@ pub fn run(a: Args) -> Res<()> {
         row.push(if listed.is_some() { "yes" } else { "no" });
         row.extend(listed.unwrap_or(&none).iter().map(String::as_str));
         row.extend(concepts.iter().map(|&i| f[i].as_str()));
-        row.extend(protein_change.iter().map(|i| i.map_or(EMPTY, |i| f[i].as_str())));
+        // VEP's protein change, only for the row's own transcript version
+        let change: [&str; 3] = match (&a.protein_change, vep.get(&(f[id].clone(), crate::gtf::bare(&f[tx]).to_string()))) {
+            (None, _) => {
+                counts.add("protein_change:no_table", 1);
+                [EMPTY; 3]
+            }
+            (Some(_), None) => {
+                counts.add("protein_change:no_vep_row", 1);
+                [EMPTY; 3]
+            }
+            (Some(_), Some((v, values))) if !v.is_empty() && v == crate::known::version(&f[tx]) => {
+                counts.add("protein_change:from_vep", 1);
+                [values[0].as_str(), values[1].as_str(), values[2].as_str()]
+            }
+            (Some(_), Some(_)) => {
+                counts.add("protein_change:other_transcript_version", 1);
+                [EMPTY; 3]
+            }
+        };
+        row.extend(change);
         row.extend(dom_at.iter().map(|&i| d[i].as_str()));
         row.extend(exp_at.iter().map(|&i| e[i].as_str()));
         if a.annotsv.is_some() {
@@ -282,5 +336,8 @@ pub fn run(a: Args) -> Res<()> {
     let mut items = counts.rows();
     items.push(item("nirvana_rows_read", total));
     items.push(item("nirvana_rows_without_an_nmd_projector_row", unmatched));
+    if a.protein_change.is_some() {
+        items.push(item("protein_change_rows_read", vep_rows));
+    }
     write_items(&a.counts, &items)
 }

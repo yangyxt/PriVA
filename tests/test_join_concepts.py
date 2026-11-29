@@ -25,9 +25,7 @@ NMD_HEADER = [
     "decay_rule", "note",
     # nmd_projector 0.5.0: the start codon search and the stop codon
     "start_search", "rescue_start_aa", "scan_first_atg",
-    "atgs_before_rescue", "rescue_kozak", "stop_codon",
-    # nmd_projector 0.10.0: the protein change as VEP writes it
-    "hgvsp", "hgvsp_consequence", "hgvsp_position"]
+    "atgs_before_rescue", "rescue_kozak", "stop_codon"]
 T1, T2 = "ENST00000000011.1", "ENST00000000041.3"
 NMD = [
     ["1", "DEL_1", "chr7", "1000", "1009", "written_out", "deletion",
@@ -35,18 +33,36 @@ NMD = [
      "3", "ref_exon_2(message_exon_2_of_3)",
      "kept", "403", "60", "50/403", "0.878", "frameshift", "new",
      "expected", "stop_over_50_bases_before_last_junction", ".",
-     ".", ".", ".", ".", ".", "new",
-     "p.Lys50AsnfsTer11", "frameshift_variant", "50/403"],
+     ".", ".", ".", ".", ".", "new"],
     ["2", "DUP_1", "chr7", "5000", "9000", "symbolic",
      "tandem_duplication", "imprecise", "no", T2, "GENED", "-", ".",
      ".", ".", ".", "5", ".", ".", "200", ".", ".", ".", ".", ".",
      "not_applicable", ".", "whole transcript duplicated"]
-    + ["."] * 9,
+    + ["."] * 6,
     # A transcript beside an imprecise record: Nirvana has no row.
     ["2", "DUP_1", "chr7", "5000", "9000", "symbolic",
      "tandem_duplication", "imprecise", "yes", T1, "GENEA", "+", ".",
      ".", ".", ".", "3", ".", ".", "403", ".", ".", ".", ".", ".",
-     "not_assessed", ".", "window reaches an exon"] + ["."] * 9,
+     "not_assessed", ".", "window reaches an exon"] + ["."] * 6,
+]
+# The protein change Ensembl VEP writes (bin/vep_protein_change.sh; privasv
+# 0.13.0): DEL_1 on T1's own version is copied; DUP_1 on T2 names another
+# version (4, the row's is 3) and is not; DUP_1 on T1 has no VEP row; BND_1
+# has no nmd_projector row.
+VEP_HEADER = [
+    "variant_id", "transcript_id", "hgvsc", "hgvsp", "consequence",
+    "protein_position", "symbol", "nmd", "chrom", "pos", "end", "notation",
+    "written_out_as"]
+VEP = [
+    ["DEL_1", "ENST00000000011", "ENST00000000011.1:c.148_157del",
+     "ENSP00000000011.1:p.Lys50AsnfsTer11", "frameshift_variant",
+     "50-53/403", "GENEA", ".", "chr7", "1000", ".", "written_out", "."],
+    ["DUP_1", "ENST00000000041", "ENST00000000041.4:c.1_600dup",
+     "ENSP00000000041.4:p.Met1_Leu200dup", "inframe_insertion",
+     "1-200/200", "GENED", ".", "chr7", "5000", "9000", "symbolic", "DUP"],
+    ["BND_1", "ENST00000000051", "ENST00000000051.1:c.1-5del", ".",
+     "intron_variant", ".", "GENEE", ".", "chr9", "300", ".", "written_out",
+     "."],
 ]
 NIRVANA_HEADER = [
     "variant_id", "chrom", "pos", "end", "variant_type",
@@ -123,7 +139,8 @@ OUT = [
        "new", "kept", ".", ".", ".", ".", ".",
        "403", "60", "50/403", "0.878", "2/3", "1", ".", "3",
        "ref_exon_2(message_exon_2_of_3)",
-       "p.Lys50AsnfsTer11", "frameshift_variant", "50/403"]
+       "ENSP00000000011.1:p.Lys50AsnfsTer11", "frameshift_variant",
+       "50-53/403"]
     + DOMAIN[0][3:] + EXPRESSION[0][3:] + ["."],
     NMD[1][:12] + ["yes", "transcript_amplification", "modifier", ".",
                    ".", ".", "yes", "yes", "0", "."]
@@ -155,11 +172,17 @@ def write_fixture(folder, domain=DOMAIN):
     with open(os.path.join(folder, "Join_Test_Expression_Lookup.tsv"),
               "w") as out:
         out.write(text(EXPRESSION_HEADER, EXPRESSION))
+    with open(os.path.join(folder, "Join_Test_VEP_Protein_Change.tsv"),
+              "w") as out:
+        out.write(text(VEP_HEADER, VEP))
     with open(os.path.join(folder, "expected_concepts.tsv"), "w") as out:
         out.write(text(OUT_HEADER, OUT))
 
 
-def run(folder, out):
+def run(folder, out, change=True):
+    extra = ["--protein-change",
+             os.path.join(folder, "Join_Test_VEP_Protein_Change.tsv")] \
+        if change else []
     return subprocess.run([
         JUDGE, "join-concepts", "--nmd-table", os.path.join(folder, "Join_Test.tsv"),
         "--nirvana-rows",
@@ -168,7 +191,7 @@ def run(folder, out):
         os.path.join(folder, "Join_Test_Domain_Lookup.tsv"),
         "--expression-lookup",
         os.path.join(folder, "Join_Test_Expression_Lookup.tsv"),
-        "--out", out, "--counts", out + ".counts"],
+        "--out", out, "--counts", out + ".counts"] + extra,
         capture_output=True, text=True)
 
 
@@ -195,26 +218,30 @@ class JoinTests(unittest.TestCase):
                 c["nirvana_rows_without_an_nmd_projector_row"], "1")
             self.assertEqual(
                 c["decay_and_functional_domain_hit:expected,yes"], "1")
-            self.assertEqual(c["protein_change_columns:present"], "1")
+            # VEP's protein change: copied once, another version once, no
+            # VEP row once; the BND_1 row is read and not used
+            self.assertEqual(c["protein_change:from_vep"], "1")
+            self.assertEqual(c["protein_change:other_transcript_version"],
+                             "1")
+            self.assertEqual(c["protein_change:no_vep_row"], "1")
+            self.assertEqual(c["protein_change_rows_read"], "3")
 
-    def test_table_without_the_protein_change_columns(self):
-        # an nmd_projector table before 0.10.0: the three columns are '.'
+    def test_without_a_protein_change_table(self):
+        # without --protein-change the three columns are '.'
         with tempfile.TemporaryDirectory() as tmp:
             fix = os.path.join(tmp, "fixture")
             write_fixture(fix)
-            keep = len(NMD_HEADER) - 3
-            with open(os.path.join(fix, "Join_Test.tsv"), "w") as out:
-                out.write(text(NMD_HEADER[:keep], [r[:keep] for r in NMD]))
             out = os.path.join(tmp, "out.tsv")
-            result = run(fix, out)
+            result = run(fix, out, change=False)
             self.assertEqual(result.returncode, 0, result.stderr)
             with open(out) as handle:
                 got = [l.rstrip("\n").split("\t") for l in handle]
             at = got[0].index("hgvsp")
-            self.assertEqual(got[1][at:at + 3], [".", ".", "."])
+            self.assertEqual([r[at:at + 3] for r in got[1:]],
+                             [[".", ".", "."]] * 3)
             with open(out + ".counts") as handle:
                 c = dict(l.rstrip("\n").split("\t") for l in handle)
-            self.assertEqual(c["protein_change_columns:absent"], "1")
+            self.assertEqual(c["protein_change:no_table"], "3")
 
     def test_rows_out_of_step_stop_the_join(self):
         with tempfile.TemporaryDirectory() as tmp:

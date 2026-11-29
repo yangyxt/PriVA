@@ -10,6 +10,7 @@ process JOIN_CONCEPTS {
     path domain_lookup
     path expression_lookup
     path annotsv
+    path protein_change
 
     output:
     path "${nmd_table.simpleName}_Concepts.tsv", emit: table
@@ -17,8 +18,10 @@ process JOIN_CONCEPTS {
 
     script:
     def population = annotsv ? "--annotsv \"${annotsv}\"" : ''
+    // PS1 and PM5: the table of VEP_PROTEIN_CHANGE for these records
+    def change = protein_change ? "--protein-change \"${protein_change}\"" : ''
     """
-    privasv join-concepts ${population} \\
+    privasv join-concepts ${population} ${change} \\
         --nmd-table "${nmd_table}" \\
         --nirvana-rows "${nirvana_rows}" \\
         --domain-lookup "${domain_lookup}" \\

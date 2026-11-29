@@ -79,30 +79,52 @@ process BUILD_PROJECTED_EFFECT_CACHE {
 }
 
 // For PS1 and PM5 (29 November 2026): the confident pathogenic large ClinVar
-// records with the protein change nmd_projector 0.10.0 projects for them, in
-// the columns of PriVA's PM5 index plus the ClinVar VariationID, for
-// acmg-criteria's --known-changes beside PriVA's own index.
+// records (the VCF of build_large_clinvar_vcf) with the protein change
+// Ensembl VEP 116.3 writes for them, as for the kept records
+// (bin/vep_protein_change.sh: symbolic deletions, tandem duplications and
+// inversions with exact ends written out; copy-number records with inexact
+// ends get none), in the columns of PriVA's PM5 index plus the ClinVar
+// VariationID and the end (bin/clinvar_protein_changes.sh), for
+// acmg-criteria's --known-changes beside PriVA's own index. Until 29 November
+// 2026 the protein change came from nmd_projector 0.10.0 (history_matcher
+// protein-change-cache, removed with it).
 process BUILD_PROTEIN_CHANGE_CACHE {
     tag "${label}"
     publishDir params.outdir, mode: 'copy'
+    cpus params.vep_cpus
+    memory params.vep_memory
+    time params.vep_time
 
     input:
-    path tables, stageAs: 'nmd_projector/*'
+    path large_vcf
     path summary
     path transcripts
     val label
+    path fasta
+    path fasta_index
+    val vep_env
+    val vep_cache
+    val vep_plugins
 
     output:
     path "ClinVar_Large_Records_Protein_Changes_${label}.tsv.gz", emit: cache
     path "ClinVar_Large_Records_Protein_Changes_${label}_Counts.tsv", emit: counts
 
     script:
-    def keep = transcripts ? "--transcripts \"${transcripts}\"" : ''
+    def keep = transcripts ? "-t \"${transcripts}\"" : ''
     """
-    history_matcher protein-change-cache \\
-        --nmd-table nmd_projector/* --summary "${summary}" ${keep} \\
-        --out "ClinVar_Large_Records_Protein_Changes_${label}.tsv.gz" \\
-        --counts "ClinVar_Large_Records_Protein_Changes_${label}_Counts.tsv"
+    export PATH="${vep_env}/bin:\$PATH"
+    if [ -d "${vep_env}/libexec/bcftools" ]; then
+        export BCFTOOLS_PLUGINS="${vep_env}/libexec/bcftools"
+    fi
+    vep_protein_change.sh -i "${large_vcf}" -f "${fasta}" -c "${vep_cache}" \\
+        -p "${vep_plugins}" -r ${params.vep_cache_release} -t ${task.cpus} \\
+        -x ${params.vep_max_written_out} \\
+        -o vep_rows.tsv.gz -k vep_counts.tsv
+    clinvar_protein_changes.sh -r vep_rows.tsv.gz -s "${summary}" ${keep} \\
+        -o "ClinVar_Large_Records_Protein_Changes_${label}.tsv.gz" -k cache_counts.tsv
+    { cat cache_counts.tsv; tail -n +2 vep_counts.tsv | sed 's/^/vep_/'; } \\
+        > "ClinVar_Large_Records_Protein_Changes_${label}_Counts.tsv"
     """
 }
 

@@ -4,8 +4,10 @@
 --write-fixture DIR  writes a VEP-annotated ClinVar VCF, a concept
                      table, a ClinVar summary-table excerpt, a record
                      table, DGAP breakpoints with ClinVar submissions, a
-                     small reference FASTA and an nmd_projector table of
-                     ClinVar records
+                     small reference FASTA, an nmd_projector table of
+                     ClinVar records, and for build_protein_change_cache a
+                     large-record VCF with a stand-in VEP (vep_env,
+                     vep_cache, vep_plugins)
 --check OUTDIR       checks the Nextflow outputs made from them
 """
 import argparse
@@ -86,9 +88,10 @@ SUMMARY = [
      "10110", "105", "10100", "na", "na"],
 ]
 
-# protein-change-cache (29 November 2026, PS1 and PM5): reviewed ClinVar
-# classifications, and nmd_projector 0.10.0 rows with the protein change
-# written as VEP writes it.
+# build_protein_change_cache (29 November 2026, PS1 and PM5; "Check, then
+# switch": the protein change is VEP's): reviewed ClinVar classifications, a
+# made-up large-record VCF, and the CSQ values the stand-in VEP
+# (tests/stand_in_vep) gives its written-out records.
 REVIEWED_SUMMARY = [
     ["11", "Deletion", "Pathogenic",
      "criteria provided, multiple submitters, no conflicts", "GRCh38", "1",
@@ -103,32 +106,58 @@ REVIEWED_SUMMARY = [
     # one star: left out
     ["14", "Deletion", "Pathogenic", "criteria provided, single submitter",
      "GRCh38", "1", "70001", "78000", "204", "70000", "na", "na"],
+    ["16", "Duplication", "Pathogenic", "reviewed by expert panel", "GRCh38",
+     "1", "6001", "6150", "206", "6000", "na", "na"],
 ]
-PROTEIN_COLUMNS = ["record", "variant_id", "chrom", "pos", "end", "notation",
-                   "transcript_id", "gene_name", "decay", "hgvsp",
-                   "hgvsp_consequence", "hgvsp_position", "note"]
-PROTEIN_ROWS = [
-    ["1", "201", "chr1", "40000", "48000", "<DEL>", "ENST00000000001.1",
-     "GENEA", "not_applicable", "p.Gly165_Lys267del", "inframe_deletion",
-     "165-267/403", "."],
-    # a change with no certain HGVS form: left out
-    ["1", "201", "chr1", "40000", "48000", "<DEL>", "ENST00000000002.1",
-     "GENEB", "escapes", ".", "stop_gained", "30/200", "."],
-    # no protein change: not counted
-    ["1", "201", "chr1", "40000", "48000", "<DEL>", "ENST00000000003.1",
-     "GENEC", "not_applicable", ".", ".", ".", "."],
-    ["2", "202", "chr1", "50000", "58000", "<DEL>", "ENST00000000001.1",
-     "GENEA", "not_applicable", "p.Arg55_Leu70delinsSer",
-     "inframe_deletion", "55-70/403", "."],
-    ["3", "203", "chr1", "60000", "68000", "<DEL>", "ENST00000000001.1",
-     "GENEA", "escapes", "p.Tyr27CysfsTer44", "frameshift_variant",
-     "27/403", "."],
-    ["4", "204", "chr1", "70000", "78000", "<DEL>", "ENST00000000001.1",
-     "GENEA", "not_applicable", "p.Met1?", "start_lost", "1/403", "."],
-    # not in the summary table: left out
-    ["5", "205", "chr1", "80000", "88000", "<DEL>", "ENST00000000001.1",
-     "GENEA", "not_applicable", "p.Lys10del", "inframe_deletion",
-     "10/403", "."],
+# 203 is a copy-number record with inexact ends: not written out, no protein
+# change; 205 is not in the summary table
+LARGE_REVIEWED_VCF = (
+    "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=40000>\n"
+    '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Type">\n'
+    '##INFO=<ID=END,Number=1,Type=Integer,Description="End">\n'
+    '##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="Length">\n'
+    '##INFO=<ID=CLINVAR_TYPE,Number=1,Type=String,Description="Type">\n'
+    '##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description="Inexact">\n'
+    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+    "chr1\t1000\t201\tA\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=1300;SVLEN=-300;CLINVAR_TYPE=Deletion\n"
+    "chr1\t2000\t202\tA\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=2400;SVLEN=-400;CLINVAR_TYPE=Deletion\n"
+    "chr1\t3000\t203\tA\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=3600;SVLEN=-600;CLINVAR_TYPE=copy_number_loss;IMPRECISE\n"
+    "chr1\t4000\t204\tA\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=4300;SVLEN=-300;CLINVAR_TYPE=Deletion\n"
+    "chr1\t5000\t205\tA\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=5200;SVLEN=-200;CLINVAR_TYPE=Deletion\n"
+    "chr1\t6000\t206\tA\t<DUP:TANDEM>\t.\tPASS\tSVTYPE=DUP;END=6150;SVLEN=150;CLINVAR_TYPE=Duplication\n")
+
+
+def stand_in_csq(consequence, symbol, feature, hgvsc, hgvsp, position, nmd=""):
+    return "|".join(["-", consequence, "MODERATE", symbol, "G", "Transcript",
+                     feature, "protein_coding", "2/5", "", hgvsc, hgvsp, "",
+                     "", position, nmd])
+
+
+STAND_IN_CSQ = [
+    ("201", ",".join([
+        stand_in_csq("inframe_deletion", "GENEA", "ENST00000000001",
+                     "ENST00000000001.1:c.493_801del",
+                     "ENSP00000000001.1:p.Gly165_Lys267del", "165-267/403"),
+        # no protein change on this transcript: left out
+        stand_in_csq("intron_variant", "GENEB", "ENST00000000002",
+                     "ENST00000000002.1:c.10+5_10+305del", "", ""),
+        # a RefSeq transcript: not an Ensembl row
+        stand_in_csq("inframe_deletion", "GENEA", "NM_000001.1",
+                     "NM_000001.1:c.493_801del", "NP_000001.1:p.Gly165_Lys267del",
+                     "165-267/403")])),
+    ("202", stand_in_csq("inframe_deletion", "GENEA", "ENST00000000001",
+                         "ENST00000000001.1:c.163_210del",
+                         "ENSP00000000001.1:p.Arg55_Leu70del", "55-70/403")),
+    ("204", stand_in_csq("start_lost", "GENEA", "ENST00000000001",
+                         "ENST00000000001.1:c.1_300del", "ENSP00000000001.1:p.Met1?",
+                         "1/403")),
+    ("205", stand_in_csq("inframe_deletion", "GENEA", "ENST00000000001",
+                         "ENST00000000001.1:c.28_30del",
+                         "ENSP00000000001.1:p.Lys10del", "10/403")),
+    ("206", stand_in_csq("frameshift_variant", "GENEA", "ENST00000000001",
+                         "ENST00000000001.1:c.80_229dup",
+                         "ENSP00000000001.1:p.Tyr27CysfsTer44", "27/403",
+                         "NMD_escaping_variant")),
 ]
 
 RECORD_COLUMNS = ["variant_id", "chrom", "pos", "end", "variant_type",
@@ -236,11 +265,23 @@ def write_fixture(d):
         out.write("\t".join(SUMMARY_COLUMNS) + "\n")
         for row in REVIEWED_SUMMARY:
             out.write("\t".join(row) + "\n")
-    with open(os.path.join(d, "ClinVar_Large_NMD_Projector_0_10_0.tsv"),
+    with open(os.path.join(d, "ClinVar_Large_Records_Reviewed.vcf"),
               "w") as out:
-        out.write("\t".join(PROTEIN_COLUMNS) + "\n")
-        for row in PROTEIN_ROWS:
-            out.write("\t".join(row) + "\n")
+        out.write(LARGE_REVIEWED_VCF)
+    # the stand-in VEP: vep_env/bin/vep with its CSQ values beside it, an
+    # empty cache folder, a plugin folder with an NMD.pm
+    stand_in = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "stand_in_vep")
+    for sub in ("vep_env/bin", "vep_cache/homo_sapiens_merged/116_GRCh38", "vep_plugins"):
+        os.makedirs(os.path.join(d, sub), exist_ok=True)
+    link = os.path.join(d, "vep_env", "bin", "vep")
+    if not os.path.lexists(link):
+        os.symlink(stand_in, link)
+    with open(os.path.join(d, "vep_env", "bin", "stand_in_vep_csq.tsv"),
+              "w") as out:
+        out.write("".join("%s\t%s\n" % pair for pair in STAND_IN_CSQ))
+    with open(os.path.join(d, "vep_plugins", "NMD.pm"), "w") as out:
+        out.write("1;\n")
 
 
 def rows(path):
@@ -268,25 +309,32 @@ def check(outdir):
         # from the nmd_projector table of large ClinVar records
         ("DEL_A", "101", "decay_entry_inside_record"),
     }, got
-    # protein-change-cache: the confident pathogenic records in the
-    # columns of PriVA's PM5 index, with the VariationID
+    # build_protein_change_cache: the confident pathogenic records in the
+    # columns of PriVA's PM5 index, with the VariationID and the end, and
+    # VEP's text (here the stand-in's); 203's ends are not exact, so it has
+    # no protein change
     changes = rows(os.path.join(
         outdir, "ClinVar_Large_Records_Protein_Changes_Test.tsv.gz"))
     assert [(r["clinvar_id"], r["transcript"], r["hgvsp"], r["nmd"],
-             r["clnsig"], r["clnrevstat"], r["hgvsc"], r["alt"])
-            for r in changes] == [
-        ("201", "ENST00000000001", "p.Gly165_Lys267del", "", "Pathogenic",
+             r["clnsig"], r["clnrevstat"], r["hgvsc"], r["alt"], r["pos"],
+             r["end"]) for r in changes] == [
+        ("201", "ENST00000000001", "ENSP00000000001.1:p.Gly165_Lys267del",
+         "", "Pathogenic",
          "criteria_provided,_multiple_submitters,_no_conflicts",
-         "ENST00000000001.1:", "<DEL>"),
-        ("203", "ENST00000000001", "p.Tyr27CysfsTer44",
-         "NMD_escaping_variant", "Pathogenic/Likely_pathogenic",
-         "reviewed_by_expert_panel", "ENST00000000001.1:", "<DEL>")], changes
+         "ENST00000000001.1:c.493_801del", "<DEL>", "1000", "1300"),
+        ("206", "ENST00000000001", "ENSP00000000001.1:p.Tyr27CysfsTer44",
+         "NMD_escaping_variant", "Pathogenic", "reviewed_by_expert_panel",
+         "ENST00000000001.1:c.80_229dup", "<DUP:TANDEM>", "6000",
+         "6150")], changes
     counted = dict(l.rstrip("\n").split("\t") for l in open(os.path.join(
         outdir, "ClinVar_Large_Records_Protein_Changes_Test_Counts.tsv")))
     assert (counted["rows_written"], counted["left_out_without_hgvsp"],
             counted["left_out_not_confident_pathogenic"],
-            counted["left_out_not_in_the_summary_table"]) == \
-        ("2", "1", "2", "1"), counted
+            counted["left_out_not_in_the_summary_table"],
+            counted["vep_symbolic_left_out_ends_not_exact_DEL"],
+            counted["vep_symbolic_written_out_DEL"],
+            counted["vep_symbolic_written_out_DUP"]) == \
+        ("2", "1", "2", "1", "1", "4", "1"), counted
     projected = rows(os.path.join(
         outdir, "History_Projected_Effect_Cache_Test.tsv.gz"))
     assert [r["variation_id"] for r in projected] == ["101"], projected

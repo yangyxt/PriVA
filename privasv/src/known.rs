@@ -3,22 +3,26 @@
 //! and insertions", then "Yes, build them"), by PriVA's rules (PriVA
 //! 8839dba, rust/src/acmg_step/acmg_pm5_residue_rules.rs and
 //! ps1_pm5_criteria in acmg_ps1_pm5_known_variant.rs), on the protein
-//! change nmd_projector 0.10.0 writes the way VEP writes small variants:
-//! `hgvsp` (HGVSp without the protein ID), `hgvsp_consequence` (VEP's
-//! consequence term) and `hgvsp_position` (VEP's Protein_position style).
+//! change Ensembl VEP 116.3 itself writes for the row (task
+//! VEP_PROTEIN_CHANGE, since privasv 0.13.0; the user, 29 November 2026:
+//! "THe mature tools features need to be reused as much as possible instead
+//! of inventing wheels from scratch, unless we have to", then "Check, then
+//! switch"): `hgvsp` (VEP's HGVSp, with the protein ID), `hgvsp_consequence`
+//! (VEP's Consequence) and `hgvsp_position` (VEP's Protein_position).
 //!
 //! Known changes: the confident pathogenic ClinVar protein changes of each
 //! transcript, in the 13 columns of PriVA's PM5 index (`priva
 //! clinvar-pm5-index`): PriVA's own index of its VEP-annotated ClinVar
 //! (small variants), and the same columns for the large ClinVar records
-//! ClinVar's VCF lacks, projected by nmd_projector (history_matcher
-//! protein-change-cache). "Confident" is PriVA's rule: the classification
-//! holds `Pathogenic` with two stars or more, or is exactly
-//! `Likely_pathogenic` with three or more.
+//! ClinVar's VCF lacks, written by the same VEP (bin/vep_protein_change.sh
+//! and bin/clinvar_protein_changes.sh). Both sides come from one writer, so
+//! the texts compare as PriVA compares them. "Confident" is PriVA's rule:
+//! the classification holds `Pathogenic` with two stars or more, or is
+//! exactly `Likely_pathogenic` with three or more.
 //!
 //! | Criterion | When | Strength |
 //! |---|---|---|
-//! | PS1 | the row's HGVSp is that of a confident pathogenic change of the same transcript, of any kind | 3 |
+//! | PS1 | the row's (Protein_position, HGVSp) is that of a confident pathogenic change of the same transcript, of any kind (PriVA's `same_change`) | 3 |
 //! | PM5 | PS1 not met; PriVA's table below; a truncating row only when PVS1 is 0; the first entry that fits decides | 2 |
 //!
 //! | Confident pathogenic ClinVar change | Row changes that get PM5 |
@@ -36,13 +40,15 @@
 //! HGVSp (`--gof-hgvsp`) is read here as PriVA's `ListedGainOfFunction`.
 //!
 //! Where SV rows differ from PriVA, and why:
-//! - PriVA also asks for the same `Protein_position`, which VEP takes from the
-//!   codons of the DNA change. An SV has no such codons, so the HGVSp alone
-//!   decides; it names the positions of the change.
-//! - The protein ID is left out on both sides (nmd_projector writes none); the
-//!   transcript is matched without its version. An entry whose `HGVSc`
-//!   names another version of the transcript than the row's is left out, as
-//!   its residues may differ, and counted.
+//! - The transcript is matched without its version, and an entry whose
+//!   `HGVSc` names another version of the transcript than the row's
+//!   (nmd_projector's annotation, Ensembl 115) is left out, as its residues
+//!   may differ, and counted.
+//! - A row read the most benign way (an incomplete insertion; nmd_projector's
+//!   note) and a change with an unknown residue (`Xaa`) get neither: their
+//!   protein change is not known.
+//! - PriVA's splice fallback for a row without an HGVSp (SpliceAI and the
+//!   ClinVar splice cache) is not used for SV rows.
 //! - The row's own ClinVar classification clears PS1 in sv-class (PriVA:
 //!   "the variant is itself a confident pathogenic ClinVar variant").
 use crate::io::{field, Res, Tsv};
@@ -156,8 +162,10 @@ pub fn bare_hgvsp(hgvsp: &str) -> &str {
 pub struct Entry {
     /// None for a change PM5 does not count (PS1 still compares it)
     pub change: Option<Change>,
-    /// as the index writes it (with the protein ID, when there is one)
+    /// as the index writes it (with the protein ID)
     pub hgvsp: String,
+    /// VEP's Protein_position as the index writes it (PS1 asks for the same)
+    pub position: String,
     pub escapes_nmd: bool,
     /// where it was read: the file's label (small or large ClinVar records)
     pub source: String,
@@ -202,7 +210,7 @@ impl Rule {
 pub fn pm5_rule(entry: &Entry, query: &Change, query_hgvsp: Option<&str>, gain_of_function: &dyn Fn(&Entry) -> bool)
     -> Option<Rule> {
     let change = entry.change?;
-    if query_hgvsp == Some(bare_hgvsp(&entry.hgvsp)) {
+    if query_hgvsp == Some(entry.hgvsp.as_str()) {
         return None;
     }
     let (first, last) = (change.first, change.last);
@@ -272,6 +280,7 @@ impl Known {
                 known.entries.entry(crate::gtf::bare(v(0)).to_string()).or_default().push((tx_version, Entry {
                     change: protein_change(v(3), v(1), v(2)),
                     hgvsp: v(2).to_string(),
+                    position: v(1).to_string(),
                     escapes_nmd: v(4).split('&').any(|flag| flag == "NMD_escaping_variant"),
                     source: label.clone(),
                     record: match clinvar_id {
@@ -319,14 +328,24 @@ pub struct Judged {
     pub other_version: usize,
 }
 
+impl Judged {
+    /// Neither PS1 nor PM5, for a row whose protein change is not known.
+    pub fn not_known(reason: &str) -> Judged {
+        Judged { ps1: 0, ps1_reason: reason.into(), pm5: 0, pm5_reason: reason.into(), other_version: 0 }
+    }
+}
+
 /// PS1 and PM5 of a row of transcript `tx` (with version) whose protein
-/// change is (`consequence`, `position`, `hgvsp`), "" when nmd_projector
-/// wrote none; `pvs1` is the row's PVS1 (None when not assessed).
+/// change is VEP's (`consequence`, `position`, `hgvsp`), "" when VEP wrote
+/// none; `pvs1` is the row's PVS1 (None when not assessed).
 pub fn judge(known: &Known, tx: &str, consequence: &str, position: &str, hgvsp: &str, pvs1: Option<i64>) -> Judged {
     let mut j = Judged { ps1: 0, ps1_reason: String::new(), pm5: 0, pm5_reason: String::new(), other_version: 0 };
     if hgvsp.is_empty() && consequence.is_empty() {
         j.ps1_reason = "no protein change written for the row".into();
         return j;
+    }
+    if hgvsp.contains("Xaa") {
+        return Judged::not_known("the protein change has an unknown residue (Xaa)");
     }
     let row_version = version(tx);
     let all = known.entries.get(crate::gtf::bare(tx)).map(Vec::as_slice).unwrap_or_default();
@@ -339,8 +358,9 @@ pub fn judge(known: &Known, tx: &str, consequence: &str, position: &str, hgvsp: 
         }
     }
     let query_hgvsp = (!hgvsp.is_empty()).then_some(hgvsp);
-    // PS1: the same protein change, of any kind
-    if let Some(found) = query_hgvsp.and_then(|h| entries.iter().find(|e| bare_hgvsp(&e.hgvsp) == h)) {
+    // PS1: the same protein change, of any kind: PriVA's same_change, the
+    // pair (Protein_position, HGVSp) as VEP writes them
+    if let Some(found) = query_hgvsp.and_then(|h| entries.iter().find(|e| e.hgvsp == h && e.position == position)) {
         j.ps1 = 3;
         j.ps1_reason = format!("same protein change as confident pathogenic ClinVar {}", found.describe());
         j.pm5_reason = "PS1 met: PM5 is not asked".into();
@@ -381,10 +401,16 @@ pub fn judge(known: &Known, tx: &str, consequence: &str, position: &str, hgvsp: 
 mod tests {
     use super::*;
 
+    /// VEP's HGVSp of transcript ENST1's protein.
+    fn p(hgvsp: &str) -> String {
+        format!("ENSP00000000001.1:{hgvsp}")
+    }
+
     fn entry(consequence: &str, position: &str, hgvsp: &str, escapes_nmd: bool) -> Entry {
         Entry {
             change: protein_change(consequence, position, hgvsp),
-            hgvsp: format!("ENSP00000000001.1:{hgvsp}"),
+            hgvsp: p(hgvsp),
+            position: position.into(),
             escapes_nmd,
             source: "small".into(),
             record: "chr1:100:A:G".into(),
@@ -404,7 +430,7 @@ mod tests {
     }
 
     fn pm5(k: &Known, consequence: &str, position: &str, hgvsp: &str, pvs1: i64) -> (u8, String) {
-        let j = judge(k, "ENST1.1", consequence, position, hgvsp, Some(pvs1));
+        let j = judge(k, "ENST1.1", consequence, position, &p(hgvsp), Some(pvs1));
         (j.pm5, j.pm5_reason)
     }
 
@@ -433,15 +459,21 @@ mod tests {
         // a delins and a start loss count for PS1, though PM5 ignores them
         let k = Known::from_entries(vec![("ENST1", "", entry("inframe_deletion", "55-70/403", "p.Arg55_Leu70delinsSer", false)),
             ("ENST1", "", entry("start_lost", "1/403", "p.Met1?", false))], &[]);
-        let j = judge(&k, "ENST1.8", "inframe_deletion", "55-70/403", "p.Arg55_Leu70delinsSer", Some(0));
+        let j = judge(&k, "ENST1.8", "inframe_deletion", "55-70/403", &p("p.Arg55_Leu70delinsSer"), Some(0));
         assert_eq!((j.ps1, j.pm5), (3, 0));
         assert!(j.ps1_reason.contains("p.Arg55_Leu70delinsSer"));
-        assert_eq!(judge(&k, "ENST1.8", "start_lost", "1/403", "p.Met1?", Some(3)).ps1, 3);
+        assert_eq!(judge(&k, "ENST1.8", "start_lost", "1/403", &p("p.Met1?"), Some(3)).ps1, 3);
         // the same change of another transcript does not count
-        assert_eq!(judge(&k, "ENST2.1", "start_lost", "1/403", "p.Met1?", Some(3)).ps1, 0);
+        assert_eq!(judge(&k, "ENST2.1", "start_lost", "1/403", &p("p.Met1?"), Some(3)).ps1, 0);
+        // PriVA's pair: the same text at another Protein_position does not count
+        assert_eq!(judge(&k, "ENST1.8", "start_lost", "1-3/403", &p("p.Met1?"), Some(3)).ps1, 0);
         // nothing written: neither
         let none = judge(&k, "ENST1.8", "", "", "", Some(0));
         assert_eq!((none.ps1, none.pm5), (0, 0));
+        // an unknown residue: neither, said so
+        let unknown = judge(&k, "ENST1.8", "inframe_insertion", "55-56/403", &p("p.Arg55_Leu56insXaaXaa"), Some(0));
+        assert_eq!((unknown.ps1, unknown.pm5), (0, 0));
+        assert!(unknown.ps1_reason.contains("unknown residue"));
     }
 
     #[test]
@@ -514,8 +546,8 @@ mod tests {
     #[test]
     fn another_version_is_left_out_and_counted() {
         let k = Known::from_entries(vec![("ENST1", "7", entry("missense_variant", "120/400", "p.Arg120Cys", false))], &[]);
-        let j = judge(&k, "ENST1.8", "missense_variant", "120/400", "p.Arg120Cys", Some(0));
+        let j = judge(&k, "ENST1.8", "missense_variant", "120/400", &p("p.Arg120Cys"), Some(0));
         assert_eq!((j.ps1, j.other_version), (0, 1));
-        assert_eq!(judge(&k, "ENST1.7", "missense_variant", "120/400", "p.Arg120Cys", Some(0)).ps1, 3);
+        assert_eq!(judge(&k, "ENST1.7", "missense_variant", "120/400", &p("p.Arg120Cys"), Some(0)).ps1, 3);
     }
 }

@@ -5,6 +5,7 @@ mod allele;
 mod clinvar;
 mod effect;
 mod largevcf;
+mod protein;
 mod table;
 
 use clap::{Parser, Subcommand};
@@ -120,6 +121,24 @@ enum Command {
         #[arg(long)]
         counts: String,
     },
+    /// For PS1 and PM5 of SV rows (0.2.0): the confident pathogenic large
+    /// ClinVar records with nmd_projector's protein change, in the columns of
+    /// PriVA's PM5 index
+    ProteinChangeCache {
+        /// nmd_projector tables (0.10.0 or later) of the large ClinVar records
+        #[arg(long, required = true, num_args = 1..)]
+        nmd_table: Vec<String>,
+        /// ClinVar variant_summary table (classification and review status)
+        #[arg(long)]
+        summary: String,
+        /// Keep only these transcripts (one ID per line; version ignored)
+        #[arg(long)]
+        transcripts: Option<String>,
+        #[arg(long)]
+        out: String,
+        #[arg(long)]
+        counts: String,
+    },
     /// Match Nirvana reader records to allele-cache entries (matching by allele)
     MatchAllele {
         #[arg(long)]
@@ -187,6 +206,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 transcripts: transcripts.as_deref(),
                 groups: &groups,
                 label: &label,
+                out: &out,
+                counts: &counts,
+            })
+        }
+        Command::ProteinChangeCache { nmd_table, summary, transcripts, out, counts } => {
+            protein::build(&protein::Args {
+                tables: &nmd_table,
+                summary: &summary,
+                transcripts: transcripts.as_deref(),
                 out: &out,
                 counts: &counts,
             })

@@ -108,6 +108,26 @@ nf --action acmg_criteria \
     --repeats "$tmp/criteria/repeats.bed.gz"
 diff "$tmp/criteria/direct.tsv" \
     "$tmp/out/Made_Up_Concepts_ACMG_Criteria.tsv"
+# PS1 and PM5 (29 November 2026): the task with the known changes and the
+# gain-of-function list gives what privasv gives directly
+python3 -B "$repo/tests/test_acmg_criteria.py" \
+    --write-known-fixture "$tmp/known"
+privasv acmg-criteria --concepts "$tmp/known/Made_Up_Known_Concepts.tsv" \
+    --gene-gate "$tmp/known/gate.tsv" \
+    --exon-af "$tmp/known/exon_af.tsv.gz" \
+    --repeats "$tmp/known/repeats.bed.gz" \
+    --known-changes "small=$tmp/known/small.tsv.gz" \
+    "large=$tmp/known/large.tsv.gz" --gof-hgvsp "$tmp/known/gof.txt" \
+    --out "$tmp/known/direct.tsv" --counts "$tmp/known/direct.counts"
+nf --action acmg_criteria \
+    --concepts "$tmp/known/Made_Up_Known_Concepts.tsv" \
+    --gene_gate "$tmp/known/gate.tsv" \
+    --exon_af "$tmp/known/exon_af.tsv.gz" \
+    --repeats "$tmp/known/repeats.bed.gz" \
+    --known_changes "$tmp/known/small.tsv.gz,$tmp/known/large.tsv.gz" \
+    --gof_hgvsp "$tmp/known/gof.txt"
+diff "$tmp/known/direct.tsv" \
+    "$tmp/out/Made_Up_Known_Concepts_ACMG_Criteria.tsv"
 if ! command -v history_matcher >/dev/null; then
     cargo build --release --manifest-path "$repo/history_matcher/Cargo.toml" \
         --target-dir "$tmp/cargo"
@@ -134,6 +154,9 @@ nf --action build_large_clinvar_vcf --history_release Test \
 nf --action build_projected_effect_cache --history_release Test \
     --projected_tables "$tmp/history/ClinVar_Large_NMD_Projector.tsv" \
     --allele_cache "$tmp/out/History_Allele_Cache_Test.tsv.gz"
+nf --action build_protein_change_cache --history_release Test \
+    --projected_tables "$tmp/history/ClinVar_Large_NMD_Projector_0_10_0.tsv" \
+    --clinvar_summary "$tmp/history/variant_summary_reviewed.txt.gz"
 nf --action match_effect --concepts "$tmp/history/Made_Up_Concepts.tsv" \
     --effect_cache "$tmp/out/History_*Effect_Cache_Test.tsv.gz"
 nf --action match_allele \

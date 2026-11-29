@@ -96,6 +96,9 @@ const NMD_CONCEPTS: [&str; 21] = ["structure_method", "decay", "decay_rule", "fr
     "start_codon", "start_search", "rescue_start_aa", "scan_first_atg", "atgs_before_rescue", "rescue_kozak",
     "ref_protein_length", "alt_protein_length", "protein_position", "protein_truncated_fraction", "exons_affected",
     "exons_affected_count", "exons_skipped_splice_site", "ref_exon_count", "stop_exon"];
+/// nmd_projector's from version 0.10.0: the protein change as VEP writes it
+/// (for PS1 and PM5); '.' when the table is older.
+pub const NMD_PROTEIN_CHANGE: [&str; 3] = ["hgvsp", "hgvsp_consequence", "hgvsp_position"];
 pub const POPULATION_COLUMNS: [&str; 22] = ["annotsv_status", "annotsv_benign_containing_sources",
     "annotsv_benign_containing_af_max", "gnomad_sv_status", "gnomad_sv_site", "gnomad_sv_site_type",
     "gnomad_sv_filter", "gnomad_sv_overlap", "gnomad_sv_distance", "gnomad_sv_size_similarity", "gnomad_sv_af",
@@ -219,6 +222,9 @@ pub fn run(a: Args) -> Res<()> {
     let (dom_status, exp_status) = (dom.col("domain_lookup_status"), exp.col("expression_lookup_status"));
     let functional = dom.at("functional_domain_hit");
     let (identity, concepts) = (nmd.cols(&IDENTITY), nmd.cols(&NMD_CONCEPTS));
+    let protein_change: Vec<Option<usize>> = NMD_PROTEIN_CHANGE.iter().map(|n| nmd.at(n)).collect();
+    counts.add(format!("protein_change_columns:{}", if protein_change.iter().all(Option::is_some) { "present" }
+        else { "absent" }), 1);
     let (id, decay, note) = (nmd.col("variant_id"), nmd.col("decay"), nmd.col("note"));
     let mut out = create(&a.out)?;
     let nirvana_names: Vec<String> = NIRVANA.iter().map(|n| format!("nirvana_{}", n)).collect();
@@ -226,6 +232,7 @@ pub fn run(a: Args) -> Res<()> {
     header.push("nirvana_row");
     header.extend(nirvana_names.iter().map(String::as_str));
     header.extend(NMD_CONCEPTS);
+    header.extend(NMD_PROTEIN_CHANGE);
     header.extend(dom_extra.iter().chain(&exp_extra).map(String::as_str));
     header.extend(pop_names);
     header.push("note");
@@ -249,6 +256,7 @@ pub fn run(a: Args) -> Res<()> {
         row.push(if listed.is_some() { "yes" } else { "no" });
         row.extend(listed.unwrap_or(&none).iter().map(String::as_str));
         row.extend(concepts.iter().map(|&i| f[i].as_str()));
+        row.extend(protein_change.iter().map(|i| i.map_or(EMPTY, |i| f[i].as_str())));
         row.extend(dom_at.iter().map(|&i| d[i].as_str()));
         row.extend(exp_at.iter().map(|&i| e[i].as_str()));
         if a.annotsv.is_some() {

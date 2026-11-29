@@ -291,6 +291,122 @@ CASES = [
 ]
 
 
+# PS1 and PM5 (user, 29 November 2026: "PS1 and PM5 also needs some
+# evaluations", "Yes, build them"): made-up confident pathogenic ClinVar
+# protein changes in the 13 columns of PriVA's PM5 index ("small"), and in
+# the same columns plus the ClinVar VariationID ("large", history_matcher
+# protein-change-cache), and PriVA's gain-of-function list.
+INDEX = ["transcript", "protein_position", "hgvsp", "consequence", "nmd",
+         "symbol", "hgvsc", "chrom", "pos", "ref", "alt", "clnsig",
+         "clnrevstat"]
+TWO_STARS = "criteria_provided,_multiple_submitters,_no_conflicts"
+
+
+def entry(tx, position, hgvsp, consequence, nmd="", version="1"):
+    return [tx, position, "ENSP%s.1:%s" % (tx[4:], hgvsp), consequence, nmd,
+            "G", "%s.%s:c.1A>G" % (tx, version), "chr5", "1000", "A", "G",
+            "Pathogenic", TWO_STARS]
+
+
+OPEN_TX, CLOSED_TX = OPEN.split(".")[0], CLOSED.split(".")[0]
+SMALL = [
+    entry(CLOSED_TX, "120/1000", "p.Arg120Cys", "missense_variant"),
+    entry(CLOSED_TX, "300/1000", "p.Gly300Asp", "missense_variant"),
+    entry(OPEN_TX, "150-152/1000", "p.Arg150_Gly152del", "inframe_deletion"),
+    entry(OPEN_TX, "55-70/1000", "p.Arg55_Leu70delinsSer",
+          "inframe_deletion"),
+    entry(OPEN_TX, "1/1000", "p.Met1?", "start_lost"),
+    # HGVSc names version 2 of the transcript, the rows version 1
+    entry(OPEN_TX, "500/1000", "p.Leu500Pro", "missense_variant",
+          version="2"),
+]
+LARGE = [
+    [OPEN_TX, "165-267/1000", "p.Gly165_Lys267del", "inframe_deletion", "",
+     "OPENGENE", OPEN + ":", "chr5", "2000", ".", "<DEL>", "Pathogenic",
+     "reviewed_by_expert_panel", "1001", "9000"],
+    [CLOSED_TX, "400-450/1000", "p.Ala400_Leu450dup", "inframe_insertion",
+     "", "CLOSEDGENE", CLOSED + ":", "chr5", "3000", ".", "<DUP:TANDEM>",
+     "Pathogenic", TWO_STARS, "1002", "8000"],
+]
+GOF = ["ENSP%s.1:p.Gly300Asp" % CLOSED_TX[4:]]
+CHANGE_COLUMNS = ["hgvsp", "hgvsp_consequence", "hgvsp_position"]
+
+
+def changed(name, hgvsp, consequence, position, **over):
+    over.update(hgvsp=hgvsp, hgvsp_consequence=consequence,
+                hgvsp_position=position)
+    row, _ = case(name, None, **over)
+    return row
+
+
+# expect: (PS1, PM5, start of the reason of the criterion met, or of PM5's)
+KNOWN_CASES = [
+    # a different deletion removing the same exon as a large ClinVar record
+    (changed("ps1_same_exon_deletion", "p.Gly165_Lys267del",
+             "inframe_deletion", "165-267/1000", **inframe()),
+     ("3", "0", "same protein change as confident pathogenic ClinVar "
+      "large VariationID 1001 p.Gly165_Lys267del")),
+    # PS1 takes any kind: a deletion-insertion, a lost start codon
+    (changed("ps1_delins", "p.Arg55_Leu70delinsSer", "inframe_deletion",
+             "55-70/1000", **inframe()), ("3", "0", "same protein change")),
+    (changed("ps1_start_lost", "p.Met1?", "start_lost", "1/1000",
+             **start()), ("3", "0", "same protein change")),
+    # rule 1: a deletion covering a pathogenic missense residue
+    (changed("pm5_deletion_covers_missense", "p.Leu110_Ala130del",
+             "inframe_deletion", "110-130/1000",
+             **inframe(transcript_id=CLOSED)),
+     ("0", "2", "1/1b missense at the residue: confident pathogenic "
+      "ClinVar small chr5:1000:A:G p.Arg120Cys")),
+    # rule 1: a truncation upstream of it, PVS1 not met (gate closed)
+    (changed("pm5_truncation_upstream", "p.Lys100GlufsTer9",
+             "frameshift_variant", "100/1000",
+             **trunc(transcript_id=CLOSED)),
+     ("0", "2", "1 missense (not GoF) at or downstream")),
+    # rule 1b: downstream only a gain-of-function missense
+    (changed("pm5_truncation_gof_downstream", "p.Ser200GlufsTer9",
+             "frameshift_variant", "200/1000",
+             **trunc(transcript_id=CLOSED, protein_position="200/1000")),
+     ("0", "0", "no confident pathogenic ClinVar change fits")),
+    # a truncation with PVS1 met is not asked
+    (changed("pm5_truncation_pvs1_met", "p.Lys100GlufsTer9",
+             "frameshift_variant", "100/1000", **trunc(decay="expected")),
+     ("0", "0", "truncating change with PVS1 met")),
+    # rule 2: a deletion spanning a pathogenic in-frame deletion
+    (changed("pm5_deletion_spans_deletion", "p.Leu140_Ser160del",
+             "inframe_deletion", "140-160/1000", **inframe()),
+     ("0", "2", "2 in-frame deletion")),
+    # rule 4: a duplication covering a large pathogenic duplication
+    (changed("pm5_dup_covers_dup", "p.Pro390_Ser460dup", "inframe_insertion",
+             "390-460/1000", **inframe(transcript_id=CLOSED,
+                                       alt_protein_length="1071")),
+     ("0", "2", "4 in-frame insertion or duplication: confident pathogenic "
+      "ClinVar large VariationID 1002")),
+    # the entry of another transcript version is left out
+    (changed("another_version", "p.Leu500Pro", "missense_variant",
+             "500/1000", **inframe()),
+     ("0", "0", "no confident pathogenic ClinVar change fits")),
+    # nothing written by nmd_projector
+    (changed("no_change_written", ".", ".", ".", **inframe()),
+     ("0", "0", "no protein change written for the row")),
+]
+
+
+def write_known_fixture(folder):
+    write_fixture(folder)
+    with open(os.path.join(folder, "Made_Up_Known_Concepts.tsv"), "w") as out:
+        out.write("\t".join(COLUMNS + CHANGE_COLUMNS) + "\n")
+        for row, _ in KNOWN_CASES:
+            out.write("\t".join(row.get(c, ".")
+                                for c in COLUMNS + CHANGE_COLUMNS) + "\n")
+    with gzip.open(os.path.join(folder, "small.tsv.gz"), "wt") as out:
+        out.write("\n".join("\t".join(r) for r in [INDEX] + SMALL) + "\n")
+    with gzip.open(os.path.join(folder, "large.tsv.gz"), "wt") as out:
+        out.write("\n".join("\t".join(r) for r in
+                            [INDEX + ["clinvar_id", "end"]] + LARGE) + "\n")
+    with open(os.path.join(folder, "gof.txt"), "w") as out:
+        out.write("\n".join(GOF) + "\n")
+
+
 def write_fixture(folder):
     os.makedirs(folder)
     with open(os.path.join(folder, "Made_Up_Concepts.tsv"), "w") as out:
@@ -316,6 +432,69 @@ def run(folder, out):
         "--pm1-regions", os.path.join(folder, "pm1_regions.tsv.gz"),
         "--out", out, "--counts", out + ".counts"],
         capture_output=True, text=True)
+
+
+def run_known(folder, out, small="small.tsv.gz"):
+    return subprocess.run([
+        JUDGE, "acmg-criteria",
+        "--concepts", os.path.join(folder, "Made_Up_Known_Concepts.tsv"),
+        "--gene-gate", os.path.join(folder, "gate.tsv"),
+        "--exon-af", os.path.join(folder, "exon_af.tsv.gz"),
+        "--repeats", os.path.join(folder, "repeats.bed.gz"),
+        "--known-changes", "small=" + os.path.join(folder, small),
+        "large=" + os.path.join(folder, "large.tsv.gz"),
+        "--gof-hgvsp", os.path.join(folder, "gof.txt"),
+        "--out", out, "--counts", out + ".counts"],
+        capture_output=True, text=True)
+
+
+class KnownChangeTests(unittest.TestCase):
+    def test_ps1_and_pm5(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fix = os.path.join(tmp, "fixture")
+            write_known_fixture(fix)
+            out = os.path.join(tmp, "out.tsv")
+            result = run_known(fix, out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(out) as handle:
+                rows = [l.rstrip("\n").split("\t") for l in handle]
+            col = {n: i for i, n in enumerate(rows[0])}
+            self.assertEqual(len(rows) - 1, len(KNOWN_CASES))
+            for got, (row, (ps1, pm5, reason)) in zip(rows[1:], KNOWN_CASES):
+                why = got[col["ps1_reason"]] if ps1 == "3" else \
+                    got[col["pm5_reason"]]
+                if row["variant_id"] == "no_change_written":
+                    why = got[col["ps1_reason"]]
+                self.assertEqual((got[col["ps1"]], got[col["pm5"]]),
+                                 (ps1, pm5), row["variant_id"])
+                self.assertTrue(why.startswith(reason),
+                                (row["variant_id"], why))
+                self.assertEqual(got[col["hgvsp"]], row["hgvsp"])
+            with open(out + ".counts") as handle:
+                c = dict(l.rstrip("\n").split("\t") for l in handle)
+            self.assertEqual((c["ps1_met"], c["pm5_met"]), ("3", "4"))
+            self.assertEqual(c["known_change_files"], "2")
+            self.assertEqual(c["gain_of_function_hgvsp_listed"], "1")
+            # the version-2 entry is left out for each of the six rows of
+            # its transcript that reach the comparison
+            self.assertEqual(
+                (c["rows_with_entries_of_another_transcript_version"],
+                 c["entries_of_another_transcript_version"]), ("6", "6"))
+            self.assertEqual(c["rows_with_hgvsp"], str(len(KNOWN_CASES) - 1))
+
+    def test_an_entry_that_is_not_confident_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fix = os.path.join(tmp, "fixture")
+            write_known_fixture(fix)
+            weak = [r[:12] + ["criteria_provided,_single_submitter"]
+                    for r in SMALL]
+            with gzip.open(os.path.join(fix, "weak.tsv.gz"), "wt") as out:
+                out.write("\n".join("\t".join(r) for r in [INDEX] + weak)
+                          + "\n")
+            result = run_known(fix, os.path.join(tmp, "out.tsv"),
+                               small="weak.tsv.gz")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not a confident pathogenic", result.stderr)
 
 
 class CriteriaTests(unittest.TestCase):
@@ -394,6 +573,9 @@ class CriteriaTests(unittest.TestCase):
             self.assertEqual(pm1["escapes_exons_common"], (
                 "0", "no functional domain or PM1 region changed"))
             self.assertEqual(pm1["transcript_without_gate"][0], ".")
+            # without --known-changes PS1 and PM5 are not assessed
+            self.assertEqual({(r[col["ps1"]], r[col["pm5"]])
+                              for r in rows[1:]}, {(".", ".")})
 
     def test_missing_column_stops(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -413,5 +595,7 @@ class CriteriaTests(unittest.TestCase):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--write-fixture":
         write_fixture(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "--write-known-fixture":
+        write_known_fixture(sys.argv[2])
     else:
         unittest.main()

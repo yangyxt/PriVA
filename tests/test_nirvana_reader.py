@@ -410,7 +410,7 @@ EVIDENCE_HEADER = [
     "variant_id", "chrom", "pos", "end", "variant_type",
     "annotated_as", "cytogenetic_band", "in_low_complexity_region",
     "dbsnp_ids", "regulatory_regions", "regulatory_region_types",
-    "regulatory_consequences"] + [
+    "regulatory_consequences", "promoter_ids"] + [
     "gnomad_%s_%s" % (kind, c) for kind in ("genome", "exome")
     for c in ("af", "an", "ac", "hom", "failed_filter", "coverage",
               "groups", "sexes")] + [
@@ -429,7 +429,7 @@ EVIDENCE = [
         "small_variant", "7p22.3", "yes", "rs11,rs22", "3",
         "enhancer:2,promoter:1",
         "regulatory_region_ablation:1,regulatory_region_variant:3",
-        "0.001", "152000", "152", "1", "yes", "30",
+        "ENSR1", "0.001", "152000", "152", "1", "yes", "30",
         "afr=0.002/41000/82/1;remaining=0/2000/0/0",
         "male=0.001/74000/74/0",
         "0.0005", "1400000", "700", "0", "no", "40", ".", ".",
@@ -441,15 +441,15 @@ EVIDENCE = [
         "0", ".", "2", "1", "0", "0", "0", "0", "0", "0", "0"],
     # the structural-variant route: how many listed entries are kept
     KEYS["DUP_1"] + ["structural_variant", "7p22.3", "no", ".", "0",
-                     ".", "."] + NOTHING + [
+                     ".", ".", "."] + NOTHING + [
         "1", "GENED>GENEX|germline=Healthy,Made-up Body Map|"
         "somatic=Made-up DB|readthrough|first_is_oncogene",
         "1", ".", "1", "1", "1", "1", "1", "2", "0"],
     KEYS["BND_1"] + ["structural_variant", ".", "no", ".", "0", ".",
-                     "."] + NOTHING + [
+                     ".", "."] + NOTHING + [
         "0", ".", "0", ".", "0", "0", "0", "0", "0", "0", "0"],
     KEYS["INS_1"] + ["small_variant", ".", "no", ".", "0", ".",
-                     "."] + NOTHING + [
+                     ".", "."] + NOTHING + [
         "0", ".", "0", ".", "0", "0", "0", "0", "0", "0", "0"],
 ]
 LINK_HEADER = ["variant_id", "chrom", "pos", "end", "variant_type",
@@ -658,13 +658,14 @@ class NirvanaReaderTests(unittest.TestCase):
                 "left_out:variants.transcripts.codons": "1",
                 "left_out:samples.genotypeQuality": "2",
                 "left_out:variants.oneKg.ancestralAllele": "1",
-                "left_out:variants.regulatoryRegions.id": "3",
                 "left_out:genes.madeUpKey": "1",
                 "left_out_of_entries:clinvar.rcvs": "3",
                 "left_out_of_entries:clinvar.refAllele": "2",
                 "left_out_of_entries:clingen.phenotypeIds": "1"}.items():
             self.assertEqual(c.get(name), n, name)
         self.assertNotIn("evidence_same_id_other_values:gnomad_sv", c)
+        # the IDs of regulatory regions are read since nmd_projector 0.9.0
+        self.assertNotIn("left_out:variants.regulatoryRegions.id", c)
 
     def test_every_listed_link_on_request(self):
         stem = os.path.join(self.dir, "Every_Link")

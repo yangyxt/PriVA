@@ -25,7 +25,9 @@ NMD_HEADER = [
     "decay_rule", "note",
     # nmd_projector 0.5.0: the start codon search and the stop codon
     "start_search", "rescue_start_aa", "scan_first_atg",
-    "atgs_before_rescue", "rescue_kozak", "stop_codon"]
+    "atgs_before_rescue", "rescue_kozak", "stop_codon",
+    # nmd_projector 0.10.0: the protein change as VEP writes it
+    "hgvsp", "hgvsp_consequence", "hgvsp_position"]
 T1, T2 = "ENST00000000011.1", "ENST00000000041.3"
 NMD = [
     ["1", "DEL_1", "chr7", "1000", "1009", "written_out", "deletion",
@@ -33,17 +35,18 @@ NMD = [
      "3", "ref_exon_2(message_exon_2_of_3)",
      "kept", "403", "60", "50/403", "0.878", "frameshift", "new",
      "expected", "stop_over_50_bases_before_last_junction", ".",
-     ".", ".", ".", ".", ".", "new"],
+     ".", ".", ".", ".", ".", "new",
+     "p.Lys50AsnfsTer11", "frameshift_variant", "50/403"],
     ["2", "DUP_1", "chr7", "5000", "9000", "symbolic",
      "tandem_duplication", "imprecise", "no", T2, "GENED", "-", ".",
      ".", ".", ".", "5", ".", ".", "200", ".", ".", ".", ".", ".",
      "not_applicable", ".", "whole transcript duplicated"]
-    + ["."] * 6,
+    + ["."] * 9,
     # A transcript beside an imprecise record: Nirvana has no row.
     ["2", "DUP_1", "chr7", "5000", "9000", "symbolic",
      "tandem_duplication", "imprecise", "yes", T1, "GENEA", "+", ".",
      ".", ".", ".", "3", ".", ".", "403", ".", ".", ".", ".", ".",
-     "not_assessed", ".", "window reaches an exon"] + ["."] * 6,
+     "not_assessed", ".", "window reaches an exon"] + ["."] * 9,
 ]
 NIRVANA_HEADER = [
     "variant_id", "chrom", "pos", "end", "variant_type",
@@ -109,7 +112,8 @@ OUT_HEADER = (
        "alt_protein_length", "protein_position",
        "protein_truncated_fraction", "exons_affected",
        "exons_affected_count", "exons_skipped_splice_site",
-       "ref_exon_count", "stop_exon"]
+       "ref_exon_count", "stop_exon",
+       "hgvsp", "hgvsp_consequence", "hgvsp_position"]
     + DOMAIN_HEADER[3:] + EXPRESSION_HEADER[3:] + ["note"])
 OUT = [
     NMD[0][:12] + ["yes", "frameshift_variant", "high", "2/3", ".",
@@ -118,17 +122,18 @@ OUT = [
        "stop_over_50_bases_before_last_junction", "frameshift", "new",
        "new", "kept", ".", ".", ".", ".", ".",
        "403", "60", "50/403", "0.878", "2/3", "1", ".", "3",
-       "ref_exon_2(message_exon_2_of_3)"]
+       "ref_exon_2(message_exon_2_of_3)",
+       "p.Lys50AsnfsTer11", "frameshift_variant", "50/403"]
     + DOMAIN[0][3:] + EXPRESSION[0][3:] + ["."],
     NMD[1][:12] + ["yes", "transcript_amplification", "modifier", ".",
                    ".", ".", "yes", "yes", "0", "."]
     + [".", "not_applicable", ".", ".", "."] + ["."] * 7
-    + ["200", ".", ".", ".", ".", ".", ".", "5", "."]
+    + ["200", ".", ".", ".", ".", ".", ".", "5", "."] + ["."] * 3
     + DOMAIN[1][3:] + EXPRESSION[1][3:]
     + ["whole transcript duplicated"],
     NMD[2][:12] + ["no"] + ["."] * 9
     + [".", "not_assessed", ".", ".", "."] + ["."] * 7
-    + ["403", ".", ".", ".", ".", ".", ".", "3", "."]
+    + ["403", ".", ".", ".", ".", ".", ".", "3", "."] + ["."] * 3
     + DOMAIN[2][3:] + EXPRESSION[2][3:] + ["window reaches an exon"],
 ]
 
@@ -190,6 +195,26 @@ class JoinTests(unittest.TestCase):
                 c["nirvana_rows_without_an_nmd_projector_row"], "1")
             self.assertEqual(
                 c["decay_and_functional_domain_hit:expected,yes"], "1")
+            self.assertEqual(c["protein_change_columns:present"], "1")
+
+    def test_table_without_the_protein_change_columns(self):
+        # an nmd_projector table before 0.10.0: the three columns are '.'
+        with tempfile.TemporaryDirectory() as tmp:
+            fix = os.path.join(tmp, "fixture")
+            write_fixture(fix)
+            keep = len(NMD_HEADER) - 3
+            with open(os.path.join(fix, "Join_Test.tsv"), "w") as out:
+                out.write(text(NMD_HEADER[:keep], [r[:keep] for r in NMD]))
+            out = os.path.join(tmp, "out.tsv")
+            result = run(fix, out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(out) as handle:
+                got = [l.rstrip("\n").split("\t") for l in handle]
+            at = got[0].index("hgvsp")
+            self.assertEqual(got[1][at:at + 3], [".", ".", "."])
+            with open(out + ".counts") as handle:
+                c = dict(l.rstrip("\n").split("\t") for l in handle)
+            self.assertEqual(c["protein_change_columns:absent"], "1")
 
     def test_rows_out_of_step_stop_the_join(self):
         with tempfile.TemporaryDirectory() as tmp:

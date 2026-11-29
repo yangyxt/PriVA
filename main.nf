@@ -22,10 +22,12 @@ include { EXPRESSION_LOOKUP } from './modules/expression_lookup'
 include { JOIN_CONCEPTS } from './modules/join_concepts'
 include { EXPORT_PRIVA_CLINVAR_CACHES } from './modules/acmg_criteria'
 include { BUILD_GENE_GATE } from './modules/acmg_criteria'
+include { BUILD_GOF_LIST } from './modules/acmg_criteria'
 include { ACMG_CRITERIA } from './modules/acmg_criteria'
 include { BUILD_EFFECT_CACHE } from './modules/history_matcher'
 include { BUILD_LARGE_CLINVAR_VCF } from './modules/history_matcher'
 include { BUILD_PROJECTED_EFFECT_CACHE } from './modules/history_matcher'
+include { BUILD_PROTEIN_CHANGE_CACHE } from './modules/history_matcher'
 include { MATCH_EFFECT } from './modules/history_matcher'
 include { BUILD_ALLELE_CACHE } from './modules/history_matcher'
 include { MATCH_ALLELE } from './modules/history_matcher'
@@ -93,6 +95,22 @@ def pm1Regions() {
         }
     }
     return []
+}
+
+// For PS1 and PM5 (29 November 2026): the confident pathogenic ClinVar
+// protein changes (--known_changes: PriVA's PM5 index and the large ClinVar
+// records' file of build_protein_change_cache) and PriVA's gain-of-function
+// list (--gof_hgvsp, of build_gof_list). Without --known_changes PS1 and PM5
+// are not assessed ('.').
+def knownChanges() {
+    if( !params.known_changes ) {
+        return []
+    }
+    params.known_changes.toString().tokenize(',')
+        .collect { p -> files(p.trim(), checkIfExists: true) }.flatten()
+}
+def gofList() {
+    params.gof_hgvsp ? file(params.gof_hgvsp, checkIfExists: true) : []
 }
 
 // The evidence files of a STIX index: STIX opens them at query time by
@@ -192,7 +210,24 @@ workflow {
             file(need('exon_af'), checkIfExists: true),
             file(need('repeats'), checkIfExists: true),
             params.annotsv_table
-                ? file(params.annotsv_table, checkIfExists: true) : [])
+                ? file(params.annotsv_table, checkIfExists: true) : [],
+            knownChanges(), gofList())
+    }
+    else if( params.action == 'build_gof_list' ) {
+        BUILD_GOF_LIST(
+            file(need('clinvar_pm5_index'), checkIfExists: true),
+            params.history_transcripts
+                ? file(params.history_transcripts, checkIfExists: true) : [],
+            file(need('gof_mechanism_json'), checkIfExists: true),
+            file(need('hgnc_table'), checkIfExists: true))
+    }
+    else if( params.action == 'build_protein_change_cache' ) {
+        BUILD_PROTEIN_CHANGE_CACHE(
+            files(need('projected_tables'), checkIfExists: true),
+            file(need('clinvar_summary'), checkIfExists: true),
+            params.history_transcripts
+                ? file(params.history_transcripts, checkIfExists: true) : [],
+            need('history_release'))
     }
     else if( params.action == 'build_effect_cache' ) {
         keep = params.history_transcripts
@@ -435,7 +470,9 @@ workflow {
             // the splice sites of every isoform (--splice_site_map) and
             // SpliceVault's table (--splicevault_table) go to nmd_projector,
             // each only when given (the separate splice-site task was moved
-            // into nmd_projector 0.8.0 on 28 November 2026)
+            // into nmd_projector 0.8.0 on 28 November 2026), and the promoter
+            // features (--promoter_bed, nmd_projector 0.9.0) for transcripts
+            // lying wholly inside an inversion
             nmd = NMD_PROJECTOR(vcfs.join(freq.ids), fasta,
                 file("${fasta}.fai", checkIfExists: true), gtf,
                 need('nmd_env'), params.nmd_repo,
@@ -446,7 +483,9 @@ workflow {
                 params.splicevault_table
                     ? file(params.splicevault_table, checkIfExists: true) : [],
                 params.splicevault_table
-                    ? file("${params.splicevault_table}.tbi", checkIfExists: true) : [])
+                    ? file("${params.splicevault_table}.tbi", checkIfExists: true) : [],
+                params.promoter_bed
+                    ? file(params.promoter_bed, checkIfExists: true) : [])
             tissues = (params.pext_tissues || params.cache_bundle)
                 ? files(cache('pext_tissues', 'pext/tissues/*.bw')) : []
             ann = PRIVA_CACHE_ANNOTATION(
@@ -468,7 +507,7 @@ workflow {
                     checkIfExists: true),
                 file(cache('repeats', 'ucsc.hg38.fasta.repeat.bed.gz'),
                     checkIfExists: true),
-                pm1Regions())
+                pm1Regions(), knownChanges(), gofList())
             criteria = ann.criteria.map { _s, f -> f }.collect()
             counts = counts.mix(nmd.counts, ann.counts.flatten())
             classed = true
@@ -647,8 +686,9 @@ workflow {
             "nirvana_reader, build_domain_spans, export_intolerant_list, " +
             "judge_domain_function, domain_lookup, expression_lookup, " +
             "join_concepts, export_clinvar_caches, build_gene_gate, " +
-            "acmg_criteria, build_effect_cache, build_large_clinvar_vcf, " +
-            "build_projected_effect_cache, match_effect, " +
+            "acmg_criteria, build_gof_list, build_effect_cache, " +
+            "build_large_clinvar_vcf, build_projected_effect_cache, " +
+            "build_protein_change_cache, match_effect, " +
             "build_allele_cache, match_allele, build_gnomad_sv_files, " +
             "annotsv, sv_workflow, cnv_workflow, tr_workflow, keep_rows, " +
             "sv_class, stix_index or stix_check."

@@ -13,6 +13,10 @@
 // 2026) it also writes the sites each record changes and those nearby, the
 // isoforms that use each lost site and the sites other isoforms use near it
 // as outcomes; with --splicevault_table the outcomes RNA data have seen.
+// With --promoter_bed (0.9.0, the promoter features of Ensembl's regulatory
+// build) a transcript lying wholly inside an inversion is intact only when
+// its promoter is inverted with it; --promoter_window bases before the
+// transcription start stand in where no feature covers the start.
 process NMD_PROJECTOR {
     tag "${stem}"
     publishDir params.outdir, mode: 'copy'
@@ -31,6 +35,7 @@ process NMD_PROJECTOR {
     path site_map_index
     path splicevault
     path splicevault_index
+    path promoters
 
     output:
     tuple val(stem), path("${stem}_NMD_Projector.tsv"), emit: table
@@ -43,14 +48,23 @@ process NMD_PROJECTOR {
     def bin = params.nmd_binary ?: "${nmd_repo}/target/release/nmd_projector"
     def map = site_map ? "-m '${site_map}' -w ${params.splice_site_window}" : ''
     def sv = splicevault ? "-s '${splicevault}'" : ''
+    def prom = promoters ? "-r '${promoters}' -u ${params.promoter_window}" : ''
     def need = site_map ? 'splice_site_isoforms' : 'start_search'
     def version = site_map ? '0.8.0' : '0.5.0'
     """
     export PATH="${nmd_env}/bin:\$PATH"
+    # the promoter check of whole-transcript inversions needs 0.9.0
+    if [ -n "${prom}" ]; then
+        case "\$("${bin}" --version)" in
+            "nmd_projector 0."[0-8].*)
+                echo "nmd_projector 0.9.0 or later is needed for --promoter_bed: \$("${bin}" --version)" >&2
+                exit 1 ;;
+        esac
+    fi
     # the kept records only, without genotypes
     bcftools view -G -i 'ID=@${ids}' -Oz -o kept.vcf.gz "${vcf}"
     bash "${nmd_repo}/nmd_projector.sh" -v kept.vcf.gz -f "${fasta}" \\
-        -a "${annotation}" -g ${params.nmd_transcript_set} ${map} ${sv} \\
+        -a "${annotation}" -g ${params.nmd_transcript_set} ${map} ${sv} ${prom} \\
         -t ${task.cpus} -b "${bin}" -o run
     # the columns read downstream (and, with the site map, its own column)
     if ! head -1 run/nmd_projector.tsv | tr '\\t' '\\n' | grep -qx ${need}; then
@@ -74,6 +88,16 @@ process NMD_PROJECTOR {
             awk -F'\\t' 'NR > 1 { n++; if (\$7 > 0) a++; if (\$10 > 0) b++ }
                 END { printf "splice_site_records\\t%d\\nrecords_changing_a_splice_site\\t%d\\nrecords_with_nearby_splice_sites\\t%d\\n", n, a, b }' \\
                 "${stem}_NMD_Projector_Splice_Sites.tsv"
+        fi
+        # whole-transcript inversions by what they do to the promoter (0.9.0)
+        if [ -n "${prom}" ]; then
+            awk -F'\\t' 'NR == 1 { for (i = 1; i <= NF; i++) if (\$i == "note") c = i; next }
+                c { if (index(\$c, "whole transcript inverted with its promoter")) a++
+                    else if (index(\$c, "whole transcript inverted, but its promoter is cut")) b++
+                    else if (index(\$c, "promoter left behind")) l++
+                    else if (index(\$c, "whole transcript inverted, but its 5") && index(\$c, "breakpoint is imprecise")) m++ }
+                END { printf "whole_inversion_promoter_carried\\t%d\\nwhole_inversion_promoter_cut\\t%d\\nwhole_inversion_promoter_left_behind\\t%d\\nwhole_inversion_promoter_imprecise\\t%d\\n", a, b, l, m }' \\
+                "${stem}_NMD_Projector.tsv"
         fi
     } > "${stem}_NMD_Projector_Counts.tsv"
     """
@@ -104,6 +128,8 @@ process PRIVA_CACHE_ANNOTATION {
     path exon_af
     path repeats
     path pm1_regions
+    path known_changes, stageAs: 'known/*'
+    path gof_hgvsp
 
     output:
     tuple val(stem), path("${stem}_Domain_Lookup.tsv"), emit: domains
@@ -114,7 +140,15 @@ process PRIVA_CACHE_ANNOTATION {
 
     script:
     def pm1 = pm1_regions ? "--pm1-regions \"${pm1_regions}\"" : ''
+    def gof = gof_hgvsp ? "--gof-hgvsp \"${gof_hgvsp}\"" : ''
     """
+    # PS1 and PM5: each known-change file as its name (without .tsv.gz)=path
+    known_args=()
+    for f in known/*; do
+        if [ -e "\$f" ]; then
+            n=\$(basename "\$f"); known_args+=(--known-changes "\${n%%.tsv*}=\$f")
+        fi
+    done
     tissue_args=()
     for f in tissues/*.bw; do
         if [ -e "\$f" ]; then
@@ -148,7 +182,8 @@ process PRIVA_CACHE_ANNOTATION {
         --counts "${stem}_Concepts_Counts.tsv"
     privasv acmg-criteria --concepts "${stem}_Concepts.tsv" \\
         --gene-gate "${gene_gate}" --exon-af "${exon_af}" \\
-        --repeats "${repeats}" ${pm1} \\
+        --repeats "${repeats}" ${pm1} ${gof} \\
+        \${known_args[@]+"\${known_args[@]}"} \\
         --out "${stem}_ACMG_Criteria.tsv" \\
         --counts "${stem}_ACMG_Criteria_Counts.tsv"
     """

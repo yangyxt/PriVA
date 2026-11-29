@@ -8,8 +8,10 @@
 //! no single label stands for a row.
 //!
 //!   level 0  message_state     changed | unchanged | no_protein |
-//!                              whole_transcript_deleted | not_assessed |
-//!                              not_recognised
+//!                              whole_transcript_deleted | no_message |
+//!                              not_assessed | not_recognised
+//!            (no_message: a whole transcript inverted without its
+//!            promoter, nmd_projector 0.9.0's "promoter left behind")
 //!   level 1  tree_decay        expected | escapes | no_new_stop |
 //!                              not_assessed | none
 //!   level 2  tree_frame        frameshift | in_frame | none
@@ -71,7 +73,8 @@
 //!
 //! Not assessed, never 'not met': rows nmd_projector could not assess, a
 //! lost start codon without a search result (a table of nmd_projector before
-//! 0.5.0), a whole transcript deleted, no stop codon left (PriVA has no
+//! 0.5.0), a whole transcript deleted, a whole transcript inverted without
+//! its promoter (no normal message), no stop codon left (PriVA has no
 //! rule), a new stop, a shorter in-frame protein or a lost start codon in a
 //! transcript missing from the gene gate table, and rows no branch holds.
 //!
@@ -105,7 +108,8 @@
 //! matched from them in the class step).
 use crate::gtf::{bare, exon_range};
 use crate::io::{create, open, put_str, Res};
-use crate::join::{Table, POPULATION_COLUMNS};
+use crate::join::{Table, NMD_PROTEIN_CHANGE, POPULATION_COLUMNS};
+use crate::known::{self, Known};
 use crate::text::{fields, filled, float, int, item, or_empty, write_items, yes_no, Tally, EMPTY};
 use clap::Args as ClapArgs;
 use std::collections::{HashMap, HashSet};
@@ -127,6 +131,16 @@ pub struct Args {
     /// PM1 regions of priva-pm1-regions: transcript_id, source, aa_start, aa_end
     #[arg(long)]
     pub pm1_regions: Option<String>,
+    /// For PS1 and PM5: confident pathogenic ClinVar protein changes in the 13
+    /// columns of PriVA's PM5 index, each as label=path or a path: PriVA's
+    /// index of its VEP-annotated ClinVar, and the large ClinVar records
+    /// (history_matcher protein-change-cache)
+    #[arg(long, num_args = 1..)]
+    pub known_changes: Vec<String>,
+    /// HGVSp texts (as the index writes them, one per line) of the confident
+    /// pathogenic missense entries PriVA's curated matcher calls gain of function
+    #[arg(long)]
+    pub gof_hgvsp: Option<String>,
     #[arg(long)]
     pub out: String,
     #[arg(long)]
@@ -137,12 +151,12 @@ pub struct Args {
 const EXON_PATHO_AF_THRESHOLD: f64 = 0.01;
 const TEN_PERCENT: f64 = 0.1;
 const LARGE_BASES: i64 = 50;
-const OUT_COLUMNS: [&str; 33] = ["record", "variant_id", "transcript_id", "gene_name", "message_state",
+const OUT_COLUMNS: [&str; 38] = ["record", "variant_id", "transcript_id", "gene_name", "message_state",
     "tree_decay", "tree_frame", "tree_length", "exons_affected", "protein_position", "functional_domain_hit",
     "priva_truncate_fraction", "start_codon_state", "rescue_start_aa", "scan_first_atg", "stop_codon_state",
     "nirvana_start_lost", "nirvana_stop_lost", "lof_mechanism", "gate_sources", "exon_rare_downstream",
     "exon_rare_affected", "large_change", "in_repeat_region", "pm1_region_hit", "pvs1", "pvs1_label", "pvs1_reason",
-    "pm4", "bp3", "criteria_basis", "pm1", "pm1_reason"];
+    "pm4", "bp3", "criteria_basis", "pm1", "pm1_reason", "hgvsp", "ps1", "ps1_reason", "pm5", "pm5_reason"];
 const ANNOTSV_COLUMNS: [&str; 4] =
     ["annotsv_acmg_class", "annotsv_ranking_score", "annotsv_ranking_criteria", "annotsv_2a_basis"];
 /// The concept columns read; start_search, rescue_start_aa, scan_first_atg and stop_codon are
@@ -155,6 +169,13 @@ const NO_CHANGE_NOTES: [&str; 6] = ["no exon or canonical splice-site change", "
     "inversion inside an intron", "duplication with one end outside the transcript", "whole transcript duplicated",
     "whole transcript inverted"];
 const WHOLE_DELETION_NOTES: [&str; 2] = ["whole transcript deleted", "whole transcript replaced"];
+/// nmd_projector 0.9.0: a whole transcript inverted with fewer bases before its
+/// transcription start than the core promoter takes up; no normal message.
+const NO_MESSAGE_NOTES: [&str; 1] = ["promoter left behind"];
+/// nmd_projector 0.9.0: an incomplete insertion (a run of N for the middle DRAGEN
+/// could not assemble) read the most benign way, as a lower bound (user, 28 November
+/// 2026). Its criteria are a floor: they may raise PVS1, PM4 or PM1 and never give BP3.
+const MOST_BENIGN_NOTE: &str = "most benign reading";
 
 fn label(pvs1: i64) -> &'static str {
     match pvs1 { 4 => "PVS1", 3 => "PVS1_Strong", 2 => "PVS1_Moderate", 1 => "PVS1_Supporting", _ => "not_met" }
@@ -388,6 +409,8 @@ fn message_state(decay: &str, frame: &str, start: &str, note: &str) -> &'static 
         "unchanged"
     } else if WHOLE_DELETION_NOTES.iter().any(|n| note.starts_with(n)) {
         "whole_transcript_deleted"
+    } else if NO_MESSAGE_NOTES.iter().any(|n| note.starts_with(n)) {
+        "no_message"
     } else if NO_CHANGE_NOTES.iter().any(|n| note.starts_with(n)) {
         "unchanged"
     } else {
@@ -433,6 +456,8 @@ struct Judgements {
     in_repeat: Vec<bool>,
     /// sources of the PM1 regions the changed stretch touches; None without a changed stretch
     pm1_regions: Vec<Option<Vec<String>>>,
+    /// nmd_projector read the row the most benign way (an incomplete insertion)
+    most_benign: Vec<bool>,
 }
 
 /// The looked-up tables of pass 1.
@@ -461,6 +486,7 @@ impl Judgements {
         self.identity.push(["record", "variant_id", "transcript_id", "gene_name"].map(|c| r.get(c).to_string()));
         self.variant_class.push(r.get("variant_class").to_string());
         self.message_state.push(message_state(decay, frame_text, start, r.get("note")));
+        self.most_benign.push(r.get("note").contains(MOST_BENIGN_NOTE));
         self.tree_decay.push(decay_level);
         self.tree_frame.push(frame);
         self.tree_length.push(tree_length(frame, r.get("ref_protein_length"), r.get("alt_protein_length")));
@@ -620,6 +646,7 @@ fn criteria(j: &Judgements, regions_given: bool) -> Res<Criteria> {
         "nmd_projector did not assess the row")?;
     p.put(&start_unsearched, None, "start codon lost: no start codon search in the nmd_projector table (needs 0.5.0)")?;
     p.put(&is(&j.message_state, "whole_transcript_deleted"), None, "whole transcript deleted: PriVA has no rule")?;
+    p.put(&is(&j.message_state, "no_message"), None, "no normal message (promoter left behind): PriVA has no rule")?;
     p.put(&is(&j.message_state, "not_recognised"), None, "situation not recognised")?;
     p.put(&no_stop, None, "no stop codon left: PriVA has no rule")?;
     let needs_gate = new_stop.or(&shorter).or(&start_atg).or(&start_none);
@@ -680,11 +707,21 @@ fn criteria(j: &Judgements, regions_given: bool) -> Res<Criteria> {
     let strength = |met: &Mask, value: i64| -> Vec<Option<i64>> {
         (0..n).map(|i| assessed.0[i].then(|| if met.0[i] { value } else { 0 })).collect()
     };
-    let basis = (0..n).map(|i| match (assessed.0[i], lower.0[i]) {
+    // an incomplete insertion read the most benign way is a floor as well
+    let benign = Mask(j.most_benign.clone());
+    for (reason, _) in p.reason.iter_mut().zip(&benign.0).filter(|(_, b)| **b) {
+        reason.push_str("; incomplete insertion read the most benign way (a lower bound)");
+    }
+    let basis = (0..n).map(|i| match (assessed.0[i], lower.0[i] || benign.0[i]) {
         (false, _) => "not_assessed",
         (true, true) => "lower_bound",
         (true, false) => "complete",
     }).collect();
+    // a floor never gives a benign criterion: BP3 is not assessed on such rows
+    let mut bp3 = strength(&bp3_met, 1);
+    for (value, _) in bp3.iter_mut().zip(&benign.0).filter(|(_, b)| **b) {
+        *value = None;
+    }
 
     // PM1
     let eligible_type = Mask::of(&j.variant_class, |c| PM1_VARIANT_CLASSES.contains(&c.as_str()));
@@ -706,7 +743,7 @@ fn criteria(j: &Judgements, regions_given: bool) -> Res<Criteria> {
         pm1.push(value);
         pm1_reason.push(reason);
     }
-    Ok(Criteria { pm4: strength(&pm4_met, 2), bp3: strength(&bp3_met, 1), pvs1: p.value, reason: p.reason, basis, pm1,
+    Ok(Criteria { pm4: strength(&pm4_met, 2), bp3, pvs1: p.value, reason: p.reason, basis, pm1,
         pm1_reason })
 }
 
@@ -767,12 +804,17 @@ pub fn run(a: Args) -> Res<()> {
     let look = Lookups { gate, exon_af: ExonAf::load(&a.exon_af, &wanted)?, repeats: Regions::load(&a.repeats, &chroms)?,
         pm1_regions: match &a.pm1_regions { Some(p) => Pm1Regions::load(p, &wanted)?, None => Pm1Regions::default() } };
 
-    // pass 1: the judgement columns of every row
+    // pass 1: the judgement columns of every row, and the protein change
+    // nmd_projector 0.10.0 writes (hgvsp, hgvsp_consequence, hgvsp_position)
     let mut j = Judgements::default();
     let mut concepts = Table::open(&a.concepts, &NEEDED)?;
+    let pc: Vec<Option<usize>> = NMD_PROTEIN_CHANGE.iter().map(|n| concepts.at(n)).collect();
+    let mut protein_change: Vec<[String; 3]> = Vec::new();
     while let Some(f) = concepts.next()? {
         j.push(&Row { f: &f, at: &at }, &look);
+        protein_change.push([0, 1, 2].map(|k| pc[k].map_or(String::new(), |i| filled(&f[i]).to_string())));
     }
+    let known = if a.known_changes.is_empty() { None } else { Some(Known::read(&a.known_changes, a.gof_hgvsp.as_deref(), &wanted)?) };
     // pass 2: the criteria, column by column
     let c = criteria(&j, a.pm1_regions.is_some())?;
 
@@ -792,13 +834,20 @@ pub fn run(a: Args) -> Res<()> {
             Some(sources) => sources.join(","),
         };
         let id = &j.identity[i];
+        // PS1 and PM5 (PriVA's rules, known.rs); '.' without the known changes
+        let [hgvsp, consequence, position] = &protein_change[i];
+        let judged = known.as_ref().map(|k| known::judge(k, &id[2], consequence, position, hgvsp, c.pvs1[i]));
+        let (ps1, pm5) = judged.as_ref().map_or((EMPTY.to_string(), EMPTY.to_string()),
+            |x| (x.ps1.to_string(), x.pm5.to_string()));
         let mut row: Vec<&str> = vec![or_empty(&id[0]), or_empty(&id[1]), or_empty(&id[2]), or_empty(&id[3]),
             j.message_state[i], j.tree_decay[i], j.tree_frame[i], j.tree_length[i], or_empty(&j.exons_affected[i]),
             or_empty(&j.protein_position[i]), or_empty(&j.domain_hit[i]), &fraction, j.start_state[i],
             or_empty(&j.rescue_start_aa[i]), or_empty(&j.scan_first_atg[i]), j.stop_state[i], j.nirvana_start_lost[i],
             j.nirvana_stop_lost[i], answer(j.gate[i]), or_empty(&j.gate_sources[i]), answer(j.rare_downstream[i]),
             answer(j.rare_affected[i]), yes_no(j.large[i]), yes_no(j.in_repeat[i]), &regions, &pvs1, name,
-            or_empty(&c.reason[i]), &pm4, &bp3, c.basis[i], &pm1, &c.pm1_reason[i]];
+            or_empty(&c.reason[i]), &pm4, &bp3, c.basis[i], &pm1, &c.pm1_reason[i], or_empty(hgvsp), &ps1,
+            judged.as_ref().map_or(EMPTY, |x| or_empty(&x.ps1_reason)), &pm5,
+            judged.as_ref().map_or(EMPTY, |x| or_empty(&x.pm5_reason))];
         if a.annotsv.is_some() {
             let values = annotsv.get(or_empty(&id[1]));
             counts.add(if values.is_some() { "annotsv_scored_rows" } else { "annotsv_rows_without_score" }, 1);
@@ -820,8 +869,27 @@ pub fn run(a: Args) -> Res<()> {
         }
         counts.add(format!("pvs1:{}", name), 1);
         counts.add(format!("criteria_basis:{}", c.basis[i]), 1);
+        if j.most_benign[i] {
+            counts.add("most_benign_reading", 1);
+        }
         if c.pm4[i] == Some(2) {
             counts.add("pm4_met", 1);
+        }
+        if !hgvsp.is_empty() {
+            counts.add("rows_with_hgvsp", 1);
+        }
+        if let Some(x) = &judged {
+            if x.ps1 > 0 {
+                counts.add("ps1_met", 1);
+            }
+            if x.pm5 > 0 {
+                counts.add("pm5_met", 1);
+                counts.add(format!("pm5_rule:{}", x.pm5_reason.split(':').next().unwrap_or("")), 1);
+            }
+            if x.other_version > 0 {
+                counts.add("rows_with_entries_of_another_transcript_version", 1);
+                counts.add("entries_of_another_transcript_version", x.other_version as u64);
+            }
         }
         if c.bp3[i] == Some(1) {
             counts.add("bp3_met", 1);
@@ -837,6 +905,10 @@ pub fn run(a: Args) -> Res<()> {
     items.push(item("transcripts_in_gate_table", look.gate.len()));
     items.push(item("pm1_region_table_given", yes_no(a.pm1_regions.is_some())));
     items.push(item("transcripts_with_a_pm1_region", look.pm1_regions.0.len()));
+    items.push(item("known_change_files", known.as_ref().map_or(0, |k| k.files)));
+    items.push(item("known_change_entries_of_the_table_transcripts", known.as_ref().map_or(0, |k| k.entries_read as usize)));
+    items.push(item("known_change_transcripts", known.as_ref().map_or(0, |k| k.transcripts())));
+    items.push(item("gain_of_function_hgvsp_listed", known.as_ref().map_or(0, |k| k.gain_of_function_entries())));
     write_items(&a.counts, &items)
 }
 
@@ -907,6 +979,16 @@ mod tests {
         assert_eq!(message_state("not_applicable", "", "lost_no_atg", ""), "no_protein");
         assert_eq!(message_state("not_applicable", "", "kept", "whole transcript deleted"), "whole_transcript_deleted");
         assert_eq!(message_state("not_applicable", "", "kept", "inversion inside an intron: no exon change"), "unchanged");
+        // nmd_projector 0.9.0: a whole-transcript inversion with its promoter
+        // stays unchanged; without it, no normal message
+        assert_eq!(message_state("not_applicable", "", "kept",
+            "whole transcript inverted with its promoter: the promoter feature over the transcription start \
+             lies wholly inside the inversion"), "unchanged");
+        assert_eq!(message_state("not_applicable", "", "kept",
+            "promoter left behind: the whole transcript is inverted, but only 12 bases before its transcription \
+             start are inverted with it"), "no_message");
+        assert_eq!(message_state("not_assessed", "", "kept",
+            "whole transcript inverted, but its promoter is cut"), "not_assessed");
         assert_eq!(message_state("not_applicable", "", "kept", "no exon of the transcript is left"), "not_recognised");
         // Nirvana's own terms
         assert_eq!(nirvana_term("yes", "splice_donor_variant&start_lost&intron_variant", "start_lost"), "yes");
@@ -943,12 +1025,13 @@ mod tests {
             j.large.push(true);
             j.in_repeat.push(false);
             j.pm1_regions.push(Some(Vec::new()));
+            j.most_benign.push(false);
             set(&mut j);
             macro_rules! append { ($($f:ident),*) => { $(all.$f.append(&mut j.$f);)* } }
             append!(identity, variant_class, message_state, tree_decay, tree_frame, tree_length, exons_affected,
                 protein_position, domain_hit, fraction, start_state, rescue_start_aa, scan_first_atg, stop_state,
                 nirvana_start_lost, nirvana_stop_lost, gate, gate_sources, rare_downstream, rare_affected, large,
-                in_repeat, pm1_regions);
+                in_repeat, pm1_regions, most_benign);
         }
         all
     }
@@ -1060,13 +1143,38 @@ mod tests {
             &|j| j.message_state[0] = "whole_transcript_deleted",
             &|j| j.message_state[0] = "not_assessed",
             &|j| j.message_state[0] = "not_recognised",
+            &|j| j.message_state[0] = "no_message",
         ]);
         let c = criteria(&j, true).unwrap();
-        assert_eq!(c.pvs1, [Some(0), None, None, None]);
+        assert_eq!(c.pvs1, [Some(0), None, None, None, None]);
         assert_eq!(c.reason, ["no protein change", "whole transcript deleted: PriVA has no rule",
-            "nmd_projector did not assess the row", "situation not recognised"]);
+            "nmd_projector did not assess the row", "situation not recognised",
+            "no normal message (promoter left behind): PriVA has no rule"]);
         assert_eq!(c.pm1_reason[0], "no protein change");
         assert_eq!(c.pm1[1], None);
+        assert_eq!(c.pm1[4], None);
+    }
+
+    #[test]
+    fn most_benign_reading_is_a_floor() {
+        let j = judgements(&[
+            // an in-frame length change in a repeat without a functional domain: BP3
+            &|j| { j.large[0] = false; j.in_repeat[0] = true },
+            // the same, read from an incomplete insertion the most benign way: no BP3
+            &|j| { j.large[0] = false; j.in_repeat[0] = true; j.most_benign[0] = true },
+            // a new stop codon that escapes decay, from such an insertion: PVS1 is still given
+            &|j| { new_stop(j, "escapes"); j.most_benign[0] = true },
+            &|j| new_stop(j, "escapes"),
+        ]);
+        let c = criteria(&j, true).unwrap();
+        assert_eq!(c.bp3[0], Some(1));
+        assert_eq!(c.bp3[1], None);
+        assert_eq!(c.pm4[1], c.pm4[0]);
+        assert_eq!(c.pvs1[2], c.pvs1[3]);
+        assert!(c.pvs1[2].is_some_and(|v| v > 0));
+        assert_eq!(&c.basis[..], ["complete", "lower_bound", "lower_bound", "complete"]);
+        assert!(c.reason[2].ends_with("incomplete insertion read the most benign way (a lower bound)"));
+        assert!(!c.reason[3].contains("most benign"));
     }
 
     #[test]

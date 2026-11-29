@@ -113,9 +113,10 @@ const GENE_KEYS: [&str; 9] = ["name", "ensemblGeneId", "hgncId", "ncbiGeneId", "
 const GENOME: [&str; 8] = ["af", "an", "ac", "hom", "failed_filter", "coverage", "groups", "sexes"];
 const TOPMED: [&str; 5] = ["af", "an", "ac", "hom", "failed_filter"];
 const ONE_KG: [&str; 4] = ["af", "an", "ac", "groups"];
-const EVIDENCE_COLUMNS: [&str; 51] = ["variant_id", "chrom", "pos", "end", "variant_type", "annotated_as",
+const EVIDENCE_COLUMNS: [&str; 52] = ["variant_id", "chrom", "pos", "end", "variant_type", "annotated_as",
     "cytogenetic_band", "in_low_complexity_region", "dbsnp_ids", "regulatory_regions", "regulatory_region_types",
-    "regulatory_consequences", "gnomad_genome_af", "gnomad_genome_an", "gnomad_genome_ac", "gnomad_genome_hom",
+    "regulatory_consequences", "promoter_ids", "gnomad_genome_af", "gnomad_genome_an", "gnomad_genome_ac",
+    "gnomad_genome_hom",
     "gnomad_genome_failed_filter", "gnomad_genome_coverage", "gnomad_genome_groups", "gnomad_genome_sexes",
     "gnomad_exome_af", "gnomad_exome_an", "gnomad_exome_ac", "gnomad_exome_hom", "gnomad_exome_failed_filter",
     "gnomad_exome_coverage", "gnomad_exome_groups", "gnomad_exome_sexes", "topmed_af", "topmed_an", "topmed_ac",
@@ -214,6 +215,10 @@ struct Variant<'a> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct Regulatory<'a> {
+    /// Ensembl's regulatory region ID; kept for promoters (nmd_projector 0.9.0
+    /// reads the same release's promoter features by position).
+    #[serde(borrow)]
+    id: Str<'a>,
     #[serde(borrow, rename = "type")]
     kind: Str<'a>,
     #[serde(borrow)]
@@ -607,7 +612,15 @@ pub fn run(a: Args) -> Res<()> {
                 _ => EMPTY.into(),
             },
             regions.len().to_string(), evidence::tallied(regions.iter().filter_map(|r| r.kind.as_deref())),
-            evidence::tallied(regions.iter().flat_map(|r| r.consequence.as_deref().unwrap_or(&[])).map(|c| c.as_ref()))];
+            evidence::tallied(regions.iter().flat_map(|r| r.consequence.as_deref().unwrap_or(&[])).map(|c| c.as_ref())),
+            {
+                let ids: Vec<&str> = regions
+                    .iter()
+                    .filter(|r| r.kind.as_deref() == Some("promoter"))
+                    .filter_map(|r| r.id.as_deref())
+                    .collect();
+                if ids.is_empty() { EMPTY.to_string() } else { one_line(&ids.join(",")) }
+            }];
         for (name, column, block, columns) in [("gnomad", "gnomad_genome", &variant.gnomad, &GENOME[..]),
             ("gnomad-exome", "gnomad_exome", &variant.gnomad_exome, &GENOME[..]),
             ("topmed", "topmed", &variant.topmed, &TOPMED[..]), ("oneKg", "onekg", &variant.one_kg, &ONE_KG[..])]

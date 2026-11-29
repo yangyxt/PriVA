@@ -20,6 +20,7 @@ mod gt;
 mod gtf;
 mod io;
 mod join;
+mod known;
 mod lists;
 mod nirvana;
 mod ped;

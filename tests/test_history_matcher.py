@@ -86,6 +86,51 @@ SUMMARY = [
      "10110", "105", "10100", "na", "na"],
 ]
 
+# protein-change-cache (29 November 2026, PS1 and PM5): reviewed ClinVar
+# classifications, and nmd_projector 0.10.0 rows with the protein change
+# written as VEP writes it.
+REVIEWED_SUMMARY = [
+    ["11", "Deletion", "Pathogenic",
+     "criteria provided, multiple submitters, no conflicts", "GRCh38", "1",
+     "40001", "48000", "201", "40000", "na", "na"],
+    # likely pathogenic needs three stars: left out
+    ["12", "Deletion", "Likely pathogenic",
+     "criteria provided, multiple submitters, no conflicts", "GRCh38", "1",
+     "50001", "58000", "202", "50000", "na", "na"],
+    ["13", "copy number loss", "Pathogenic/Likely pathogenic",
+     "reviewed by expert panel", "GRCh38", "1", "60001", "68000", "203",
+     "-1", "na", "na"],
+    # one star: left out
+    ["14", "Deletion", "Pathogenic", "criteria provided, single submitter",
+     "GRCh38", "1", "70001", "78000", "204", "70000", "na", "na"],
+]
+PROTEIN_COLUMNS = ["record", "variant_id", "chrom", "pos", "end", "notation",
+                   "transcript_id", "gene_name", "decay", "hgvsp",
+                   "hgvsp_consequence", "hgvsp_position", "note"]
+PROTEIN_ROWS = [
+    ["1", "201", "chr1", "40000", "48000", "<DEL>", "ENST00000000001.1",
+     "GENEA", "not_applicable", "p.Gly165_Lys267del", "inframe_deletion",
+     "165-267/403", "."],
+    # a change with no certain HGVS form: left out
+    ["1", "201", "chr1", "40000", "48000", "<DEL>", "ENST00000000002.1",
+     "GENEB", "escapes", ".", "stop_gained", "30/200", "."],
+    # no protein change: not counted
+    ["1", "201", "chr1", "40000", "48000", "<DEL>", "ENST00000000003.1",
+     "GENEC", "not_applicable", ".", ".", ".", "."],
+    ["2", "202", "chr1", "50000", "58000", "<DEL>", "ENST00000000001.1",
+     "GENEA", "not_applicable", "p.Arg55_Leu70delinsSer",
+     "inframe_deletion", "55-70/403", "."],
+    ["3", "203", "chr1", "60000", "68000", "<DEL>", "ENST00000000001.1",
+     "GENEA", "escapes", "p.Tyr27CysfsTer44", "frameshift_variant",
+     "27/403", "."],
+    ["4", "204", "chr1", "70000", "78000", "<DEL>", "ENST00000000001.1",
+     "GENEA", "not_applicable", "p.Met1?", "start_lost", "1/403", "."],
+    # not in the summary table: left out
+    ["5", "205", "chr1", "80000", "88000", "<DEL>", "ENST00000000001.1",
+     "GENEA", "not_applicable", "p.Lys10del", "inframe_deletion",
+     "10/403", "."],
+]
+
 RECORD_COLUMNS = ["variant_id", "chrom", "pos", "end", "variant_type",
                   "sv_length", "ref_length", "alt_length", "ci_pos",
                   "mate_chrom", "mate_pos"]
@@ -186,6 +231,16 @@ def write_fixture(d):
         out.write("\t".join(NMD_COLUMNS) + "\n")
         for row in NMD_ROWS:
             out.write("\t".join(row) + "\n")
+    with gzip.open(os.path.join(d, "variant_summary_reviewed.txt.gz"),
+                   "wt") as out:
+        out.write("\t".join(SUMMARY_COLUMNS) + "\n")
+        for row in REVIEWED_SUMMARY:
+            out.write("\t".join(row) + "\n")
+    with open(os.path.join(d, "ClinVar_Large_NMD_Projector_0_10_0.tsv"),
+              "w") as out:
+        out.write("\t".join(PROTEIN_COLUMNS) + "\n")
+        for row in PROTEIN_ROWS:
+            out.write("\t".join(row) + "\n")
 
 
 def rows(path):
@@ -213,6 +268,25 @@ def check(outdir):
         # from the nmd_projector table of large ClinVar records
         ("DEL_A", "101", "decay_entry_inside_record"),
     }, got
+    # protein-change-cache: the confident pathogenic records in the
+    # columns of PriVA's PM5 index, with the VariationID
+    changes = rows(os.path.join(
+        outdir, "ClinVar_Large_Records_Protein_Changes_Test.tsv.gz"))
+    assert [(r["clinvar_id"], r["transcript"], r["hgvsp"], r["nmd"],
+             r["clnsig"], r["clnrevstat"], r["hgvsc"], r["alt"])
+            for r in changes] == [
+        ("201", "ENST00000000001", "p.Gly165_Lys267del", "", "Pathogenic",
+         "criteria_provided,_multiple_submitters,_no_conflicts",
+         "ENST00000000001.1:", "<DEL>"),
+        ("203", "ENST00000000001", "p.Tyr27CysfsTer44",
+         "NMD_escaping_variant", "Pathogenic/Likely_pathogenic",
+         "reviewed_by_expert_panel", "ENST00000000001.1:", "<DEL>")], changes
+    counted = dict(l.rstrip("\n").split("\t") for l in open(os.path.join(
+        outdir, "ClinVar_Large_Records_Protein_Changes_Test_Counts.tsv")))
+    assert (counted["rows_written"], counted["left_out_without_hgvsp"],
+            counted["left_out_not_confident_pathogenic"],
+            counted["left_out_not_in_the_summary_table"]) == \
+        ("2", "1", "2", "1"), counted
     projected = rows(os.path.join(
         outdir, "History_Projected_Effect_Cache_Test.tsv.gz"))
     assert [r["variation_id"] for r in projected] == ["101"], projected

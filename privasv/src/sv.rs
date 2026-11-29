@@ -38,6 +38,15 @@
 //!   BP2, PM3  PriVA's bp2_pm3_criteria_with on the phase against a
 //!         pathogenic variant of the same gene (--phase, the table of
 //!         sv-phase); without the table 0
+//! Since 29 November 2026 (user: "PS1 and PM5 also needs some
+//! evaluations", "Yes, build them"):
+//!   PS1, PM5  from the criteria table (acmg-criteria, known.rs: PriVA's
+//!         rules over the confident pathogenic ClinVar protein changes).
+//!         PS1 is cleared when the record is itself a ClinVar entry with a
+//!         pathogenic or likely pathogenic classification and two stars or
+//!         more (the clinvar-criteria match), as PriVA clears it for a
+//!         variant that is itself a confident pathogenic ClinVar variant;
+//!         a criteria table without the columns gives 0
 //! Inheritance comes from PriVA's condition cache, summed per gene.
 use crate::io::{create, field, put, put_str, read_ids, write_counts, Res, Tsv};
 use clap::Args as ClapArgs;
@@ -386,7 +395,15 @@ pub fn label(name: &str, v: u8) -> String {
     format!("{}_{}", name, suffix)
 }
 
-struct Crit { transcript: String, gene: String, pvs1: u8, pm4: u8, bp3: u8, pm1: u8, pvs1_label: String }
+struct Crit { transcript: String, gene: String, pvs1: u8, pm4: u8, bp3: u8, pm1: u8, pvs1_label: String, ps1: u8, pm5: u8 }
+
+/// PriVA clears PS1 for a variant that is itself a confident pathogenic
+/// ClinVar variant (CLNSIG holding 'pathogenic', two stars or more): here the
+/// record's own ClinVar entry as clinvar-criteria matched it.
+pub fn own_entry_clears_ps1(classification: &str, stars: &str) -> bool {
+    let c = classification.to_ascii_lowercase();
+    c.contains("pathogenic") && !c.contains("conflicting") && stars.parse::<u8>().map_or(false, |s| s >= 2)
+}
 
 pub fn run(a: Args) -> Res<()> {
     let keep: Option<HashSet<String>> = match &a.keep_ids { Some(p) => Some(read_ids(p)?), None => None };
@@ -406,24 +423,36 @@ pub fn run(a: Args) -> Res<()> {
         let mut t = Tsv::open(p)?;
         let c: Vec<usize> = ["variant_id", "transcript_id", "gene_name", "pvs1", "pm4", "bp3", "pvs1_label"]
             .iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
-        // a criteria table made before 24 November 2026 has no pm1 column
+        // a criteria table made before 24 November 2026 has no pm1 column,
+        // one made before 29 November no ps1 and pm5
         let pm1_col = t.opt_col("pm1");
+        let (ps1_col, pm5_col) = (t.opt_col("ps1"), t.opt_col("pm5"));
         while let Some(r) = t.row()? {
             let id = field(&r, c[0]).to_string();
             if keep.as_ref().map_or(false, |k| !k.contains(&id)) { continue; }
             let v = |i: usize| field(&r, c[i]).parse::<u8>().unwrap_or(0);
             crit.entry(id).or_default().push(Crit { transcript: field(&r, c[1]).into(), gene: field(&r, c[2]).into(),
                 pvs1: v(3), pm4: v(4), bp3: v(5), pm1: pm1_col.map_or(0, |i| field(&r, i).parse().unwrap_or(0)),
-                pvs1_label: field(&r, c[6]).into() });
+                pvs1_label: field(&r, c[6]).into(),
+                ps1: ps1_col.map_or(0, |i| field(&r, i).parse().unwrap_or(0)),
+                pm5: pm5_col.map_or(0, |i| field(&r, i).parse().unwrap_or(0)) });
         }
     }
-    // ClinVar criteria per record: PS3, BS3, PP5, BP6
+    // ClinVar criteria per record: PS3, BS3, PP5, BP6, and whether the
+    // record's own entry clears PS1
     let mut clinvar: HashMap<String, [u8; 4]> = HashMap::new();
+    let mut clears_ps1: HashSet<String> = HashSet::new();
     if let Some(p) = &a.clinvar {
         let mut t = Tsv::open(p)?;
         let c: Vec<usize> = ["variant_id", "PS3", "BS3", "PP5", "BP6"].iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
+        let (class_col, stars_col) = (t.opt_col("clinvar_classification"), t.opt_col("clinvar_stars"));
         while let Some(r) = t.row()? {
             clinvar.insert(field(&r, c[0]).to_string(), std::array::from_fn(|i| field(&r, c[i + 1]).parse().unwrap_or(0)));
+            if let (Some(k), Some(s)) = (class_col, stars_col) {
+                if own_entry_clears_ps1(field(&r, k), field(&r, s)) {
+                    clears_ps1.insert(field(&r, c[0]).to_string());
+                }
+            }
         }
     }
     // records seen in people with another established cause: hets, homs
@@ -475,7 +504,7 @@ pub fn run(a: Args) -> Res<()> {
     let mut out = create(&a.out)?;
     put_str(&mut out, &["variant_id", "family", "transcript_id", "gene_name", "inheritance", "source", "PVS1", "PM4",
         "BP3", "PM2", "BA1", "BS1", "BS2", "PS2", "PM6", "BS4", "criteria", "posterior", "class", "notes", "PS3", "BS3",
-        "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type", "PM1", "PP1", "PM3", "BP2"])?;
+        "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type", "PM1", "PP1", "PM3", "BP2", "PS1", "PM5"])?;
     let mut tally: HashMap<String, u64> = HashMap::new();
     let none = Inh::default();
     while let Some(r) = e.row()? {
@@ -489,7 +518,9 @@ pub fn run(a: Args) -> Res<()> {
         let (ps2, pm6) = de_novo(ct, field(&r, ec[3]), field(&r, ec[4]), father, mother, af_zero);
         let (cis, trans) = phase.get(&(id.clone(), family.clone())).copied().unwrap_or((false, false));
         let rows = crit.get(&id);
-        let blank = vec![Crit { transcript: ".".into(), gene: ".".into(), pvs1: 0, pm4: 0, bp3: 0, pm1: 0, pvs1_label: "no_criteria_row".into() }];
+        let blank = vec![Crit { transcript: ".".into(), gene: ".".into(), pvs1: 0, pm4: 0, bp3: 0, pm1: 0,
+            pvs1_label: "no_criteria_row".into(), ps1: 0, pm5: 0 }];
+        let own_pathogenic = clears_ps1.contains(&id);
         let rows = rows.map(|v| v.as_slice()).unwrap_or(&blank);
         let mut best: Option<(f64, Vec<String>)> = None;
         for cr in rows {
@@ -503,32 +534,37 @@ pub fn run(a: Args) -> Res<()> {
             let b5 = other_cause.get(&id).map_or(0, |(het, hom)| bp5(inh, *het, *hom));
             let pp1 = segregation.get(&id).map_or(0, |c| crate::pp1::pp1_strength(c, inh, ct));
             let (bp2, pm3) = bp2_pm3(inh, cis, trans, pm2);
-            let path = [cr.pvs1, cr.pm4, pm2, ps2, pm6, ps3, pp5, cr.pm1, pp1, pm3];
+            let ps1 = if own_pathogenic { 0 } else { cr.ps1 };
+            let path = [cr.pvs1, cr.pm4, pm2, ps2, pm6, ps3, pp5, cr.pm1, pp1, pm3, ps1, cr.pm5];
             let ben = [cr.bp3, ba1, bs1, bs2, b4, bs3, bp6, b5, bp2];
             let post = posterior(&path, &ben);
             let mut names = Vec::new();
-            for (n, v) in [("PVS1", cr.pvs1), ("PS2", ps2), ("PS3", ps3), ("PM1", cr.pm1), ("PM2", pm2), ("PM3", pm3),
-                ("PM4", cr.pm4), ("PM6", pm6), ("PP1", pp1), ("PP5", pp5), ("BA1", ba1), ("BS1", bs1), ("BS2", bs2),
+            for (n, v) in [("PVS1", cr.pvs1), ("PS1", ps1), ("PS2", ps2), ("PS3", ps3), ("PM1", cr.pm1), ("PM2", pm2),
+                ("PM3", pm3), ("PM4", cr.pm4), ("PM5", cr.pm5), ("PM6", pm6), ("PP1", pp1), ("PP5", pp5), ("BA1", ba1), ("BS1", bs1), ("BS2", bs2),
                 ("BS3", bs3), ("BS4", b4), ("BP2", bp2), ("BP3", cr.bp3), ("BP5", b5), ("BP6", bp6)] {
                 if v > 0 { names.push(label(n, v)); }
             }
             let mut notes = vec![format!("PVS1 row: {}", cr.pvs1_label)];
             if !note.is_empty() { notes.push(note); }
             if !inh.known { notes.push("no inheritance known for the gene".into()); }
+            if own_pathogenic && cr.ps1 > 0 {
+                notes.push("PS1 cleared: the record is itself a pathogenic ClinVar entry with two stars or more".into());
+            }
             let row = vec![id.clone(), family.clone(), cr.transcript.clone(), cr.gene.clone(), inh.modes(),
                 field(&r, ec[9]).to_string(), cr.pvs1.to_string(), cr.pm4.to_string(), cr.bp3.to_string(), pm2.to_string(),
                 ba1.to_string(), bs1.to_string(), bs2.to_string(), ps2.to_string(), pm6.to_string(), b4.to_string(),
                 if names.is_empty() { ".".into() } else { names.join(";") }, format!("{:.4}", post), class(post).into(), notes.join("; "),
                 ps3.to_string(), bs3.to_string(), pp5.to_string(), bp6.to_string(), b5.to_string(),
                 field(&r, ec[4]).to_string(), field(&r, ec[3]).to_string(), ct.to_string(), cr.pm1.to_string(),
-                pp1.to_string(), pm3.to_string(), bp2.to_string()];
+                pp1.to_string(), pm3.to_string(), bp2.to_string(), ps1.to_string(), cr.pm5.to_string()];
             if best.as_ref().map_or(true, |(b, _)| post > *b) {
                 best = Some((post, row));
             }
         }
         if let Some((post, row)) = best {
             *tally.entry(format!("class:{}", class(post))).or_default() += 1;
-            for (name, at) in [("PS2", 13), ("PM6", 14), ("BS2", 12), ("BS4", 15), ("PM1", 28), ("PP1", 29), ("PM3", 30), ("BP2", 31)] {
+            for (name, at) in [("PS2", 13), ("PM6", 14), ("BS2", 12), ("BS4", 15), ("PM1", 28), ("PP1", 29), ("PM3", 30), ("BP2", 31),
+                ("PS1", 32), ("PM5", 33)] {
                 *tally.entry(format!("rows_with:{}", name)).or_default() += (row[at] != "0") as u64;
             }
             put(&mut out, &row)?;
@@ -549,11 +585,29 @@ pub fn run(a: Args) -> Res<()> {
 }
 
 #[cfg(test)]
+mod ps1_tests {
+    use super::*;
+
+    #[test]
+    fn own_clinvar_entry_clears_ps1() {
+        assert!(own_entry_clears_ps1("Pathogenic", "2"));
+        assert!(own_entry_clears_ps1("Likely pathogenic", "3"));
+        assert!(own_entry_clears_ps1("pathogenic/likely pathogenic", "2"));
+        assert!(!own_entry_clears_ps1("Pathogenic", "1"));
+        assert!(!own_entry_clears_ps1("Conflicting classifications of pathogenicity", "2"));
+        assert!(!own_entry_clears_ps1("Benign", "4"));
+        assert!(!own_entry_clears_ps1(".", "."));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn scoring_matches_priva_examples() {
         // PriVA examples (acmg_scoring.py, checked by the review)
+        // PS1 (strong) and PM5 (moderate) count as any strong and moderate criterion
+        assert_eq!(posterior(&[3, 2], &[]), posterior(&[3, 0, 2], &[]));
         assert_eq!(posterior(&[4, 2], &[]), 0.9749);
         assert_eq!(posterior(&[4, 1], &[]), 0.9878);
         assert_eq!(posterior(&[3, 2], &[]), 0.8999);

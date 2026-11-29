@@ -78,6 +78,34 @@ process BUILD_PROJECTED_EFFECT_CACHE {
     """
 }
 
+// For PS1 and PM5 (29 November 2026): the confident pathogenic large ClinVar
+// records with the protein change nmd_projector 0.10.0 projects for them, in
+// the columns of PriVA's PM5 index plus the ClinVar VariationID, for
+// acmg-criteria's --known-changes beside PriVA's own index.
+process BUILD_PROTEIN_CHANGE_CACHE {
+    tag "${label}"
+    publishDir params.outdir, mode: 'copy'
+
+    input:
+    path tables, stageAs: 'nmd_projector/*'
+    path summary
+    path transcripts
+    val label
+
+    output:
+    path "ClinVar_Large_Records_Protein_Changes_${label}.tsv.gz", emit: cache
+    path "ClinVar_Large_Records_Protein_Changes_${label}_Counts.tsv", emit: counts
+
+    script:
+    def keep = transcripts ? "--transcripts \"${transcripts}\"" : ''
+    """
+    history_matcher protein-change-cache \\
+        --nmd-table nmd_projector/* --summary "${summary}" ${keep} \\
+        --out "ClinVar_Large_Records_Protein_Changes_${label}.tsv.gz" \\
+        --counts "ClinVar_Large_Records_Protein_Changes_${label}_Counts.tsv"
+    """
+}
+
 process MATCH_EFFECT {
     tag "${concepts.simpleName}"
     publishDir params.outdir, mode: 'copy'

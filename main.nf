@@ -544,6 +544,9 @@ workflow {
                 params.relevant_genes
                     ? file(params.relevant_genes, checkIfExists: true) : [],
                 con.table.map { _s, f -> f }.collect(),
+                // the second alleles of each likely pathogenic record (SV
+                // records and PriVA's small variants), from SV_PHASE
+                ph.table,
                 params.workflow_name ?: 'SV')
             counts = counts.mix(rk.counts)
         }

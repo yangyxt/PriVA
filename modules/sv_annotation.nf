@@ -275,7 +275,10 @@ process PP1_SEGREGATION {
 // Cis or trans with a pathogenic variant of the same gene, for BP2 and PM3:
 // the classed SV records of all cohort files against each other and, with
 // --small_variant_tables, against the pathogenic small variants of the
-// same people (PriVA's family tables).
+// same people (PriVA's family tables). Since 29 November 2026 it also lists
+// the second alleles of each likely pathogenic or pathogenic record (the
+// gene's other such SV records, and small variants of PriVA's ACMG_class
+// pathogenic, likely pathogenic or uncertain, with their copy) for SV_RANK.
 process SV_PHASE {
     publishDir params.outdir, mode: 'copy'
     memory params.judge_memory
@@ -294,7 +297,8 @@ process SV_PHASE {
 
     script:
     def small = small_variants
-        ? "--small-variants small/* --small-variant-gene-column \"${params.small_variant_gene_column}\"" : ''
+        ? "--small-variants small/* --small-variant-gene-column \"${params.small_variant_gene_column}\"" +
+            " --small-variant-class-column \"${params.small_variant_class_column}\"" : ''
     """
     privasv sv-phase --class class/* --vcf vcf/* --ped "${ped}" ${small} \\
         --out "${name}_SV_Phase.tsv" \\
@@ -323,7 +327,10 @@ process GENE_VALUES {
 }
 
 // PriVA's ranking of the classed records per family, over all cohort
-// files together, and the first candidate shortlist per family.
+// files together, and the first candidate shortlist per family. With the
+// table of SV_PHASE, a likely pathogenic record in a recessive gene with a
+// likely pathogenic second allele on the other copy (an SV record or a small
+// variant) is ranked as two hits (since 29 November 2026).
 process SV_RANK {
     tag "${name}"
     publishDir params.outdir, mode: 'copy'
@@ -339,6 +346,7 @@ process SV_RANK {
     path dispensable_genes
     path relevant_genes
     path control_tables, stageAs: 'controls/*'
+    path phase_table, stageAs: 'phase/*'
     val name
 
     output:
@@ -352,9 +360,10 @@ process SV_RANK {
     def dis = dispensable_genes ? "--dispensable-genes \"${dispensable_genes}\"" : ''
     def rel = relevant_genes ? "--relevant-genes \"${relevant_genes}\"" : ''
     def con = control_tables ? '--controls controls/*' : ''
+    def second = phase_table ? '--phase phase/*' : ''
     """
     privasv sv-rank --class class/* --frequency frequency/* \\
-        --genes genes/* ${inh} ${ph} ${dis} ${rel} ${con} \\
+        --genes genes/* ${inh} ${ph} ${dis} ${rel} ${con} ${second} \\
         --top ${params.rank_top} \\
         --out "${name}_SV_Ranked.tsv" \\
         --out-candidates "${name}_SV_Candidates.tsv" \\

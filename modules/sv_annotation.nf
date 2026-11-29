@@ -51,6 +51,42 @@ process NMD_PROJECTOR {
     """
 }
 
+// The splice sites of every isoform (Splice_Sites_GRCh38.bed.gz: GENCODE's
+// transcripts, RefSeq and CHESS merged with IsoMatch, one line per site)
+// against each kept record: the sites whose two canonical bases the record
+// changes (affected; for a duplication, copied), with the transcripts that
+// use them, and the sites within --splice_site_window bases outside it
+// (nearby, unaffected) with their distance (bin/splice_site_annotation.sh).
+process SPLICE_SITE_ANNOTATION {
+    tag "${stem}"
+    publishDir params.outdir, mode: 'copy'
+    cpus 1
+    memory '8 GB'
+    time '4h'
+
+    input:
+    tuple val(stem), path(vcf), path(ids)
+    path site_map
+    path site_map_index
+    val site_env
+
+    output:
+    tuple val(stem), path("${stem}_Splice_Sites.tsv"), emit: table
+    path "${stem}_Splice_Sites_Counts.tsv", emit: counts
+
+    script:
+    """
+    export PATH="${site_env}/bin:\$PATH"
+    # the kept records only, without genotypes
+    bcftools view -G -i 'ID=@${ids}' -Oz -o kept.vcf.gz "${vcf}"
+    splice_site_annotation.sh -v kept.vcf.gz -s "${site_map}" \\
+        -w ${params.splice_site_window} -o "${stem}_Splice_Sites.tsv"
+    awk -F'\\t' 'NR > 1 { n++; if (\$6 > 0) a++; if (\$9 > 0) b++ }
+        END { printf "count\\tvalue\\nsplice_site_records\\t%d\\nrecords_changing_a_splice_site\\t%d\\nrecords_with_nearby_splice_sites\\t%d\\n", n, a, b }' \\
+        "${stem}_Splice_Sites.tsv" > "${stem}_Splice_Sites_Counts.tsv"
+    """
+}
+
 // Everything that is looked up in caches made from PriVA's own caches
 // (the bundle folder, see README), for the rows of the nmd_projector
 // table: the protein domains a change hits and whether PriVA calls them

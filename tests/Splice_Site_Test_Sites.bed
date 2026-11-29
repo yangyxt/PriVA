@@ -1,0 +1,8 @@
+#chrom	start	end	kind	isoform_count	strand	genes	merged_isoforms	source_transcripts	labels
+chrT	1084	1085	donor	1	+	GENEA	ISOMT_3	TA3|Ensembl115|nonsense_mediated_decay	decay
+chrT	1100	1101	donor	2	+	GENEA	ISOMT_1,ISOMT_2	TA1|Ensembl115|protein_coding,TA2|Ensembl115|protein_coding	basic,MANE
+chrT	1199	1200	acceptor	2	+	GENEA	ISOMT_1,ISOMT_3	TA1|Ensembl115|protein_coding,TA3|Ensembl115|nonsense_mediated_decay	basic,MANE,decay
+chrT	1300	1301	donor	1	+	GENEA	ISOMT_1	TA1|Ensembl115|protein_coding	basic,MANE
+chrT	1399	1400	acceptor	2	+	GENEA	ISOMT_1,ISOMT_2	TA1|Ensembl115|protein_coding,TA2|Ensembl115|protein_coding	basic,MANE
+chrT	5300	5301	acceptor	1	-	GENEB	ISOMT_4	TB1|Ensembl115|protein_coding	basic
+chrT	5399	5400	donor	1	-	GENEB	ISOMT_4	TB1|Ensembl115|protein_coding	basic

@@ -353,3 +353,9 @@ if command -v bcftools >/dev/null; then
 else
     echo "note: bcftools not on PATH, cnv_workflow and stix_check tests skipped"
 fi
+# the splice sites of every isoform against made-up records
+if command -v bcftools >/dev/null && command -v bedtools >/dev/null; then
+    bash "$repo/tests/Test_Splice_Site_Annotation.sh"
+else
+    echo "note: bcftools or bedtools not on PATH, splice-site test skipped"
+fi

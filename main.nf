@@ -5,6 +5,7 @@ include { MANE_SELECT_LIST } from './modules/nirvana_reader'
 include { NIRVANA_READER } from './modules/nirvana_reader'
 include { NIRVANA_INDEX } from './modules/nirvana_reader'
 include { NMD_PROJECTOR } from './modules/sv_annotation'
+include { SPLICE_SITE_ANNOTATION } from './modules/sv_annotation'
 include { PRIVA_CACHE_ANNOTATION } from './modules/sv_annotation'
 include { CLINVAR_CRITERIA } from './modules/sv_annotation'
 include { GENE_VALUES } from './modules/sv_annotation'
@@ -426,6 +427,15 @@ workflow {
             ? channel.fromPath(params.small_variant_tables,
                 checkIfExists: true).collect() : []
         classed = false
+        // the splice sites of every isoform against each kept record: those
+        // it changes and those nearby (only with --splice_site_map)
+        if( params.splice_site_map ) {
+            ss = SPLICE_SITE_ANNOTATION(vcfs.join(freq.ids),
+                file(params.splice_site_map, checkIfExists: true),
+                file("${params.splice_site_map}.tbi", checkIfExists: true),
+                need('splice_site_env'))
+            counts = counts.mix(ss.counts)
+        }
         if( params.nmd_repo ) {
             if( params.filter_a_source != 'nirvana' ) {
                 error "the annotation tasks read the Nirvana JSON: " +

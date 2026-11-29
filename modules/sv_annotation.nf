@@ -113,7 +113,11 @@ process NMD_PROJECTOR {
 // 0.10.0's own text). Written-out records go to VEP as they are, symbolic
 // deletions, tandem duplications and inversions with exact ends written out
 // from the FASTA; breakends and other records get none (bin/
-// vep_protein_change.sh).
+// vep_protein_change.sh). A record Nirvana already gives a protein change
+// (an HGVSp on any of its transcripts of params.transcript_source) does not go
+// to VEP: join-concepts takes Nirvana's own (user, 29 November 2026: "IF
+// NirVanna already has the HGVSp for the query records, then we reuse it
+// instead of launching VEP ourselves").
 process VEP_PROTEIN_CHANGE {
     tag "${stem}"
     publishDir params.outdir, mode: 'copy'
@@ -122,7 +126,7 @@ process VEP_PROTEIN_CHANGE {
     time params.vep_time
 
     input:
-    tuple val(stem), path(vcf), path(ids)
+    tuple val(stem), path(vcf), path(ids), path(nirvana_json), path(nirvana_index)
     path fasta
     path fasta_index
     val vep_env
@@ -139,11 +143,19 @@ process VEP_PROTEIN_CHANGE {
     if [ -d "${vep_env}/libexec/bcftools" ]; then
         export BCFTOOLS_PLUGINS="${vep_env}/libexec/bcftools"
     fi
+    # the kept records Nirvana already gives an HGVSp: left to Nirvana
+    privasv nirvana-query --json "${nirvana_json}" --index "${nirvana_index}" \\
+        --ids "${ids}" --per variants.transcripts \\
+        --where ".source=${params.transcript_source}" \\
+        --fields "variant_id=id,hgvsp=.hgvsp" --out nirvana_hgvsp.tsv.gz
+    gzip -dc nirvana_hgvsp.tsv.gz \\
+        | awk -F'\\t' 'NR > 1 && \$2 != "" && \$2 != "." { print \$1 }' \\
+        | sort -u > with_nirvana_hgvsp.txt
     # the kept records only, without genotypes
     bcftools view -G -i 'ID=@${ids}' -Oz -o kept.vcf.gz "${vcf}"
     vep_protein_change.sh -i kept.vcf.gz -f "${fasta}" -c "${vep_cache}" \\
         -p "${vep_plugins}" -r ${params.vep_cache_release} -t ${task.cpus} \\
-        -x ${params.vep_max_written_out} \\
+        -x ${params.vep_max_written_out} -s with_nirvana_hgvsp.txt \\
         -o "${stem}_VEP_Protein_Change.tsv.gz" \\
         -k "${stem}_VEP_Protein_Change_Counts.tsv"
     """

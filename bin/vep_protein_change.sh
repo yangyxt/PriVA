@@ -18,7 +18,11 @@
 # out from the FASTA: a deletion as its bases over the first base, a tandem
 # duplication as its bases inserted after its end, an inversion as the first
 # base and the reverse complement of the rest. Breakends and other notations
-# are left out: no tool writes a protein change for them. All counted in -k.
+# are left out: no tool writes a protein change for them. With -s, the records
+# listed there (one ID per line: those Nirvana already gives a protein change;
+# user, 29 November 2026: "IF NirVanna already has the HGVSp for the query
+# records, then we reuse it instead of launching VEP ourselves") do not go to
+# VEP. All counted in -k.
 #
 # Output (-o, plain or .gz): variant_id, transcript_id, hgvsc, hgvsp,
 # consequence, protein_position, symbol, nmd, chrom, pos, end, notation,
@@ -29,13 +33,13 @@
 #
 # Usage: vep_protein_change.sh -i IN.vcf[.gz] -f FASTA -c VEP_CACHE_DIR
 #            -p VEP_PLUGIN_DIR -o OUT.tsv[.gz] [-r CACHE_RELEASE] [-t THREADS]
-#            [-x MAX_BASES] [-k COUNTS.tsv]
+#            [-x MAX_BASES] [-s SKIP_IDS] [-k COUNTS.tsv]
 # Needs vep, bcftools (with its split-vep plugin), samtools and bgzip on PATH.
 set -euo pipefail
 
-usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
-IN="" FASTA="" CACHE="" PLUGINS="" OUT="" RELEASE=116 THREADS=1 CAP=5000000 COUNTS=""
-while getopts "i:f:c:p:o:r:t:x:k:h" opt; do
+usage() { sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+IN="" FASTA="" CACHE="" PLUGINS="" OUT="" RELEASE=116 THREADS=1 CAP=5000000 SKIP="" COUNTS=""
+while getopts "i:f:c:p:o:r:t:x:s:k:h" opt; do
     case $opt in
         i) IN=$OPTARG ;;
         f) FASTA=$OPTARG ;;
@@ -45,6 +49,7 @@ while getopts "i:f:c:p:o:r:t:x:k:h" opt; do
         r) RELEASE=$OPTARG ;;
         t) THREADS=$OPTARG ;;
         x) CAP=$OPTARG ;;
+        s) SKIP=$OPTARG ;;
         k) COUNTS=$OPTARG ;;
         h) usage 0 ;;
         *) usage ;;
@@ -61,6 +66,7 @@ done
     || { echo "vep_protein_change.sh: no merged cache ${RELEASE}_GRCh38 in $CACHE/homo_sapiens_merged" >&2; exit 1; }
 [[ $THREADS =~ ^[0-9]+$ && $THREADS -ge 1 ]] || { echo "-t must be a number: $THREADS" >&2; exit 2; }
 [[ $CAP =~ ^[0-9]+$ ]] || { echo "-x must be a number of bases: $CAP" >&2; exit 2; }
+if [[ -n $SKIP && ! -f $SKIP ]]; then echo "vep_protein_change.sh: no ID list $SKIP" >&2; exit 1; fi
 for t in vep bcftools samtools bgzip; do
     command -v "$t" > /dev/null || { echo "vep_protein_change.sh: $t is not on PATH" >&2; exit 1; }
 done
@@ -73,9 +79,12 @@ count() { printf "%s\t%s\n" "$1" "$2" >> "$W/counts.tsv"; }
 # 1. the records by notation: written-out ones as they are (INFO, QUAL and
 #    FILTER left out), symbolic ones to be written out, breakends left out
 : > "$W/split.tsv"
-bcftools view -G "$IN" | awk -F'\t' -v OFS='\t' -v w="$W/written.vcf" -v s="$W/symbolic.vcf" -v c="$W/split.tsv" '
+bcftools view -G "$IN" | awk -F'\t' -v OFS='\t' -v w="$W/written.vcf" -v s="$W/symbolic.vcf" -v c="$W/split.tsv" \
+    -v skip="${SKIP:-/dev/null}" '
+    BEGIN { while ((getline id < skip) > 0) if (id != "") left[id] = 1 }
     /^##/ { print > w; print > s; next }
     /^#/ { print > w; print > s; next }
+    ($3 in left) { m["left_to_nirvana"]++; next }
     { if ($5 ~ /^</) { print > s; k = "symbolic" }
       else if (index($5, "[") || index($5, "]")) k = "breakend_left_out"
       else { $6 = "."; $7 = "."; $8 = "."; print > w; k = "written_out" }
@@ -155,12 +164,19 @@ printf 'variant_id\ttranscript_id\thgvsc\thgvsp\tconsequence\tprotein_position\t
 if [[ $records -gt 0 ]]; then
     fork=()
     [[ $THREADS -gt 1 ]] && fork=(--fork "$THREADS")
+    # only the seven fields read below: with --use_transcript_ref (which VEP
+    # also turns on by itself for this cache) every transcript entry would
+    # carry GIVEN_REF and USED_REF, each the record's whole reference sequence
+    # (35 GB for 2,917 large ClinVar records, HGSC job 1568619); the values
+    # read are the same (job 1568629: every column of 100,043 rows of 2,057
+    # ClinVar records; the 60,575 HGVSp rows equal PriVA's index)
+    FIELDS=Consequence,Feature,HGVSc,HGVSp,Protein_position,SYMBOL,NMD
     vep --input_file "$W/vep_in.vcf.gz" --output_file "$W/vep_out.vcf" --format vcf --vcf \
         --species homo_sapiens --assembly GRCh38 --cache --offline --merged --dir_cache "$CACHE" \
         --cache_version "$RELEASE" \
         --fasta "$FASTA" --hgvs --use_transcript_ref --numbers --symbol --canonical --total_length \
-        --variant_class --dir_plugins "$PLUGINS" --plugin NMD ${fork[@]+"${fork[@]}"} --buffer_size 1000 \
-        --no_stats --warning_file "$W/vep_warnings.txt" --force_overwrite
+        --variant_class --fields "$FIELDS" --dir_plugins "$PLUGINS" --plugin NMD ${fork[@]+"${fork[@]}"} \
+        --buffer_size 1000 --no_stats --warning_file "$W/vep_warnings.txt" --force_overwrite
     count vep_warning_lines "$(cat "$W/vep_warnings.txt" 2> /dev/null | wc -l | tr -d ' ')"
     bgzip -f "$W/vep_out.vcf"
     count vep_records_out "$(bcftools view -H "$W/vep_out.vcf.gz" | wc -l | tr -d ' ')"

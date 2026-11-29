@@ -492,9 +492,10 @@ workflow {
                     ? file("${params.splicevault_table}.tbi", checkIfExists: true) : [],
                 params.promoter_bed
                     ? file(params.promoter_bed, checkIfExists: true) : [])
-            // PS1 and PM5 (29 November 2026): the protein change Ensembl VEP
-            // 116.3 writes for the kept records (VEP_PROTEIN_CHANGE), only
-            // with VEP's settings; without them every row has none
+            // PS1 and PM5 (29 November 2026): Nirvana's own HGVSp first
+            // (join-concepts); Ensembl VEP 116.3 (VEP_PROTEIN_CHANGE) only
+            // for the kept records Nirvana gives none, with VEP's settings;
+            // without them only Nirvana's
             if( params.known_changes && !params.vep_cache ) {
                 error "PS1 and PM5 (--known_changes) need the protein change " +
                     "from VEP: --vep_env, --vep_cache, --vep_plugins and --vep_fasta"
@@ -502,7 +503,7 @@ workflow {
             def changes
             if( params.vep_cache ) {
                 def vfasta = file(need('vep_fasta'), checkIfExists: true)
-                vep = VEP_PROTEIN_CHANGE(vcfs.join(freq.ids), vfasta,
+                vep = VEP_PROTEIN_CHANGE(vcfs.join(freq.ids).join(indexed), vfasta,
                     file("${vfasta}.fai", checkIfExists: true),
                     need('vep_env'), params.vep_cache, need('vep_plugins'))
                 changes = vep.table

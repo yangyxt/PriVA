@@ -210,7 +210,7 @@ impl Rule {
 pub fn pm5_rule(entry: &Entry, query: &Change, query_hgvsp: Option<&str>, gain_of_function: &dyn Fn(&Entry) -> bool)
     -> Option<Rule> {
     let change = entry.change?;
-    if query_hgvsp == Some(entry.hgvsp.as_str()) {
+    if query_hgvsp.map(bare_hgvsp) == Some(bare_hgvsp(&entry.hgvsp)) {
         return None;
     }
     let (first, last) = (change.first, change.last);
@@ -340,8 +340,13 @@ impl Judged {
 /// none; `pvs1` is the row's PVS1 (None when not assessed).
 pub fn judge(known: &Known, tx: &str, consequence: &str, position: &str, hgvsp: &str, pvs1: Option<i64>) -> Judged {
     let mut j = Judged { ps1: 0, ps1_reason: String::new(), pm5: 0, pm5_reason: String::new(), other_version: 0 };
-    if hgvsp.is_empty() && consequence.is_empty() {
+    // no protein change written (neither Nirvana nor VEP writes one for an
+    // exon-level change with both ends in introns): neither criterion, even
+    // with a consequence and a protein position (the user, 29 November 2026:
+    // "Then no PS1 and PM5.")
+    if hgvsp.is_empty() {
         j.ps1_reason = "no protein change written for the row".into();
+        j.pm5_reason = j.ps1_reason.clone();
         return j;
     }
     if hgvsp.contains("Xaa") {
@@ -357,10 +362,14 @@ pub fn judge(known: &Known, tx: &str, consequence: &str, position: &str, hgvsp: 
             entries.push(e);
         }
     }
-    let query_hgvsp = (!hgvsp.is_empty()).then_some(hgvsp);
-    // PS1: the same protein change, of any kind: PriVA's same_change, the
-    // pair (Protein_position, HGVSp) as VEP writes them
-    if let Some(found) = query_hgvsp.and_then(|h| entries.iter().find(|e| e.hgvsp == h && e.position == position)) {
+    let query_hgvsp = Some(hgvsp);
+    // PS1: the same protein change, of any kind: the HGVSp without its
+    // protein ID (the row's transcript and version are already matched).
+    // PriVA's same_change also asks the same Protein_position; Nirvana and
+    // VEP write the same HGVSp with another protein position in 240 of the
+    // 1,240 TruPath MANE Select rows where their texts agree (HGSC job
+    // 1568624), so the position is not compared
+    if let Some(found) = entries.iter().find(|e| bare_hgvsp(&e.hgvsp) == bare_hgvsp(hgvsp)) {
         j.ps1 = 3;
         j.ps1_reason = format!("same protein change as confident pathogenic ClinVar {}", found.describe());
         j.pm5_reason = "PS1 met: PM5 is not asked".into();
@@ -368,8 +377,6 @@ pub fn judge(known: &Known, tx: &str, consequence: &str, position: &str, hgvsp: 
     }
     j.ps1_reason = if entries.is_empty() {
         "no confident pathogenic ClinVar change on the transcript".into()
-    } else if query_hgvsp.is_none() {
-        "no HGVSp written for the row's change".into()
     } else {
         "no confident pathogenic ClinVar change with this HGVSp".into()
     };
@@ -465,11 +472,21 @@ mod tests {
         assert_eq!(judge(&k, "ENST1.8", "start_lost", "1/403", &p("p.Met1?"), Some(3)).ps1, 3);
         // the same change of another transcript does not count
         assert_eq!(judge(&k, "ENST2.1", "start_lost", "1/403", &p("p.Met1?"), Some(3)).ps1, 0);
-        // PriVA's pair: the same text at another Protein_position does not count
-        assert_eq!(judge(&k, "ENST1.8", "start_lost", "1-3/403", &p("p.Met1?"), Some(3)).ps1, 0);
+        // the protein position is not compared: the same change written at
+        // another Protein_position counts, and so does a change without its
+        // protein ID
+        assert_eq!(judge(&k, "ENST1.8", "start_lost", "1-3/403", &p("p.Met1?"), Some(3)).ps1, 3);
+        assert_eq!(judge(&k, "ENST1.8", "inframe_deletion", "56-71", "p.Arg55_Leu70delinsSer", Some(0)).ps1, 3);
         // nothing written: neither
         let none = judge(&k, "ENST1.8", "", "", "", Some(0));
         assert_eq!((none.ps1, none.pm5), (0, 0));
+        // no HGVSp, though a consequence and a position (an exon-level change
+        // VEP leaves without a protein change): neither, said so
+        let k5 = Known::from_entries(vec![("ENST1", "", entry("missense_variant", "60/403", "p.Arg60Cys", false))], &[]);
+        assert_eq!(pm5(&k5, "inframe_deletion", "50-70/403", "p.Leu50_Ala70del", 0).0, 2);
+        let empty = judge(&k5, "ENST1.8", "inframe_deletion", "50-70/403", "", Some(0));
+        assert_eq!((empty.ps1, empty.pm5), (0, 0));
+        assert_eq!(empty.pm5_reason, "no protein change written for the row");
         // an unknown residue: neither, said so
         let unknown = judge(&k, "ENST1.8", "inframe_insertion", "55-56/403", &p("p.Arg55_Leu56insXaaXaa"), Some(0));
         assert_eq!((unknown.ps1, unknown.pm5), (0, 0));

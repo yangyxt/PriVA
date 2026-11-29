@@ -357,10 +357,12 @@ KNOWN_CASES = [
              "55-70/1000", **inframe()), ("3", "0", "same protein change")),
     (changed("ps1_start_lost", "p.Met1?", "start_lost", "1/1000",
              **start()), ("3", "0", "same protein change")),
-    # PriVA's pair: the same HGVSp at another Protein_position is not PS1
-    (changed("ps1_needs_the_same_position", "p.Arg55_Leu70delinsSer",
-             "inframe_deletion", "55-71/1000", **inframe()),
-     ("0", "0", "the row's change is not one PM5 counts")),
+    # the same HGVSp written at another Protein_position is PS1: the
+    # position is not compared (Nirvana and VEP place it apart in 240 of
+    # 1,240 TruPath rows with the same text, HGSC job 1568624)
+    (changed("ps1_by_the_change_alone", "p.Arg55_Leu70delinsSer",
+             "inframe_deletion", "56-71/1000", **inframe()),
+     ("3", "0", "same protein change")),
     # a row read the most benign way: its protein change is not known
     (changed("most_benign_row", "p.Gly165_Lys267del", "inframe_deletion",
              "165-267/1000", **inframe(note="most benign reading: the "
@@ -402,6 +404,12 @@ KNOWN_CASES = [
      ("0", "0", "no confident pathogenic ClinVar change fits")),
     # nothing written by VEP
     (changed("no_change_written", ".", ".", ".", **inframe()),
+     ("0", "0", "no protein change written for the row")),
+    # no HGVSp, though a consequence and a position that cover the
+    # pathogenic missense at residue 120 (an exon-level change left without
+    # a protein change): neither (the user: "Then no PS1 and PM5.")
+    (changed("no_hgvsp_with_a_consequence", ".", "inframe_deletion",
+             "110-130/1000", **inframe(transcript_id=CLOSED)),
      ("0", "0", "no protein change written for the row")),
 ]
 
@@ -487,7 +495,7 @@ class KnownChangeTests(unittest.TestCase):
                 self.assertEqual(got[col["hgvsp"]], row["hgvsp"])
             with open(out + ".counts") as handle:
                 c = dict(l.rstrip("\n").split("\t") for l in handle)
-            self.assertEqual((c["ps1_met"], c["pm5_met"]), ("3", "4"))
+            self.assertEqual((c["ps1_met"], c["pm5_met"]), ("4", "4"))
             self.assertEqual(c["known_change_files"], "2")
             self.assertEqual(c["gain_of_function_hgvsp_listed"], "1")
             # the version-2 entry is left out for each of the seven rows of
@@ -496,7 +504,7 @@ class KnownChangeTests(unittest.TestCase):
             self.assertEqual(
                 (c["rows_with_entries_of_another_transcript_version"],
                  c["entries_of_another_transcript_version"]), ("7", "7"))
-            self.assertEqual(c["rows_with_hgvsp"], str(len(KNOWN_CASES) - 1))
+            self.assertEqual(c["rows_with_hgvsp"], str(len(KNOWN_CASES) - 2))
 
     def test_an_entry_that_is_not_confident_stops(self):
         with tempfile.TemporaryDirectory() as tmp:

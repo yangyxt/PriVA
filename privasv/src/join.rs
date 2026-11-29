@@ -64,7 +64,27 @@ pub struct Args {
 pub const TRANSCRIPT_FIELDS: &str = "variant_id=id,chrom=chromosome,pos=position,transcript_id=.transcript,\
     biotype=.bioType,consequence=.consequence,impact=.impact,exons=.exons,introns=.introns,\
     protein_position=.proteinPos,is_canonical=.isCanonical,complete_overlap=.completeOverlap,\
-    gene_fusions=.geneFusions";
+    gene_fusions=.geneFusions,hgvsp=.hgvsp";
+
+/// Nirvana's HGVSp in the form VEP's VCF output writes it, for PS1 and PM5
+/// against VEP-written ClinVar changes: the protein change out of its
+/// brackets (`p.(Ala2Val)` -> `p.Ala2Val`) and `=` as `%3D`; the protein ID
+/// is kept.
+pub fn vep_form(hgvsp: &str) -> String {
+    let (id, change) = match hgvsp.rsplit_once(':') {
+        Some((id, change)) => (Some(id), change),
+        None => (None, hgvsp),
+    };
+    let change = match change.strip_prefix("p.(").and_then(|c| c.strip_suffix(')')) {
+        Some(inner) => format!("p.{inner}"),
+        None => change.to_string(),
+    }
+    .replace('=', "%3D");
+    match id {
+        Some(id) => format!("{id}:{change}"),
+        None => change,
+    }
+}
 
 /// One row of the nirvana-query table as the rows table's NIRVANA values,
 /// or None when the transcript does not count.
@@ -105,10 +125,16 @@ const NMD_CONCEPTS: [&str; 21] = ["structure_method", "decay", "decay_rule", "fr
     "start_codon", "start_search", "rescue_start_aa", "scan_first_atg", "atgs_before_rescue", "rescue_kozak",
     "ref_protein_length", "alt_protein_length", "protein_position", "protein_truncated_fraction", "exons_affected",
     "exons_affected_count", "exons_skipped_splice_site", "ref_exon_count", "stop_exon"];
-/// The protein change Ensembl VEP writes (for PS1 and PM5; privasv 0.13.0,
-/// from --protein-change); '.' without it. From privasv 0.11.0 to 0.12.0
-/// these came from nmd_projector 0.10.0's own text, removed in 0.11.0.
+/// The protein change for PS1 and PM5: Nirvana's own (its HGVSp in VEP's
+/// form, its consequence and protein position) when Nirvana writes one for the
+/// row, else Ensembl VEP's from --protein-change (privasv 0.14.0; the user,
+/// 29 November 2026: "IF NirVanna already has the HGVSp for the query records,
+/// then we reuse it instead of launching VEP ourselves"); '.' in all four
+/// columns when neither writes an HGVSp. `hgvsp_source` says which (nirvana,
+/// vep or '.'). From privasv 0.11.0 to
+/// 0.12.0 these came from nmd_projector 0.10.0's own text, in 0.13.0 from VEP.
 pub const PROTEIN_CHANGE: [&str; 3] = ["hgvsp", "hgvsp_consequence", "hgvsp_position"];
+pub const PROTEIN_CHANGE_SOURCE: &str = "hgvsp_source";
 /// The columns of the --protein-change table read here, in that order.
 const VEP_COLUMNS: [&str; 6] = ["variant_id", "transcript_id", "hgvsc", "hgvsp", "consequence", "protein_position"];
 pub const POPULATION_COLUMNS: [&str; 22] = ["annotsv_status", "annotsv_benign_containing_sources",
@@ -190,6 +216,9 @@ pub fn run(a: Args) -> Res<()> {
     let rows_path = a.nirvana_transcripts.as_deref().or(a.nirvana_rows.as_deref()).unwrap_or_default();
     let mut rows = Table::open(rows_path, &row_key.iter().chain(value_columns).copied().collect::<Vec<_>>())?;
     let (rkey, rvalues) = (rows.cols(&row_key), rows.cols(value_columns));
+    // Nirvana's own HGVSp of the row, when its table has the column
+    let hgvsp_at = rows.at("hgvsp");
+    let mut nirvana_hgvsp: HashMap<Vec<String>, String> = HashMap::new();
     let biotypes: Option<HashSet<&str>> = if a.biotypes == "all" { None } else { Some(a.biotypes.split(',').collect()) };
     let outside: HashSet<&str> =
         if a.outside_consequences == "none" { HashSet::new() } else { a.outside_consequences.split(',').collect() };
@@ -208,6 +237,9 @@ pub fn run(a: Args) -> Res<()> {
         } else {
             pick(&f, &rvalues)?
         };
+        if let Some(h) = hgvsp_at.and_then(|i| f.get(i)).filter(|h| !h.is_empty() && h.as_str() != EMPTY) {
+            nirvana_hgvsp.insert(key.clone(), vep_form(h));
+        }
         if nirvana.insert(key, values).is_some() {
             repeated += 1;
         }
@@ -268,6 +300,7 @@ pub fn run(a: Args) -> Res<()> {
     header.extend(nirvana_names.iter().map(String::as_str));
     header.extend(NMD_CONCEPTS);
     header.extend(PROTEIN_CHANGE);
+    header.push(PROTEIN_CHANGE_SOURCE);
     header.extend(dom_extra.iter().chain(&exp_extra).map(String::as_str));
     header.extend(pop_names);
     header.push("note");
@@ -286,29 +319,46 @@ pub fn run(a: Args) -> Res<()> {
                     number, name));
             }
         }
-        let listed = nirvana.get(&pick(&f, &nmd_key)?);
+        let nk = pick(&f, &nmd_key)?;
+        let listed = nirvana.get(&nk);
         let mut row: Vec<&str> = identity.iter().map(|&i| f[i].as_str()).collect();
         row.push(if listed.is_some() { "yes" } else { "no" });
         row.extend(listed.unwrap_or(&none).iter().map(String::as_str));
         row.extend(concepts.iter().map(|&i| f[i].as_str()));
-        // VEP's protein change, only for the row's own transcript version
-        let change: [&str; 3] = match (&a.protein_change, vep.get(&(f[id].clone(), crate::gtf::bare(&f[tx]).to_string()))) {
-            (None, _) => {
-                counts.add("protein_change:no_table", 1);
-                [EMPTY; 3]
+        // the protein change: Nirvana's own first (its row has the row's own
+        // transcript version by the join key), else VEP's, only for the row's
+        // own transcript version
+        let change: [&str; 4] = match (nirvana_hgvsp.get(&nk), listed) {
+            (Some(h), Some(v)) => {
+                counts.add("protein_change:from_nirvana", 1);
+                [h.as_str(), v[0].as_str(), v[4].as_str(), "nirvana"]
             }
-            (Some(_), None) => {
-                counts.add("protein_change:no_vep_row", 1);
-                [EMPTY; 3]
-            }
-            (Some(_), Some((v, values))) if !v.is_empty() && v == crate::known::version(&f[tx]) => {
-                counts.add("protein_change:from_vep", 1);
-                [values[0].as_str(), values[1].as_str(), values[2].as_str()]
-            }
-            (Some(_), Some(_)) => {
-                counts.add("protein_change:other_transcript_version", 1);
-                [EMPTY; 3]
-            }
+            _ => match (&a.protein_change, vep.get(&(f[id].clone(), crate::gtf::bare(&f[tx]).to_string()))) {
+                (None, _) => {
+                    counts.add("protein_change:no_table", 1);
+                    [EMPTY; 4]
+                }
+                (Some(_), None) => {
+                    counts.add("protein_change:no_vep_row", 1);
+                    [EMPTY; 4]
+                }
+                // VEP writes no HGVSp for the transcript (no change to the
+                // protein, or an exon-level change with both ends in introns):
+                // no protein change, so neither PS1 nor PM5 (the user, 29
+                // November 2026: "Then no PS1 and PM5.")
+                (Some(_), Some((_, values))) if values[0].is_empty() || values[0] == EMPTY => {
+                    counts.add("protein_change:vep_writes_none", 1);
+                    [EMPTY; 4]
+                }
+                (Some(_), Some((v, values))) if !v.is_empty() && v == crate::known::version(&f[tx]) => {
+                    counts.add("protein_change:from_vep", 1);
+                    [values[0].as_str(), values[1].as_str(), values[2].as_str(), "vep"]
+                }
+                (Some(_), Some(_)) => {
+                    counts.add("protein_change:other_transcript_version", 1);
+                    [EMPTY; 4]
+                }
+            },
         };
         row.extend(change);
         row.extend(dom_at.iter().map(|&i| d[i].as_str()));
@@ -340,4 +390,18 @@ pub fn run(a: Args) -> Res<()> {
         items.push(item("protein_change_rows_read", vep_rows));
     }
     write_items(&a.counts, &items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nirvana_hgvsp_in_vep_form() {
+        assert_eq!(vep_form("ENSP00000375892.2:p.(Ala2Val)"), "ENSP00000375892.2:p.Ala2Val");
+        assert_eq!(vep_form("ENSP1.1:p.(Lys50AsnfsTer11)"), "ENSP1.1:p.Lys50AsnfsTer11");
+        assert_eq!(vep_form("ENSP1.1:p.(Leu12=)"), "ENSP1.1:p.Leu12%3D");
+        assert_eq!(vep_form("ENSP1.1:p.Met1?"), "ENSP1.1:p.Met1?");
+        assert_eq!(vep_form("p.(Gly5_Ala7del)"), "p.Gly5_Ala7del");
+    }
 }

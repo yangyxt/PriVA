@@ -4,9 +4,13 @@
 # --output_file, writes the input records with a CSQ header and, for each
 # record ID listed in $STAND_IN_VEP_CSQ (ID, then the CSQ value), that CSQ
 # value. With $STAND_IN_VEP_LOG it also logs, for every record it was given,
-# the ID, POS, REF and ALT, so a test can check what reached VEP. Every other
-# option is accepted and ignored.
+# the ID, POS, REF and ALT, so a test can check what reached VEP; with
+# $STAND_IN_VEP_ARGS it logs its options, one per line. Every other option is
+# accepted and ignored.
 set -euo pipefail
+if [[ -n ${STAND_IN_VEP_ARGS:-} ]]; then
+    printf '%s\n' "$@" >> "$STAND_IN_VEP_ARGS"
+fi
 in="" out=""
 while [[ $# -gt 0 ]]; do
     case $1 in

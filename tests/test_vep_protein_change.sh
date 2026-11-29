@@ -55,8 +55,14 @@ csq() { printf '%s|%s|MODERATE|%s|G|Transcript|%s|protein_coding|2/5||%s|%s|||%s
 } > "$t/csq.tsv"
 
 PATH="$t/bin:$PATH" STAND_IN_VEP_CSQ="$t/csq.tsv" STAND_IN_VEP_LOG="$t/vep_given.tsv" \
+    STAND_IN_VEP_ARGS="$t/vep_args.txt" \
     bash "$repo/bin/vep_protein_change.sh" -i "$t/in.vcf" -f "$t/ref.fa" -c "$t/cache" -p "$t/plugins" \
     -t 2 -o "$t/out.tsv.gz" -k "$t/counts.tsv"
+
+# VEP writes only the seven fields read (no GIVEN_REF or USED_REF, each a
+# whole reference sequence per transcript entry)
+fields=$(awk 'prev == "--fields" { print; exit } { prev = $0 }' "$t/vep_args.txt")
+[[ $fields == "Consequence,Feature,HGVSc,HGVSp,Protein_position,SYMBOL,NMD" ]] || fail "VEP's --fields: '$fields'"
 
 # what reached VEP
 given() { awk -F'\t' -v id="$1" -v c="$2" '$1 == id { print $c }' "$t/vep_given.tsv"; }
@@ -90,8 +96,22 @@ for pair in records_written_out=2 records_symbolic=5 records_breakend_left_out=1
     rows_with_hgvsp=4 vep=116.3-stand-in vep_cache=homo_sapiens_merged/116_GRCh38; do
     [[ $(value "${pair%%=*}") == "${pair#*=}" ]] || fail "count ${pair%%=*}: $(value "${pair%%=*}"), not ${pair#*=}"
 done
+
+# -s: a record Nirvana already gives a protein change (w1) does not go to VEP
+printf 'w1\n' > "$t/skip.txt"
+PATH="$t/bin:$PATH" STAND_IN_VEP_CSQ="$t/csq.tsv" STAND_IN_VEP_LOG="$t/vep_given_s.tsv" \
+    bash "$repo/bin/vep_protein_change.sh" -i "$t/in.vcf" -f "$t/ref.fa" -c "$t/cache" -p "$t/plugins" \
+    -t 2 -s "$t/skip.txt" -o "$t/out_s.tsv.gz" -k "$t/counts_s.tsv"
+[[ -z $(awk -F'\t' '$1 == "w1"' "$t/vep_given_s.tsv") ]] || fail "-s: w1 reached VEP"
+[[ $(wc -l < "$t/vep_given_s.tsv" | tr -d ' ') == 4 ]] || fail "-s: VEP got $(wc -l < "$t/vep_given_s.tsv") records, not 4"
+[[ -z $(gzip -dc "$t/out_s.tsv.gz" | awk -F'\t' '$1 == "w1"') ]] || fail "-s: a w1 row came out"
+value_s() { awk -F'\t' -v k="$1" '$1 == k { print $2 }' "$t/counts_s.tsv"; }
+for pair in records_left_to_nirvana=1 records_written_out=1 records_symbolic=5 records_given_to_vep=4 \
+    vep_records_out=4 ensembl_transcript_rows=4 rows_with_hgvsp=3; do
+    [[ $(value_s "${pair%%=*}") == "${pair#*=}" ]] || fail "-s count ${pair%%=*}: $(value_s "${pair%%=*}"), not ${pair#*=}"
+done
 if [[ $failed == 0 ]]; then
-    echo "vep_protein_change: records, written-out sequences, rows and counts as expected"
+    echo "vep_protein_change: records, written-out sequences, rows, counts and -s as expected"
 else
     exit 1
 fi

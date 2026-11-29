@@ -101,11 +101,21 @@
 //! Without --pm1-regions only the domain route is used. A row PVS1 could
 //! not be assessed for gets no PM1 value either.
 //!
+//! PP3 and BP4 (user, 29 November 2026: "Yes, with the gate"; privasv
+//! 0.15.0): from CADD-SV v2.0's PHRED, with --cadd-sv-records (the table of
+//! cadd-sv-input) and --cadd-sv-scores (CADD-SV's output for the same file),
+//! matched to the record by its interval and type; supporting (1) at the
+//! calibrated cutoffs of cadd_sv::CUTOFFS, only on a row that changes the
+//! protein and whose PVS1 is assessed and not met at any strength, as PM1;
+//! never BP4 on a row read the most benign way. Without the two tables both
+//! are '.' (not assessed). See cadd_sv.rs.
+//!
 //! With --annotsv (the table of annotsv-collect), AnnotSV's ClinGen/ACMG
 //! copy-number scoring is added to every row of the record (user, 2026-11-16:
 //! "Yes, reuse it"), beside PriVA's criteria, not mixed into them, and so are
 //! the record's population frequency columns (PM2, BA1, BS1 and BS2 are
 //! matched from them in the class step).
+use crate::cadd_sv::{self, CaddSv};
 use crate::gtf::{bare, exon_range};
 use crate::io::{create, open, put_str, Res};
 use crate::join::{Table, POPULATION_COLUMNS, PROTEIN_CHANGE};
@@ -141,6 +151,12 @@ pub struct Args {
     /// pathogenic missense entries PriVA's curated matcher calls gain of function
     #[arg(long)]
     pub gof_hgvsp: Option<String>,
+    /// For PP3 and BP4: the records table of cadd-sv-input for this file
+    #[arg(long, requires = "cadd_sv_scores")]
+    pub cadd_sv_records: Option<String>,
+    /// For PP3 and BP4: CADD-SV's score table for the same records (the CADD_SV task)
+    #[arg(long, requires = "cadd_sv_records")]
+    pub cadd_sv_scores: Option<String>,
     #[arg(long)]
     pub out: String,
     #[arg(long)]
@@ -151,12 +167,13 @@ pub struct Args {
 const EXON_PATHO_AF_THRESHOLD: f64 = 0.01;
 const TEN_PERCENT: f64 = 0.1;
 const LARGE_BASES: i64 = 50;
-const OUT_COLUMNS: [&str; 38] = ["record", "variant_id", "transcript_id", "gene_name", "message_state",
+const OUT_COLUMNS: [&str; 43] = ["record", "variant_id", "transcript_id", "gene_name", "message_state",
     "tree_decay", "tree_frame", "tree_length", "exons_affected", "protein_position", "functional_domain_hit",
     "priva_truncate_fraction", "start_codon_state", "rescue_start_aa", "scan_first_atg", "stop_codon_state",
     "nirvana_start_lost", "nirvana_stop_lost", "lof_mechanism", "gate_sources", "exon_rare_downstream",
     "exon_rare_affected", "large_change", "in_repeat_region", "pm1_region_hit", "pvs1", "pvs1_label", "pvs1_reason",
-    "pm4", "bp3", "criteria_basis", "pm1", "pm1_reason", "hgvsp", "ps1", "ps1_reason", "pm5", "pm5_reason"];
+    "pm4", "bp3", "criteria_basis", "pm1", "pm1_reason", "hgvsp", "ps1", "ps1_reason", "pm5", "pm5_reason",
+    "cadd_sv_status", "cadd_sv_phred", "pp3", "bp4", "pp3_bp4_reason"];
 const ANNOTSV_COLUMNS: [&str; 4] =
     ["annotsv_acmg_class", "annotsv_ranking_score", "annotsv_ranking_criteria", "annotsv_2a_basis"];
 /// The concept columns read; start_search, rescue_start_aa, scan_first_atg and stop_codon are
@@ -603,6 +620,8 @@ struct Criteria {
     basis: Vec<&'static str>,
     pm1: Vec<Option<i64>>,
     pm1_reason: Vec<String>,
+    /// the row changes the transcript's protein (PM1's branches; the gate of PP3 and BP4)
+    changes_protein: Vec<bool>,
 }
 
 fn criteria(j: &Judgements, regions_given: bool) -> Res<Criteria> {
@@ -744,7 +763,7 @@ fn criteria(j: &Judgements, regions_given: bool) -> Res<Criteria> {
         pm1_reason.push(reason);
     }
     Ok(Criteria { pm4: strength(&pm4_met, 2), bp3, pvs1: p.value, reason: p.reason, basis, pm1,
-        pm1_reason })
+        pm1_reason, changes_protein: changes_protein.0 })
 }
 
 /// PM1 of a row that changes the protein without PVS1: met when a
@@ -785,14 +804,20 @@ pub fn run(a: Args) -> Res<()> {
             annotsv.insert(f[id].clone(), at.iter().map(|&i| f[i].clone()).collect());
         }
     }
-    let (mut wanted, mut chroms) = (HashSet::new(), HashSet::new());
+    let (mut wanted, mut chroms, mut variants) = (HashSet::new(), HashSet::new(), HashSet::new());
     let mut concepts = Table::open(&a.concepts, &NEEDED)
         .map_err(|e| e.replacen(&a.concepts, "the concept table", 1))?;
     let at: HashMap<&'static str, usize> = NEEDED.iter().map(|n| (*n, concepts.col(n))).collect();
     while let Some(f) = concepts.next()? {
         wanted.insert(bare(&f[at["transcript_id"]]).to_string());
         chroms.insert(bare_chrom(&f[at["chrom"]]));
+        variants.insert(f[at["variant_id"]].clone());
     }
+    // CADD-SV's PHRED of each record (PP3 and BP4); both tables or neither
+    let cadd = match (&a.cadd_sv_records, &a.cadd_sv_scores) {
+        (Some(r), Some(s)) => Some(CaddSv::read(r, s, &variants)?),
+        _ => None,
+    };
     let mut gate: HashMap<String, (bool, String)> = HashMap::new();
     let mut t = Table::open(&a.gene_gate, &["transcript_id", "lof_mechanism", "gate_sources"])?;
     let g = t.cols(&["transcript_id", "lof_mechanism", "gate_sources"]);
@@ -846,6 +871,14 @@ pub fn run(a: Args) -> Res<()> {
         });
         let (ps1, pm5) = judged.as_ref().map_or((EMPTY.to_string(), EMPTY.to_string()),
             |x| (x.ps1.to_string(), x.pm5.to_string()));
+        // PP3 and BP4 from CADD-SV's PHRED; '.' without the CADD-SV tables
+        let scored = cadd.as_ref().map(|t| cadd_sv::judge(&t.get(or_empty(&id[1])), c.pvs1[i],
+            c.changes_protein[i], j.most_benign[i]));
+        let (cadd_status, cadd_phred, pp3, bp4, pp3_bp4_reason) = match &scored {
+            Some(x) => (x.status.clone(), x.phred.clone(), number(x.pp3), number(x.bp4), x.reason.clone()),
+            None => (EMPTY.to_string(), EMPTY.to_string(), EMPTY.to_string(), EMPTY.to_string(),
+                "no CADD-SV tables given".to_string()),
+        };
         let mut row: Vec<&str> = vec![or_empty(&id[0]), or_empty(&id[1]), or_empty(&id[2]), or_empty(&id[3]),
             j.message_state[i], j.tree_decay[i], j.tree_frame[i], j.tree_length[i], or_empty(&j.exons_affected[i]),
             or_empty(&j.protein_position[i]), or_empty(&j.domain_hit[i]), &fraction, j.start_state[i],
@@ -854,7 +887,8 @@ pub fn run(a: Args) -> Res<()> {
             answer(j.rare_affected[i]), yes_no(j.large[i]), yes_no(j.in_repeat[i]), &regions, &pvs1, name,
             or_empty(&c.reason[i]), &pm4, &bp3, c.basis[i], &pm1, &c.pm1_reason[i], or_empty(hgvsp), &ps1,
             judged.as_ref().map_or(EMPTY, |x| or_empty(&x.ps1_reason)), &pm5,
-            judged.as_ref().map_or(EMPTY, |x| or_empty(&x.pm5_reason))];
+            judged.as_ref().map_or(EMPTY, |x| or_empty(&x.pm5_reason)), &cadd_status, &cadd_phred, &pp3, &bp4,
+            &pp3_bp4_reason];
         if a.annotsv.is_some() {
             let values = annotsv.get(or_empty(&id[1]));
             counts.add(if values.is_some() { "annotsv_scored_rows" } else { "annotsv_rows_without_score" }, 1);
@@ -906,6 +940,15 @@ pub fn run(a: Args) -> Res<()> {
             counts.add(format!("pm1_met:{}", if j.gate[i] == Some(false) { "gene_without_lof_history" } else {
                 "pvs1_not_met_in_a_gene_with_lof_history" }), 1);
         }
+        if let Some(x) = &scored {
+            counts.add(format!("cadd_sv_status:{}", x.status), 1);
+            match (x.pp3, x.bp4) {
+                (Some(1), _) => counts.add("pp3_met", 1),
+                (_, Some(1)) => counts.add("bp4_met", 1),
+                (None, None) => counts.add("pp3_bp4_not_assessed", 1),
+                _ => counts.add("pp3_bp4_neither", 1),
+            }
+        }
     }
     w.flush().map_err(|e| e.to_string())?;
     let mut items = counts.rows();
@@ -916,6 +959,9 @@ pub fn run(a: Args) -> Res<()> {
     items.push(item("known_change_entries_of_the_table_transcripts", known.as_ref().map_or(0, |k| k.entries_read as usize)));
     items.push(item("known_change_transcripts", known.as_ref().map_or(0, |k| k.transcripts())));
     items.push(item("gain_of_function_hgvsp_listed", known.as_ref().map_or(0, |k| k.gain_of_function_entries())));
+    items.push(item("cadd_sv_tables_given", yes_no(cadd.is_some())));
+    items.push(item("cadd_sv_records_read", cadd.as_ref().map_or(0, |t| t.records)));
+    items.push(item("cadd_sv_intervals_scored", cadd.as_ref().map_or(0, |t| t.intervals_scored)));
     write_items(&a.counts, &items)
 }
 

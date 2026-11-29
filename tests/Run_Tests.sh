@@ -129,6 +129,27 @@ nf --action acmg_criteria \
     --gof_hgvsp "$tmp/known/gof.txt"
 diff "$tmp/known/direct.tsv" \
     "$tmp/out/Made_Up_Known_Concepts_ACMG_Criteria.tsv"
+# PP3 and BP4 (29 November 2026): the task with CADD-SV's tables gives what
+# privasv gives directly; then the two CADD-SV tasks with the stand-in caddsv
+python3 -B "$repo/tests/test_acmg_criteria.py" \
+    --write-cadd-fixture "$tmp/cadd"
+privasv acmg-criteria --concepts "$tmp/cadd/Made_Up_Concepts.tsv" \
+    --gene-gate "$tmp/cadd/gate.tsv" \
+    --exon-af "$tmp/cadd/exon_af.tsv.gz" \
+    --repeats "$tmp/cadd/repeats.bed.gz" \
+    --cadd-sv-records "$tmp/cadd/cadd_sv_records.tsv" \
+    --cadd-sv-scores "$tmp/cadd/cadd_sv_scores.tsv.gz" \
+    --out "$tmp/cadd/direct.tsv" --counts "$tmp/cadd/direct.counts"
+nf --action acmg_criteria \
+    --concepts "$tmp/cadd/Made_Up_Concepts.tsv" \
+    --gene_gate "$tmp/cadd/gate.tsv" \
+    --exon_af "$tmp/cadd/exon_af.tsv.gz" \
+    --repeats "$tmp/cadd/repeats.bed.gz" \
+    --cadd_sv_records "$tmp/cadd/cadd_sv_records.tsv" \
+    --cadd_sv_scores "$tmp/cadd/cadd_sv_scores.tsv.gz"
+diff "$tmp/cadd/direct.tsv" \
+    "$tmp/out/Made_Up_Concepts_ACMG_Criteria.tsv"
+bash "$repo/tests/test_cadd_sv.sh" "$tmp/cadd_sv_tasks"
 if ! command -v history_matcher >/dev/null; then
     cargo build --release --manifest-path "$repo/history_matcher/Cargo.toml" \
         --target-dir "$tmp/cargo"

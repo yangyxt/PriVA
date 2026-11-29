@@ -136,6 +136,10 @@ process ACMG_CRITERIA {
     path annotsv
     path known_changes, stageAs: 'known/*'
     path gof_hgvsp
+    // PP3 and BP4: the records table of CADD_SV_INPUT and CADD-SV's score
+    // table (CADD_SV), or [] and []
+    path cadd_sv_records
+    path cadd_sv_scores
 
     output:
     path "${concepts.simpleName}_ACMG_Criteria.tsv", emit: table
@@ -144,6 +148,8 @@ process ACMG_CRITERIA {
     script:
     def scored = annotsv ? "--annotsv \"${annotsv}\"" : ''
     def gof = gof_hgvsp ? "--gof-hgvsp \"${gof_hgvsp}\"" : ''
+    def cadd = (cadd_sv_records && cadd_sv_scores)
+        ? "--cadd-sv-records \"${cadd_sv_records}\" --cadd-sv-scores \"${cadd_sv_scores}\"" : ''
     """
     # PS1 and PM5: each known-change file as its name (without .tsv.gz)=path
     known_args=()
@@ -156,7 +162,7 @@ process ACMG_CRITERIA {
         --concepts "${concepts}" \\
         --gene-gate "${gene_gate}" \\
         --exon-af "${exon_af}" \\
-        --repeats "${repeats}" ${scored} ${gof} \\
+        --repeats "${repeats}" ${scored} ${gof} ${cadd} \\
         \${known_args[@]+"\${known_args[@]}"} \\
         --out "${concepts.simpleName}_ACMG_Criteria.tsv" \\
         --counts "${concepts.simpleName}_ACMG_Criteria_Counts.tsv"

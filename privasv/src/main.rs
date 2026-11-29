@@ -2,6 +2,7 @@
 //! (PriVA-SV): the Nirvana reader, the concept tables, the filters, the
 //! criteria and the classes. One subcommand per Nextflow task.
 mod annotsv;
+mod cadd_sv;
 mod checks;
 mod clinvar;
 mod cnv;
@@ -132,6 +133,8 @@ enum Cmd {
     PrivaPm1Regions(priva_cache::Pm1Args),
     /// VEP's exons, protein position and effect of each record against nmd_projector's
     VepCheck(vep_check::Args),
+    /// CADD-SV's input BED and each listed record's interval and status (for PP3 and BP4)
+    CaddSvInput(cadd_sv::InputArgs),
 }
 
 fn main() {
@@ -175,6 +178,7 @@ fn main() {
         Cmd::SvPhase(a) => phase::run(a),
         Cmd::PrivaPm1Regions(a) => priva_cache::pm1_regions(a),
         Cmd::VepCheck(a) => vep_check::run(a),
+        Cmd::CaddSvInput(a) => cadd_sv::run_input(a),
     };
     if let Err(e) = r {
         eprintln!("privasv: {}", e);

@@ -25,6 +25,8 @@ include { EXPORT_PRIVA_CLINVAR_CACHES } from './modules/acmg_criteria'
 include { BUILD_GENE_GATE } from './modules/acmg_criteria'
 include { BUILD_GOF_LIST } from './modules/acmg_criteria'
 include { ACMG_CRITERIA } from './modules/acmg_criteria'
+include { CADD_SV_INPUT } from './modules/cadd_sv'
+include { CADD_SV } from './modules/cadd_sv'
 include { BUILD_EFFECT_CACHE } from './modules/history_matcher'
 include { BUILD_LARGE_CLINVAR_VCF } from './modules/history_matcher'
 include { BUILD_PROJECTED_EFFECT_CACHE } from './modules/history_matcher'
@@ -214,7 +216,11 @@ workflow {
             file(need('repeats'), checkIfExists: true),
             params.annotsv_table
                 ? file(params.annotsv_table, checkIfExists: true) : [],
-            knownChanges(), gofList())
+            knownChanges(), gofList(),
+            params.cadd_sv_records
+                ? file(params.cadd_sv_records, checkIfExists: true) : [],
+            params.cadd_sv_scores
+                ? file(params.cadd_sv_scores, checkIfExists: true) : [])
     }
     else if( params.action == 'build_gof_list' ) {
         BUILD_GOF_LIST(
@@ -512,10 +518,27 @@ workflow {
             else {
                 changes = nmd.table.map { s, _t -> tuple(s, []) }
             }
+            // PP3 and BP4 (29 November 2026): CADD-SV's PHRED of the kept
+            // records, only with --cadd_sv_env (and its annotations and
+            // images); privasv turns the records into intervals
+            // (CADD_SV_INPUT), the task CADD_SV only runs CADD-SV, and
+            // acmg-criteria matches the PHRED and judges PP3 and BP4;
+            // without CADD-SV both are '.'
+            def cadd
+            if( params.cadd_sv_env ) {
+                cin = CADD_SV_INPUT(vcfs.join(freq.ids))
+                csv = CADD_SV(cin.bed, params.cadd_sv_env,
+                    need('cadd_sv_annotations'), need('cadd_sv_images'))
+                cadd = cin.records.join(csv.scores)
+                counts = counts.mix(cin.counts, csv.counts)
+            }
+            else {
+                cadd = nmd.table.map { s, _t -> tuple(s, [], []) }
+            }
             tissues = (params.pext_tissues || params.cache_bundle)
                 ? files(cache('pext_tissues', 'pext/tissues/*.bw')) : []
             ann = PRIVA_CACHE_ANNOTATION(
-                nmd.table.join(changes).join(freq.ids).join(indexed),
+                nmd.table.join(changes).join(freq.ids).join(indexed).join(cadd),
                 file(cache('domain_spans', 'Ensembl_Domain_Spans.tsv.gz'),
                     checkIfExists: true),
                 file(cache('intolerant_list',

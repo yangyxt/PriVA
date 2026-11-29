@@ -258,11 +258,13 @@ def write_fixture(d):
         o.write("SV7\tmatched\t0.001\t100000\t0.002\t20000\t0\n")
         o.write("SV8\tno_match\t.\t.\t.\t.\t.\n")
     with open(os.path.join(d, "Made_Up_Criteria.tsv"), "w") as o:
-        # PS1 and PM5 (29 November 2026): SV1 gets PM5, SV8 PS1
-        o.write("variant_id\ttranscript_id\tgene_name\tpvs1\tpvs1_label\tpm4\tbp3\tps1\tpm5\n")
-        o.write("SV1\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t2\n")
-        o.write("SV2\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t0\n")
-        o.write("SV8\tT3\tGENEX\t0\tnot_applicable\t2\t0\t3\t0\n")
+        # PS1 and PM5 (29 November 2026): SV1 gets PM5, SV8 PS1; PP3 and BP4
+        # (CADD-SV, the same day): SV8 gets PP3 (no PVS1, protein changed),
+        # SV1 neither (PVS1 met)
+        o.write("variant_id\ttranscript_id\tgene_name\tpvs1\tpvs1_label\tpm4\tbp3\tps1\tpm5\tpp3\tbp4\n")
+        o.write("SV1\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t2\t0\t0\n")
+        o.write("SV2\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t0\t0\t0\n")
+        o.write("SV8\tT3\tGENEX\t0\tnot_applicable\t2\t0\t3\t0\t1\t0\n")
     cache = {"_meta": {}, "genes": {
         "GENEA": {"conditions": {"C1": {"inheritance": {"modes": ["autosomal_dominant"]},
                                         "penetrance": {"statuses": []},
@@ -578,14 +580,15 @@ def check_after_filter_a(out, no_affected_carrier, nirvana=True):
     sv1 = rows[("SV1", "FAM1")]
     assert sv1["class"] == "Pathogenic" and sv1["source"] == "DENOVO", sv1
     assert set(sv1["criteria"].split(";")) == {"PVS1", "PS2", "PM2", "PM5"}, sv1["criteria"]
-    assert (sv1["PS1"], sv1["PM5"]) == ("0", "2"), sv1
+    assert (sv1["PS1"], sv1["PM5"], sv1["PP3"], sv1["BP4"]) == ("0", "2", "0", "0"), sv1
     assert rows[("SV5", "FAM3")]["class"] == "Uncertain significance"
     sv8 = rows[("SV8", "FAM2")]
     # with the JSON, SV8 matches a likely benign ClinVar gain with one star
-    # PS1 from its criteria row; its own ClinVar entry (likely benign, one
-    # star) does not clear it
-    assert sv8["source"] == "MATERNAL" and sv8["criteria"] == ("PS1;PM2;PM4;BP6" if nirvana else "PS1;PM2;PM4"), sv8
-    assert (sv8["PS1"], sv8["PM5"]) == ("3", "0"), sv8
+    # PS1 and PP3 from its criteria row; its own ClinVar entry (likely
+    # benign, one star) does not clear PS1
+    assert sv8["source"] == "MATERNAL" and sv8["criteria"] == (
+        "PS1;PM2;PM4;PP3;BP6" if nirvana else "PS1;PM2;PM4;PP3"), sv8
+    assert (sv8["PS1"], sv8["PM5"], sv8["PP3"], sv8["BP4"]) == ("3", "0", "1", "0"), sv8
     if nirvana:
         cv = {r["variant_id"]: r for r in table(os.path.join(out, "Made_Up_SV_ClinVar_Criteria.tsv"))}
         assert (cv["SV8"]["clinvar_match"], cv["SV8"]["clinvar_entries"], cv["SV8"]["BP6"], cv["SV8"]["PS3"]) == \
@@ -599,8 +602,8 @@ def check_after_filter_a(out, no_affected_carrier, nirvana=True):
         assert first["candidate_tier"] == "strong" and float(first["sort_index"]) > 0.99, first
         cand = table(os.path.join(out, "SV_SV_Candidates.tsv"))
         assert len(cand) == 3, cand
-    # one strong (PS1) and two moderate criteria: likely pathogenic, with or
-    # without BP6
+    # one strong (PS1), two moderate criteria and PP3: likely pathogenic,
+    # with or without BP6
     assert sv8["class"] == "Likely pathogenic", sv8
 
 

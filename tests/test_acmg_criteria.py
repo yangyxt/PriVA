@@ -446,6 +446,125 @@ def write_fixture(folder):
         out.write("\n".join("\t".join(r) for r in PM1_REGIONS) + "\n")
 
 
+# PP3 and BP4 from CADD-SV (29 November 2026): the records table of
+# cadd-sv-input and CADD-SV's score table for twelve of the CASES. Each:
+# variant_id, chrom, start, end, type, size, status, PHRED in the score table
+# (None: no line), expected pp3, bp4 and the start of pp3_bp4_reason. Every
+# other row is missing from the records table.
+CADD_RECORD_COLUMNS = ["variant_id", "chrom", "cadd_sv_start", "cadd_sv_end",
+                       "cadd_sv_type", "size", "cadd_sv_status"]
+CADD_CASES = [
+    ("gate_closed_escapes", "chr5", "100", "400", "DEL", "300", "scored",
+     "7.5", "1", "0", "PHRED 7.5 at or above the PP3 cutoff 5 (DEL 50-499)"),
+    ("escapes_exon_from_stop", "chr5", "100", "2100", "DEL", "2000", "scored",
+     "12", "1", "0", "PHRED 12 at or above the PP3 cutoff 10 (DEL 500-4999)"),
+    ("inframe_small", "chr5", "110", "410", "DEL", "300", "scored",
+     "2.25", "0", "1", "PHRED 2.25 below the BP4 cutoff 4 (DEL 50-499)"),
+    ("pm1_duplication_not_eligible", "chr5", "120", "1120", "DUP", "1000",
+     "scored", "3.0", "0", "1",
+     "PHRED 3.0 below the BP4 cutoff 4 (DUP 500-4999)"),
+    ("inframe_gate_closed", "chr5", "130", "430", "DEL", "300", "scored",
+     "4.5", "0", "0",
+     "PHRED 4.5 between the BP4 cutoff 4 and the PP3 cutoff 5 (DEL 50-499)"),
+    ("stop_decay_expected", "chr5", "140", "440", "DEL", "300", "scored",
+     "30", "0", "0", "PVS1 met"),
+    ("no_change_frame", "chr5", "150", "450", "DEL", "300", "scored",
+     "30", "0", "0", "no protein change"),
+    ("transcript_without_gate", "chr5", "160", "460", "DEL", "300", "scored",
+     "30", ".", ".", "PVS1 not assessed"),
+    ("stop_lost", "chr5", "170", "770", "INV", "600", "scored",
+     "30", ".", ".", "no calibrated cutoff for INV of 600 bases"),
+    ("escapes_exons_common", "chr5", "180", "181", "INS", ".",
+     "scored_insertion_size_unknown", "25", ".", ".",
+     "no calibrated cutoff for INS of unknown size"),
+    ("same_length", "chr5", ".", ".", ".", ".", "not_scored_breakend",
+     None, ".", ".", "no CADD-SV score: breakend"),
+    ("inframe_exon_common", "chr5", "190", "490", "DEL", "300", "scored",
+     None, ".", ".",
+     "no CADD-SV score: its interval is missing from CADD-SV's output"),
+]
+
+
+def write_cadd_fixture(folder):
+    write_fixture(folder)
+    with open(os.path.join(folder, "cadd_sv_records.tsv"), "w") as out:
+        out.write("\t".join(CADD_RECORD_COLUMNS) + "\n")
+        for case in CADD_CASES:
+            out.write("\t".join(case[:7]) + "\n")
+    with gzip.open(os.path.join(folder, "cadd_sv_scores.tsv.gz"), "wt") as out:
+        out.write("##CADD-SV v2.0.4 (GRCh38 coordinates)\n")
+        out.write("#chr\tstart\tend\ttype\tCADD-SV_PHRED\tCADD-SV_score\t"
+                  "length\n")
+        for case in CADD_CASES:
+            if case[7] is not None:
+                out.write("\t".join(case[1:5] + (case[7], "0.5", "1")) + "\n")
+
+
+def run_cadd(folder, out, scores=True):
+    command = [
+        JUDGE, "acmg-criteria",
+        "--concepts", os.path.join(folder, "Made_Up_Concepts.tsv"),
+        "--gene-gate", os.path.join(folder, "gate.tsv"),
+        "--exon-af", os.path.join(folder, "exon_af.tsv.gz"),
+        "--repeats", os.path.join(folder, "repeats.bed.gz"),
+        "--cadd-sv-records", os.path.join(folder, "cadd_sv_records.tsv"),
+        "--out", out, "--counts", out + ".counts"]
+    if scores:
+        command += ["--cadd-sv-scores",
+                    os.path.join(folder, "cadd_sv_scores.tsv.gz")]
+    return subprocess.run(command, capture_output=True, text=True)
+
+
+class CaddSvTests(unittest.TestCase):
+    def test_pp3_and_bp4(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fix = os.path.join(tmp, "fixture")
+            write_cadd_fixture(fix)
+            out = os.path.join(tmp, "out.tsv")
+            result = run_cadd(fix, out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(out) as handle:
+                rows = [l.rstrip("\n").split("\t") for l in handle]
+            col = {n: i for i, n in enumerate(rows[0])}
+            by_name = {r[col["variant_id"]]: r for r in rows[1:]}
+            for case in CADD_CASES:
+                got = by_name[case[0]]
+                self.assertEqual((got[col["pp3"]], got[col["bp4"]]),
+                                 case[8:10], case[0])
+                self.assertTrue(got[col["pp3_bp4_reason"]]
+                                .startswith(case[10]),
+                                (case[0], got[col["pp3_bp4_reason"]]))
+                self.assertEqual(got[col["cadd_sv_phred"]],
+                                 case[7] or ".", case[0])
+            named = {case[0] for case in CADD_CASES}
+            for name, got in by_name.items():
+                if name not in named:
+                    self.assertEqual(
+                        (got[col["pp3"]], got[col["bp4"]],
+                         got[col["cadd_sv_status"]]),
+                        (".", ".", "not_in_cadd_sv_records"), name)
+            self.assertEqual(by_name["inframe_exon_common"][
+                col["cadd_sv_status"]], "not_in_cadd_sv_output")
+            with open(out + ".counts") as handle:
+                c = dict(l.rstrip("\n").split("\t") for l in handle)
+            self.assertEqual(
+                (c["pp3_met"], c["bp4_met"], c["pp3_bp4_neither"],
+                 c["pp3_bp4_not_assessed"]),
+                ("2", "2", "3", str(len(CASES) - 7)))
+            self.assertEqual(
+                (c["cadd_sv_tables_given"], c["cadd_sv_records_read"],
+                 c["cadd_sv_intervals_scored"]), ("yes", "12", "10"))
+
+    def test_one_table_alone_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fix = os.path.join(tmp, "fixture")
+            write_cadd_fixture(fix)
+            result = run_cadd(fix, os.path.join(tmp, "out.tsv"),
+                              scores=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cadd-sv-scores", result.stderr)
+
+
 def run(folder, out):
     return subprocess.run([
         JUDGE, "acmg-criteria", "--concepts", os.path.join(folder, "Made_Up_Concepts.tsv"),
@@ -597,9 +716,13 @@ class CriteriaTests(unittest.TestCase):
             self.assertEqual(pm1["escapes_exons_common"], (
                 "0", "no functional domain or PM1 region changed"))
             self.assertEqual(pm1["transcript_without_gate"][0], ".")
-            # without --known-changes PS1 and PM5 are not assessed
+            # without --known-changes PS1 and PM5 are not assessed, and
+            # without the CADD-SV tables PP3 and BP4
             self.assertEqual({(r[col["ps1"]], r[col["pm5"]])
                               for r in rows[1:]}, {(".", ".")})
+            self.assertEqual({(r[col["pp3"]], r[col["bp4"]],
+                               r[col["pp3_bp4_reason"]]) for r in rows[1:]},
+                             {(".", ".", "no CADD-SV tables given")})
 
     def test_missing_column_stops(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -621,5 +744,7 @@ if __name__ == "__main__":
         write_fixture(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "--write-known-fixture":
         write_known_fixture(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "--write-cadd-fixture":
+        write_cadd_fixture(sys.argv[2])
     else:
         unittest.main()

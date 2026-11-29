@@ -168,7 +168,8 @@ process VEP_PROTEIN_CHANGE {
 // transcript values of the Nirvana JSON (read for these records through
 // the index), and from all of them PriVA's criteria PVS1, PM4 and BP3; with
 // VEP's protein change (VEP_PROTEIN_CHANGE, or [] without VEP) and the known
-// changes, PS1 and PM5.
+// changes, PS1 and PM5; with the records table of CADD_SV_INPUT and CADD-SV's
+// score table of CADD_SV (or [] and [] without CADD-SV), PP3 and BP4.
 process PRIVA_CACHE_ANNOTATION {
     tag "${stem}"
     publishDir params.outdir, mode: 'copy'
@@ -177,7 +178,8 @@ process PRIVA_CACHE_ANNOTATION {
 
     input:
     tuple val(stem), path(nmd_table), path(protein_change), path(ids),
-        path(nirvana_json), path(nirvana_index)
+        path(nirvana_json), path(nirvana_index), path(cadd_sv_records),
+        path(cadd_sv_scores)
     path domain_spans
     path intolerant_list
     path domain_judgement
@@ -202,6 +204,8 @@ process PRIVA_CACHE_ANNOTATION {
     def pm1 = pm1_regions ? "--pm1-regions \"${pm1_regions}\"" : ''
     def gof = gof_hgvsp ? "--gof-hgvsp \"${gof_hgvsp}\"" : ''
     def change = protein_change ? "--protein-change \"${protein_change}\"" : ''
+    def cadd = (cadd_sv_records && cadd_sv_scores)
+        ? "--cadd-sv-records \"${cadd_sv_records}\" --cadd-sv-scores \"${cadd_sv_scores}\"" : ''
     """
     # PS1 and PM5: each known-change file as its name (without .tsv.gz)=path
     known_args=()
@@ -243,7 +247,7 @@ process PRIVA_CACHE_ANNOTATION {
         --counts "${stem}_Concepts_Counts.tsv"
     privasv acmg-criteria --concepts "${stem}_Concepts.tsv" \\
         --gene-gate "${gene_gate}" --exon-af "${exon_af}" \\
-        --repeats "${repeats}" ${pm1} ${gof} \\
+        --repeats "${repeats}" ${pm1} ${gof} ${cadd} \\
         \${known_args[@]+"\${known_args[@]}"} \\
         --out "${stem}_ACMG_Criteria.tsv" \\
         --counts "${stem}_ACMG_Criteria_Counts.tsv"

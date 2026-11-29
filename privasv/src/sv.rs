@@ -47,6 +47,11 @@
 //!         more (the clinvar-criteria match), as PriVA clears it for a
 //!         variant that is itself a confident pathogenic ClinVar variant;
 //!         a criteria table without the columns gives 0
+//! Since 29 November 2026, second set (user: "Yes, with the gate"):
+//!   PP3, BP4  from the criteria table (acmg-criteria, cadd_sv.rs: CADD-SV
+//!         v2.0's PHRED at the calibrated cutoffs, on rows that change the
+//!         protein without PVS1); supporting; a criteria table without the
+//!         columns, or with '.', gives 0
 //! Inheritance comes from PriVA's condition cache, summed per gene.
 use crate::io::{create, field, put, put_str, read_ids, write_counts, Res, Tsv};
 use clap::Args as ClapArgs;
@@ -395,7 +400,8 @@ pub fn label(name: &str, v: u8) -> String {
     format!("{}_{}", name, suffix)
 }
 
-struct Crit { transcript: String, gene: String, pvs1: u8, pm4: u8, bp3: u8, pm1: u8, pvs1_label: String, ps1: u8, pm5: u8 }
+struct Crit { transcript: String, gene: String, pvs1: u8, pm4: u8, bp3: u8, pm1: u8, pvs1_label: String, ps1: u8, pm5: u8,
+    pp3: u8, bp4: u8 }
 
 /// PriVA clears PS1 for a variant that is itself a confident pathogenic
 /// ClinVar variant (CLNSIG holding 'pathogenic', two stars or more): here the
@@ -427,15 +433,17 @@ pub fn run(a: Args) -> Res<()> {
         // one made before 29 November no ps1 and pm5
         let pm1_col = t.opt_col("pm1");
         let (ps1_col, pm5_col) = (t.opt_col("ps1"), t.opt_col("pm5"));
+        // and one made before 29 November (second set) no pp3 and bp4
+        let (pp3_col, bp4_col) = (t.opt_col("pp3"), t.opt_col("bp4"));
         while let Some(r) = t.row()? {
             let id = field(&r, c[0]).to_string();
             if keep.as_ref().map_or(false, |k| !k.contains(&id)) { continue; }
             let v = |i: usize| field(&r, c[i]).parse::<u8>().unwrap_or(0);
+            let opt = |col: Option<usize>| col.map_or(0, |i| field(&r, i).parse().unwrap_or(0));
             crit.entry(id).or_default().push(Crit { transcript: field(&r, c[1]).into(), gene: field(&r, c[2]).into(),
-                pvs1: v(3), pm4: v(4), bp3: v(5), pm1: pm1_col.map_or(0, |i| field(&r, i).parse().unwrap_or(0)),
+                pvs1: v(3), pm4: v(4), bp3: v(5), pm1: opt(pm1_col),
                 pvs1_label: field(&r, c[6]).into(),
-                ps1: ps1_col.map_or(0, |i| field(&r, i).parse().unwrap_or(0)),
-                pm5: pm5_col.map_or(0, |i| field(&r, i).parse().unwrap_or(0)) });
+                ps1: opt(ps1_col), pm5: opt(pm5_col), pp3: opt(pp3_col), bp4: opt(bp4_col) });
         }
     }
     // ClinVar criteria per record: PS3, BS3, PP5, BP6, and whether the
@@ -504,7 +512,8 @@ pub fn run(a: Args) -> Res<()> {
     let mut out = create(&a.out)?;
     put_str(&mut out, &["variant_id", "family", "transcript_id", "gene_name", "inheritance", "source", "PVS1", "PM4",
         "BP3", "PM2", "BA1", "BS1", "BS2", "PS2", "PM6", "BS4", "criteria", "posterior", "class", "notes", "PS3", "BS3",
-        "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type", "PM1", "PP1", "PM3", "BP2", "PS1", "PM5"])?;
+        "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type", "PM1", "PP1", "PM3", "BP2", "PS1", "PM5",
+        "PP3", "BP4"])?;
     let mut tally: HashMap<String, u64> = HashMap::new();
     let none = Inh::default();
     while let Some(r) = e.row()? {
@@ -519,7 +528,7 @@ pub fn run(a: Args) -> Res<()> {
         let (cis, trans) = phase.get(&(id.clone(), family.clone())).copied().unwrap_or((false, false));
         let rows = crit.get(&id);
         let blank = vec![Crit { transcript: ".".into(), gene: ".".into(), pvs1: 0, pm4: 0, bp3: 0, pm1: 0,
-            pvs1_label: "no_criteria_row".into(), ps1: 0, pm5: 0 }];
+            pvs1_label: "no_criteria_row".into(), ps1: 0, pm5: 0, pp3: 0, bp4: 0 }];
         let own_pathogenic = clears_ps1.contains(&id);
         let rows = rows.map(|v| v.as_slice()).unwrap_or(&blank);
         let mut best: Option<(f64, Vec<String>)> = None;
@@ -535,13 +544,14 @@ pub fn run(a: Args) -> Res<()> {
             let pp1 = segregation.get(&id).map_or(0, |c| crate::pp1::pp1_strength(c, inh, ct));
             let (bp2, pm3) = bp2_pm3(inh, cis, trans, pm2);
             let ps1 = if own_pathogenic { 0 } else { cr.ps1 };
-            let path = [cr.pvs1, cr.pm4, pm2, ps2, pm6, ps3, pp5, cr.pm1, pp1, pm3, ps1, cr.pm5];
-            let ben = [cr.bp3, ba1, bs1, bs2, b4, bs3, bp6, b5, bp2];
+            let path = [cr.pvs1, cr.pm4, pm2, ps2, pm6, ps3, pp5, cr.pm1, pp1, pm3, ps1, cr.pm5, cr.pp3];
+            let ben = [cr.bp3, ba1, bs1, bs2, b4, bs3, bp6, b5, bp2, cr.bp4];
             let post = posterior(&path, &ben);
             let mut names = Vec::new();
             for (n, v) in [("PVS1", cr.pvs1), ("PS1", ps1), ("PS2", ps2), ("PS3", ps3), ("PM1", cr.pm1), ("PM2", pm2),
-                ("PM3", pm3), ("PM4", cr.pm4), ("PM5", cr.pm5), ("PM6", pm6), ("PP1", pp1), ("PP5", pp5), ("BA1", ba1), ("BS1", bs1), ("BS2", bs2),
-                ("BS3", bs3), ("BS4", b4), ("BP2", bp2), ("BP3", cr.bp3), ("BP5", b5), ("BP6", bp6)] {
+                ("PM3", pm3), ("PM4", cr.pm4), ("PM5", cr.pm5), ("PM6", pm6), ("PP1", pp1), ("PP3", cr.pp3), ("PP5", pp5),
+                ("BA1", ba1), ("BS1", bs1), ("BS2", bs2), ("BS3", bs3), ("BS4", b4), ("BP2", bp2), ("BP3", cr.bp3),
+                ("BP4", cr.bp4), ("BP5", b5), ("BP6", bp6)] {
                 if v > 0 { names.push(label(n, v)); }
             }
             let mut notes = vec![format!("PVS1 row: {}", cr.pvs1_label)];
@@ -556,7 +566,8 @@ pub fn run(a: Args) -> Res<()> {
                 if names.is_empty() { ".".into() } else { names.join(";") }, format!("{:.4}", post), class(post).into(), notes.join("; "),
                 ps3.to_string(), bs3.to_string(), pp5.to_string(), bp6.to_string(), b5.to_string(),
                 field(&r, ec[4]).to_string(), field(&r, ec[3]).to_string(), ct.to_string(), cr.pm1.to_string(),
-                pp1.to_string(), pm3.to_string(), bp2.to_string(), ps1.to_string(), cr.pm5.to_string()];
+                pp1.to_string(), pm3.to_string(), bp2.to_string(), ps1.to_string(), cr.pm5.to_string(),
+                cr.pp3.to_string(), cr.bp4.to_string()];
             if best.as_ref().map_or(true, |(b, _)| post > *b) {
                 best = Some((post, row));
             }
@@ -564,7 +575,7 @@ pub fn run(a: Args) -> Res<()> {
         if let Some((post, row)) = best {
             *tally.entry(format!("class:{}", class(post))).or_default() += 1;
             for (name, at) in [("PS2", 13), ("PM6", 14), ("BS2", 12), ("BS4", 15), ("PM1", 28), ("PP1", 29), ("PM3", 30), ("BP2", 31),
-                ("PS1", 32), ("PM5", 33)] {
+                ("PS1", 32), ("PM5", 33), ("PP3", 34), ("BP4", 35)] {
                 *tally.entry(format!("rows_with:{}", name)).or_default() += (row[at] != "0") as u64;
             }
             put(&mut out, &row)?;

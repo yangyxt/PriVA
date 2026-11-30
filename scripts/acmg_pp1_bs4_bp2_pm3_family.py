@@ -201,9 +201,9 @@ def BS4_criteria(
     zeros. Where branches of both strengths fire for a row, 3 wins.
 
     BS4 asks whether a relative's genotype dose contradicts the inherited model
-    given their affected status. Five of the six branches answer that from dose
-    and inheritance alone. Mechanism enters one branch only, and only to decide
-    whether a single contradiction counts as supporting evidence.
+    given their affected status, or whether two affected relatives cannot share
+    the variant as their cause. Every branch answers that from dose, and all but
+    the first from inheritance as well.
 
     GENOTYPE DOSE
     =============
@@ -229,9 +229,12 @@ def BS4_criteria(
 
     Every affected-affected pair and every affected-unaffected pair is examined
     independently, and one qualifying pair anywhere in the family flags the
-    variant. A pair is examined only when both members are callable, the row
-    passes the history gate, and the locus is one both members can be judged
-    on:
+    variant. Branch 1 below needs only both members callable and a locus on
+    an autosome, chrX or chrY: it ignores the history gate and the per-sex
+    model, because a genotyped affected relative without the variant
+    contradicts every model. Every other branch is examined only when both
+    members are callable, the row passes the history gate, and the locus is
+    one both members can be judged on:
 
         autosome    always.
         chrX        for a male, requires x_linked_recessive or
@@ -250,42 +253,44 @@ def BS4_criteria(
     partly penetrant allele contradicts nothing. There is no
     ``HPO_scope_review_required`` gate here, unlike BS1 and BS2.
 
-    THE SIX BRANCHES THAT FIRE
-    ==========================
+    THE FIVE BRANCHES THAT FIRE
+    ===========================
 
-    Affected versus affected, both members carrying this row:
+    Affected versus affected (user decision, 29 November 2026):
 
-        1. one hom, one WT                                          -> BS4
-           No inheritance gate beyond the history and locus gates. No single
-           Mendelian model explains two affected relatives at doses 2 and 0.
-        2. one hom, one het                             -> BS4_Supporting
+        1. one dose >= 1, one dose 0                                -> BS4
+           Any inheritance: no history, model or sex gate. A genotyped
+           affected relative without the variant cannot share it as the
+           cause. A reference call counts as a genotype; a missing call does
+           not.
+        2. one hom, one het                                         -> BS4
            Requires a hom/hemi requirement with no dominant history of any
-           kind, so nothing explains the heterozygote.
-        3. one het, one WT                                          -> BS4
-           Requires dominant-like history, defined below.
+           kind. Two affected children of the same parents would both need
+           two copies; one copy in one of them contradicts the recessive
+           model.
 
     Affected versus unaffected:
 
-        4. affected dose >= 1, unaffected dose >= 2                 -> BS4
+        3. affected dose >= 1, unaffected dose >= 2                 -> BS4
            No inheritance gate. Note the sex normalization above makes a
            healthy male hemizygote on chrX dose 2, so he reaches this branch.
-        5. affected hom, unaffected het                 -> BS4_Supporting
+        4. affected hom, unaffected het                 -> BS4_Supporting
            Requires dominant-like history.
-        6. affected het, unaffected het                 -> BS4_Supporting
+        5. affected het, unaffected het                 -> BS4_Supporting
            Requires dominant-like history.
 
     Every other dose combination yields nothing, by omission rather than by an
-    explicit rule: affected het against affected het, affected hom against
-    unaffected WT, and affected het against unaffected WT are each
-    segregation-compatible with some model.
+    explicit rule: affected het against affected het (both may carry the same
+    two different changes, one on each copy), affected hom against unaffected
+    WT, and affected het against unaffected WT are each segregation-compatible
+    with some model.
 
     "Dominant-like history" is read from ``variant_inheritance``: dominant,
     x_linked_dominant, y_linked or mitochondrial, minus any autosomal-recessive
-    requirement. Two consequences follow. The mitochondrial member is
-    unreachable, because chrM fails the locus test. And x_linked_recessive is
-    not excluded, so a gene carrying both x_linked_recessive and
-    x_linked_dominant history reaches branches 3, 5 and 6, while branch 2
-    treats that same x_linked_recessive history as a biallelic requirement.
+    requirement. The mitochondrial member is unreachable, because chrM fails
+    the locus test. A female is judged on chrX only under x_linked_dominant
+    history, so branch 2 never fires for a female heterozygote under an
+    X-linked recessive model.
 
     Branch 2 also reads ``variant_inheritance`` for the "any dominant history"
     question. All other inputs to BS4 come from the same column — and from
@@ -390,15 +395,7 @@ def BS4_criteria(
     )
     hom_hemi_only = has_hom_hemi_requirement & ~has_any_dominant_history
 
-    # For branch 3 (affected het vs affected WT), require dominant-like with no
-    # biallelic requirement of any kind. X-linked recessive counts as a biallelic
-    # requirement here — if the gene has both x_linked_dominant and x_linked_recessive,
-    # an affected person with zero copies visible may be explained by the recessive route.
-    dominant_compatible_affected_vs_affected = (
-        condition_masks["has_dominant_like"] & ~has_hom_hemi_requirement
-    )
-
-    # For branches 5 & 6 (affected vs unaffected), require dominant-like with no
+    # For branches 4 & 5 (affected vs unaffected), require dominant-like with no
     # *autosomal* biallelic requirement. X-linked recessive is NOT excluded here,
     # because the contradiction is in the affected/unaffected status at the same dose,
     # not in missing genotype data. A female with one X-linked copy being affected
@@ -424,39 +421,35 @@ def BS4_criteria(
         for sample_b in patient_cols[i + 1:]:
             a_alt = patient_alt_counts[sample_a]
             b_alt = patient_alt_counts[sample_b]
+            both_called = patient_called[sample_a] & patient_called[sample_b]
             called = (
-                patient_called[sample_a]
-                & patient_called[sample_b]
+                both_called
                 & valid_model
                 & _sample_has_applicable_model(sample_a)
                 & _sample_has_applicable_model(sample_b)
             )
 
-            hom_wt = (
-                ((a_alt >= 2) & (b_alt == 0))
-                | ((b_alt >= 2) & (a_alt == 0))
+            carrier_noncarrier = (
+                ((a_alt >= 1) & (b_alt == 0))
+                | ((b_alt >= 1) & (a_alt == 0))
             )
             hom_het = (
                 ((a_alt >= 2) & (b_alt == 1))
                 | ((b_alt >= 2) & (a_alt == 1))
             )
-            het_wt = (
-                ((a_alt == 1) & (b_alt == 0))
-                | ((b_alt == 1) & (a_alt == 0))
-            )
 
-            final_criteria = final_criteria | (called & mendelian_locus & hom_wt)
-            supporting_criteria = supporting_criteria | (
+            # Branch 1, any inheritance: an affected relative with a genotype
+            # and no copy of the variant cannot share its cause.
+            final_criteria = final_criteria | (
+                both_called & mendelian_locus & carrier_noncarrier
+            )
+            # Branch 2, recessive-only genes: one affected relative is
+            # homozygous (or a hemizygous male) and another has one copy.
+            final_criteria = final_criteria | (
                 called
                 & mendelian_locus
                 & hom_het
                 & hom_hemi_only
-            )
-            final_criteria = final_criteria | (
-                called
-                & mendelian_locus
-                & het_wt
-                & dominant_compatible_affected_vs_affected
             )
 
     # Patient-control comparisons.

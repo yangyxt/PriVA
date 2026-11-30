@@ -61,66 +61,20 @@ pub fn read_json(path: &str) -> Res<Value> {
     serde_json::from_reader(open(path)?).map_err(|e| format!("{}: {}", path, e))
 }
 
-/// Python's truth of a JSON value.
-fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
-
 /// value.get(key) of an object; an error for any other kind, as in PriVA.
 fn get<'a>(v: &'a Value, key: &str) -> Res<Option<&'a Value>> {
     match v {
         Value::Object(o) => Ok(o.get(key)),
-        _ => Err("a value of PriVA's condition cache is not an object".into()),
+        _ => Err("a value of PriVA's JSON is not an object".into()),
     }
-}
-
-/// (value or {}).get(key)
-fn or_empty_get<'a>(v: Option<&'a Value>, key: &str) -> Res<Option<&'a Value>> {
-    match v { Some(v) if truthy(v) => get(v, key), _ => Ok(None) }
-}
-
-fn word(v: Option<&Value>) -> &str {
-    v.and_then(Value::as_str).unwrap_or("").trim()
 }
 
 /// Whether an included condition of the gene has a curated loss-of-function
-/// assertion (ClinGen's only with sufficient evidence).
+/// assertion (ClinGen's only with sufficient evidence): since privasv 0.17.0
+/// the copy of PriVA's function in the hub (src/hub/conditions.rs), so that
+/// privasv holds one copy of it.
 fn gene_has_lof_mechanism_history(record: &Value) -> Res<bool> {
-    let conditions = match get(record, "conditions")? {
-        Some(c) if truthy(c) => c.as_object().ok_or("a gene's conditions are not an object")?,
-        _ => return Ok(false),
-    };
-    for condition in conditions.values() {
-        let decision = or_empty_get(get(condition, "priva_scope")?, "decision")?;
-        if decision.and_then(Value::as_str) != Some("include") {
-            continue;
-        }
-        let Some(lof) = or_empty_get(get(condition, "pathogenic_mechanisms")?, "LOF")?.filter(|l| truthy(l)) else {
-            continue;
-        };
-        let evidence = match get(lof, "evidence")? {
-            Some(e) if truthy(e) => e.as_array().ok_or("a mechanism's evidence is not a list")?.as_slice(),
-            _ => &[],
-        };
-        for e in evidence {
-            if get(e, "assertion_basis")?.and_then(Value::as_str) != Some("curated") {
-                continue;
-            }
-            if word(get(e, "source")?) == "ClinGen_haploinsufficiency"
-                && word(get(e, "mechanism_confidence")?) != "sufficient_evidence" {
-                continue;
-            }
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(crate::hub::conditions::gene_has_lof_mechanism_history(record))
 }
 
 /// (transcript ID without version, gene ID, gene name), each once, in order.
@@ -304,6 +258,7 @@ mod tests {
         assert!(!has(gene("review", "GenCC", "", "curated")));
         assert!(!has(gene("include", "GenCC", "", "inferred")));
         assert!(!has(json!({"conditions": null})));
-        assert!(gene_has_lof_mechanism_history(&json!({"conditions": {"c": 3}})).is_err());
+        // the hub's copy reads a malformed condition as missing
+        assert!(!has(json!({"conditions": {"c": 3}})));
     }
 }

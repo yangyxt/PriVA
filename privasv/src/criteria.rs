@@ -163,13 +163,13 @@ pub struct Args {
 const EXON_PATHO_AF_THRESHOLD: f64 = 0.01;
 const TEN_PERCENT: f64 = 0.1;
 const LARGE_BASES: i64 = 50;
-const OUT_COLUMNS: [&str; 43] = ["record", "variant_id", "transcript_id", "gene_name", "message_state",
+const OUT_COLUMNS: [&str; 44] = ["record", "variant_id", "transcript_id", "gene_name", "message_state",
     "tree_decay", "tree_frame", "tree_length", "exons_affected", "protein_position", "functional_domain_hit",
     "priva_truncate_fraction", "start_codon_state", "rescue_start_aa", "scan_first_atg", "stop_codon_state",
     "nirvana_start_lost", "nirvana_stop_lost", "lof_mechanism", "gate_sources", "exon_rare_downstream",
     "exon_rare_affected", "large_change", "in_repeat_region", "pm1_region_hit", "pvs1", "pvs1_label", "pvs1_reason",
     "pm4", "bp3", "criteria_basis", "pm1", "pm1_reason", "hgvsp", "ps1", "ps1_reason", "pm5", "pm5_reason",
-    "cadd_sv_status", "cadd_sv_phred", "pp3", "bp4", "pp3_bp4_reason"];
+    "cadd_sv_status", "cadd_sv_phred", "pp3", "bp4", "pp3_bp4_reason", "chrom"];
 const ANNOTSV_COLUMNS: [&str; 4] =
     ["annotsv_acmg_class", "annotsv_ranking_score", "annotsv_ranking_criteria", "annotsv_2a_basis"];
 /// The concept columns read; start_search, rescue_start_aa, scan_first_atg and stop_codon are
@@ -444,8 +444,8 @@ fn nirvana_term(row: &str, consequence: &str, term: &str) -> &'static str {
 /// The judgement columns of all rows, one vector per column.
 #[derive(Default)]
 struct Judgements {
-    /// record, variant_id, transcript_id, gene_name
-    identity: Vec<[String; 4]>,
+    /// record, variant_id, transcript_id, gene_name, chrom
+    identity: Vec<[String; 5]>,
     variant_class: Vec<String>,
     message_state: Vec<&'static str>,
     tree_decay: Vec<&'static str>,
@@ -496,7 +496,7 @@ impl Judgements {
         let (position, affected) = (r.get("protein_position"), r.get("exons_affected"));
         // 'a/L' means one residue when the stop codon is kept, else everything from a on
         let to_end = stop != "kept";
-        self.identity.push(["record", "variant_id", "transcript_id", "gene_name"].map(|c| r.get(c).to_string()));
+        self.identity.push(["record", "variant_id", "transcript_id", "gene_name", "chrom"].map(|c| r.get(c).to_string()));
         self.variant_class.push(r.get("variant_class").to_string());
         self.message_state.push(message_state(decay, frame_text, start, r.get("note")));
         self.most_benign.push(r.get("note").contains(MOST_BENIGN_NOTE));
@@ -884,7 +884,7 @@ pub fn run(a: Args) -> Res<()> {
             or_empty(&c.reason[i]), &pm4, &bp3, c.basis[i], &pm1, &c.pm1_reason[i], or_empty(hgvsp), &ps1,
             judged.as_ref().map_or(EMPTY, |x| or_empty(&x.ps1_reason)), &pm5,
             judged.as_ref().map_or(EMPTY, |x| or_empty(&x.pm5_reason)), &cadd_status, &cadd_phred, &pp3, &bp4,
-            &pp3_bp4_reason];
+            &pp3_bp4_reason, or_empty(&id[4])];
         if a.annotsv.is_some() {
             let values = annotsv.get(or_empty(&id[1]));
             counts.add(if values.is_some() { "annotsv_scored_rows" } else { "annotsv_rows_without_score" }, 1);

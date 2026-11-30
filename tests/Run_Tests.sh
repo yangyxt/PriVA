@@ -210,6 +210,8 @@ nf --action sv_workflow --ped "$tmp/cohort/Made_Up_Cohort.ped" \
     --population_table "$tmp/cohort/Made_Up_Population.tsv" \
     --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
     --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --hgnc_table "$tmp/cohort/Made_Up_HGNC.tsv" --clingen_dosage "$tmp/cohort/Made_Up_ClinGen.tsv" \
+    --loeuf_table "$tmp/cohort/Made_Up_LOEUF.tsv" \
     --judge_memory '1 GB'
 python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv "$tmp/out"
 nf --action sv_workflow --filter_a_source annotation \
@@ -218,6 +220,8 @@ nf --action sv_workflow --filter_a_source annotation \
     --population_table "$tmp/cohort/Made_Up_Population.tsv" \
     --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
     --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --hgnc_table "$tmp/cohort/Made_Up_HGNC.tsv" --clingen_dosage "$tmp/cohort/Made_Up_ClinGen.tsv" \
+    --loeuf_table "$tmp/cohort/Made_Up_LOEUF.tsv" \
     --judge_memory '1 GB'
 python3 -B "$repo/tests/test_cohort_workflows.py" --check-sv-annotation "$tmp/out"
 nf --action keep_rows --keep_rows_table "$tmp/cohort/Made_Up_Criteria.tsv" \
@@ -241,6 +245,8 @@ nf --action sv_class --sv_class_stem Made_Up_SV_Again \
     --frequency_ids "$tmp/out/Made_Up_SV_Frequency_Kept_IDs.txt" \
     --criteria_table "$tmp/out/Made_Up_Criteria_Kept.tsv" \
     --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --hgnc_table "$tmp/cohort/Made_Up_HGNC.tsv" --clingen_dosage "$tmp/cohort/Made_Up_ClinGen.tsv" \
+    --loeuf_table "$tmp/cohort/Made_Up_LOEUF.tsv" \
     --judge_memory '1 GB'
 cmp "$tmp/out/Made_Up_SV_SV_Class.tsv" "$tmp/out/Made_Up_SV_Again_SV_Class.tsv"
 PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
@@ -250,6 +256,8 @@ PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
     --population_table "$tmp/cohort/Made_Up_Population.tsv" \
     --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
     --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --hgnc_table "$tmp/cohort/Made_Up_HGNC.tsv" --clingen_dosage "$tmp/cohort/Made_Up_ClinGen.tsv" \
+    --loeuf_table "$tmp/cohort/Made_Up_LOEUF.tsv" \
     --stix_index "$tmp/cohort/stix_index" \
     --stix_database "$tmp/cohort/stix_samples.ped.db" --judge_memory '1 GB' \
     --stix_jobs 2 --stix_memory '1 GB'
@@ -261,6 +269,8 @@ PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
     --population_table "$tmp/cohort/Made_Up_Population.tsv" \
     --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
     --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --hgnc_table "$tmp/cohort/Made_Up_HGNC.tsv" --clingen_dosage "$tmp/cohort/Made_Up_ClinGen.tsv" \
+    --loeuf_table "$tmp/cohort/Made_Up_LOEUF.tsv" \
     --stix_index "$tmp/cohort/stix_index" --stix_min_reads 5 \
     --stix_database "$tmp/cohort/stix_samples.ped.db" --judge_memory '1 GB' \
     --stix_jobs 2 --stix_memory '1 GB'
@@ -274,6 +284,8 @@ PATH="$tmp/cohort/stand_in_bin:$PATH" nf --action sv_workflow \
     --population_table "$tmp/cohort/Made_Up_Population.tsv" \
     --criteria_table "$tmp/cohort/Made_Up_Criteria.tsv" \
     --gene_inheritance_cache "$tmp/cohort/Made_Up_Condition_Cache.json.gz" \
+    --hgnc_table "$tmp/cohort/Made_Up_HGNC.tsv" --clingen_dosage "$tmp/cohort/Made_Up_ClinGen.tsv" \
+    --loeuf_table "$tmp/cohort/Made_Up_LOEUF.tsv" \
     --stix_index "$tmp/cohort/stix_index" \
     --stix_database "$tmp/cohort/stix_samples.ped.db" \
     --stix_sets "$tmp/cohort/stix_sets.tsv" --stix_copy_index_to "$tmp" \

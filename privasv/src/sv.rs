@@ -52,7 +52,25 @@
 //!         v2.0's PHRED at the calibrated cutoffs, on rows that change the
 //!         protein without PVS1); supporting; a criteria table without the
 //!         columns, or with '.', gives 0
-//! Inheritance comes from PriVA's condition cache, summed per gene.
+//! Since privasv 0.17.0 (user, 29 November 2026: "for each SV-gene pair, we
+//! need to have a consequence evaluation, then LoF/GoF/unknown evaluation, then
+//! inheritance/penetrance evaluation. Our final table should be SV-transcript
+//! level consequence, and the ACMG criteria are also assigned at that level.
+//! But for SV-specific or gene specific ACMG criteria assignment, we only need
+//! to judge once per SV or per gene then broadcast the results."):
+//!   - one row per record, transcript and family (before: the transcript row
+//!     with the highest posterior); a record without a transcript row keeps
+//!     one row without a gene;
+//!   - every inheritance and penetrance criterion (PM2, BS1, BS2, BS4, PP1,
+//!     BP2, PM3, BP5) reads the row's masks from PriVA's gene-condition hub
+//!     (--hub, the tables of mechanism-hub: the row's effect, the gene's
+//!     conditions that effect reaches, their inheritance and penetrance;
+//!     src/hub, copied from PriVA), as PriVA's criteria read
+//!     variant_condition_masks;
+//!   - the record-level evidence (frequency, ClinVar, controls, segregation,
+//!     the family evidence) is read once per record and given to every row of
+//!     the record; the gene-level evidence once per gene, in the hub.
+//! A record without a hub row has no inheritance (all masks false).
 use crate::io::{create, field, put, put_str, read_ids, write_counts, Res, Tsv};
 use clap::Args as ClapArgs;
 use std::collections::{HashMap, HashSet};
@@ -72,9 +90,11 @@ pub struct Args {
     /// Criteria table(s) of acmg_criteria (PVS1, PM4, BP3 per transcript)
     #[arg(long, num_args = 1.., required = true)]
     pub criteria: Vec<String>,
-    /// Gene inheritance table (gene_name and PriVA's condition flags)
-    #[arg(long)]
-    pub inheritance: Option<String>,
+    /// Tables of mechanism-hub (one per cohort file): per record and
+    /// transcript the effect and PriVA's hub columns (variant_inheritance,
+    /// variant_penetrance, the gene's scope rule)
+    #[arg(long, num_args = 1..)]
+    pub hub: Vec<String>,
     /// Table of clinvar-criteria (variant_id, PS3, BS3, PP5, BP6)
     #[arg(long)]
     pub clinvar: Option<String>,
@@ -203,7 +223,7 @@ pub fn tlow(af: Option<f64>, an: Option<f64>, t: f64, alpha: f64) -> Option<bool
     Some(p <= alpha)
 }
 
-// ---- inheritance flags (PriVA's condition masks, per gene) ----
+// ---- inheritance flags: PriVA's condition masks of one SV x transcript row ----
 #[derive(Default, Clone)]
 pub struct Inh {
     pub dominant: bool, pub recessive: bool, pub xlr: bool, pub xld: bool,
@@ -231,22 +251,18 @@ impl Inh {
 
 fn flag(s: &str) -> bool { matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes") }
 
-pub fn load_inheritance(path: &str) -> Res<HashMap<String, Inh>> {
-    let mut t = Tsv::open(path)?;
-    let names = ["has_dominant", "has_recessive", "has_x_linked_recessive", "has_x_linked_dominant",
-        "has_y_linked", "has_mitochondrial", "has_mendelian", "has_non_monogenic", "has_non_mendelian",
-        "has_incomplete_penetrance", "has_complete_penetrance", "scope_review_required"];
-    let gi = t.col("gene_name")?;
-    let ix: Vec<usize> = names.iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
-    let mut m = HashMap::new();
-    while let Some(r) = t.row()? {
-        let f = |i: usize| flag(field(&r, ix[i]));
-        m.insert(field(&r, gi).to_string(), Inh {
-            dominant: f(0), recessive: f(1), xlr: f(2), xld: f(3), y_linked: f(4), mito: f(5), mendelian: f(6),
-            non_monogenic: f(7), non_mendelian: f(8), incomplete: f(9), complete: f(10), scope_review: f(11), known: true,
-        });
+impl Inh {
+    /// The masks of one row from its hub columns (PriVA's
+    /// variant_condition_masks of variant_inheritance and variant_penetrance),
+    /// with the gene's scope rule; a row without hub columns has none.
+    pub fn from_hub(inheritance: &str, penetrance: &str, scope_review: bool) -> Inh {
+        let m = crate::hub::masks::variant_condition_masks(inheritance, penetrance);
+        Inh { dominant: m.has_dominant, recessive: m.has_recessive, xlr: m.has_x_linked_recessive,
+            xld: m.has_x_linked_dominant, y_linked: m.has_y_linked, mito: m.has_mitochondrial, mendelian: m.has_mendelian,
+            non_monogenic: m.has_non_monogenic, non_mendelian: m.has_non_mendelian,
+            incomplete: m.has_incomplete_penetrance, complete: m.has_complete_penetrance, scope_review,
+            known: !inheritance.is_empty() }
     }
-    Ok(m)
 }
 
 // ---- frequency criteria (record level) ----
@@ -315,7 +331,8 @@ pub fn frequency_criteria(f: &Freq, inh: &Inh, ct: &str, control: Option<(f64, f
     let single_copy = (ct == "AUTOSOMAL" && inh.dominant && !inh.recessive) || (ct == "Y" && inh.y_linked);
     let bs2 = gs && pm2 == 0 && ((inh.recessive && hom_hemi) || (single_copy && (carriers || hom_hemi)));
     if !inh.known {
-        notes.push("gene has no inheritance in PriVA's condition cache: gates closed");
+        // the reason (no hub row, gene not in the cache, the hub's basis) is the class row's own note
+        notes.push("no inheritance: the inheritance gates of PM2, BS1 and BS2 closed");
     }
     (pm2, if ba1 { 5 } else { 0 }, if bs1 { 3 } else { 0 }, if bs2 { 3 } else { 0 }, notes.join("; "))
 }
@@ -413,7 +430,8 @@ pub fn own_entry_clears_ps1(classification: &str, stars: &str) -> bool {
 
 pub fn run(a: Args) -> Res<()> {
     let keep: Option<HashSet<String>> = match &a.keep_ids { Some(p) => Some(read_ids(p)?), None => None };
-    let inh_map = match &a.inheritance { Some(p) => load_inheritance(p)?, None => HashMap::new() };
+    // PriVA's hub per record and transcript (the effect, the inheritance and penetrance)
+    let hub = crate::hub::load_hub_table(&a.hub)?;
     // frequency, per record
     let mut freq: HashMap<String, Freq> = HashMap::new();
     let mut t = Tsv::open(&a.frequency)?;
@@ -495,15 +513,17 @@ pub fn run(a: Args) -> Res<()> {
                 female_affected: n(6), female_unaffected: n(7) });
         }
     }
-    // (record, family) -> patients in cis, in trans with a pathogenic variant
-    let mut phase: HashMap<(String, String), (bool, bool)> = HashMap::new();
+    // (record, family, gene) -> patients in cis, in trans with a pathogenic variant of the gene
+    let mut phase: HashMap<(String, String, String), (bool, bool)> = HashMap::new();
     if let Some(p) = &a.phase {
         let mut t = Tsv::open(p)?;
-        let c: Vec<usize> = ["variant_id", "family", "in_cis_pathogenic", "in_trans_pathogenic"].iter().map(|n| t.col(n))
-            .collect::<Res<Vec<_>>>()?;
+        let c: Vec<usize> = ["variant_id", "family", "gene_name", "in_cis_pathogenic", "in_trans_pathogenic"].iter()
+            .map(|n| t.col(n)).collect::<Res<Vec<_>>>()
+            .map_err(|e| format!("{} (a table of sv-phase 0.17.0 or later is needed)", e))?;
         while let Some(r) = t.row()? {
             let n = |i: usize| field(&r, c[i]).parse::<u64>().unwrap_or(0) > 0;
-            phase.insert((field(&r, c[0]).to_string(), field(&r, c[1]).to_string()), (n(2), n(3)));
+            phase.insert((field(&r, c[0]).to_string(), field(&r, c[1]).to_string(), field(&r, c[2]).to_string()),
+                (n(3), n(4)));
         }
     }
     let mut e = Tsv::open(&a.evidence)?;
@@ -513,9 +533,8 @@ pub fn run(a: Args) -> Res<()> {
     put_str(&mut out, &["variant_id", "family", "transcript_id", "gene_name", "inheritance", "source", "PVS1", "PM4",
         "BP3", "PM2", "BA1", "BS1", "BS2", "PS2", "PM6", "BS4", "criteria", "posterior", "class", "notes", "PS3", "BS3",
         "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type", "PM1", "PP1", "PM3", "BP2", "PS1", "PM5",
-        "PP3", "BP4"])?;
+        "PP3", "BP4", "sv_effect", "variant_inheritance", "variant_penetrance", "variant_inheritance_basis"])?;
     let mut tally: HashMap<String, u64> = HashMap::new();
-    let none = Inh::default();
     while let Some(r) = e.row()? {
         let id = field(&r, ec[0]).to_string();
         if keep.as_ref().map_or(false, |k| !k.contains(&id)) { continue; }
@@ -525,15 +544,16 @@ pub fn run(a: Args) -> Res<()> {
         let family = field(&r, ec[1]).to_string();
         let (father, mother) = (field(&r, ec[5]), field(&r, ec[6]));
         let (ps2, pm6) = de_novo(ct, field(&r, ec[3]), field(&r, ec[4]), father, mother, af_zero);
-        let (cis, trans) = phase.get(&(id.clone(), family.clone())).copied().unwrap_or((false, false));
         let rows = crit.get(&id);
         let blank = vec![Crit { transcript: ".".into(), gene: ".".into(), pvs1: 0, pm4: 0, bp3: 0, pm1: 0,
             pvs1_label: "no_criteria_row".into(), ps1: 0, pm5: 0, pp3: 0, bp4: 0 }];
         let own_pathogenic = clears_ps1.contains(&id);
         let rows = rows.map(|v| v.as_slice()).unwrap_or(&blank);
-        let mut best: Option<(f64, Vec<String>)> = None;
+        // one row per transcript: the record-level evidence above is given to each
         for cr in rows {
-            let inh = inh_map.get(&cr.gene).unwrap_or(&none);
+            let cells = hub.get(&(id.clone(), cr.transcript.clone()));
+            let inh = &cells.map_or(Inh::default(), |c| Inh::from_hub(&c.inheritance, &c.penetrance, c.scope_review));
+            let (cis, trans) = phase.get(&(id.clone(), family.clone(), cr.gene.clone())).copied().unwrap_or((false, false));
             let (pm2, ba1, bs1, bs2, note) = match f {
                 Some(f) => frequency_criteria(f, inh, ct, controls.get(&id).copied()),
                 None => (0, 0, 0, 0, "record not in the frequency table".to_string()),
@@ -556,7 +576,14 @@ pub fn run(a: Args) -> Res<()> {
             }
             let mut notes = vec![format!("PVS1 row: {}", cr.pvs1_label)];
             if !note.is_empty() { notes.push(note); }
-            if !inh.known { notes.push("no inheritance known for the gene".into()); }
+            if !inh.known {
+                notes.push(match cells {
+                    None => "no inheritance: no hub row for this record and transcript".to_string(),
+                    Some(c) if !c.known => format!("no inheritance: the gene is not in PriVA's condition cache (hub: {})",
+                        c.inheritance_basis),
+                    Some(c) => format!("no inheritance for this record and gene (hub: {})", c.inheritance_basis),
+                });
+            }
             if own_pathogenic && cr.ps1 > 0 {
                 notes.push("PS1 cleared: the record is itself a pathogenic ClinVar entry with two stars or more".into());
             }
@@ -567,13 +594,13 @@ pub fn run(a: Args) -> Res<()> {
                 ps3.to_string(), bs3.to_string(), pp5.to_string(), bp6.to_string(), b5.to_string(),
                 field(&r, ec[4]).to_string(), field(&r, ec[3]).to_string(), ct.to_string(), cr.pm1.to_string(),
                 pp1.to_string(), pm3.to_string(), bp2.to_string(), ps1.to_string(), cr.pm5.to_string(),
-                cr.pp3.to_string(), cr.bp4.to_string()];
-            if best.as_ref().map_or(true, |(b, _)| post > *b) {
-                best = Some((post, row));
-            }
-        }
-        if let Some((post, row)) = best {
+                cr.pp3.to_string(), cr.bp4.to_string(),
+                cells.map_or(".".to_string(), |c| c.sv_effect.clone()),
+                cells.map_or(String::new(), |c| c.inheritance.clone()),
+                cells.map_or(String::new(), |c| c.penetrance.clone()),
+                cells.map_or(".".to_string(), |c| c.inheritance_basis.clone())];
             *tally.entry(format!("class:{}", class(post))).or_default() += 1;
+            *tally.entry("rows_with_an_inheritance".into()).or_default() += inh.known as u64;
             for (name, at) in [("PS2", 13), ("PM6", 14), ("BS2", 12), ("BS4", 15), ("PM1", 28), ("PP1", 29), ("PM3", 30), ("BP2", 31),
                 ("PS1", 32), ("PM5", 33), ("PP3", 34), ("BP4", 35)] {
                 *tally.entry(format!("rows_with:{}", name)).or_default() += (row[at] != "0") as u64;
@@ -585,7 +612,7 @@ pub fn run(a: Args) -> Res<()> {
     let mut v: Vec<_> = tally.into_iter().map(|(k, n)| (k, n.to_string())).collect();
     v.sort();
     v.insert(0, ("records_with_criteria_rows".into(), crit.len().to_string()));
-    v.insert(1, ("genes_with_inheritance".into(), inh_map.len().to_string()));
+    v.insert(1, ("hub_rows_read".into(), hub.len().to_string()));
     v.insert(2, ("clinvar_table_given".into(), if a.clinvar.is_some() { "yes" } else { "no" }.to_string()));
     v.insert(3, ("bp5_table_given".into(), if a.bp5.is_some() { "yes" } else { "no" }.to_string()));
     let given = |x: &Option<String>| if x.is_some() { "yes" } else { "no" }.to_string();

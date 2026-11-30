@@ -256,12 +256,16 @@ fn named(id: &str) -> Option<&str> {
 pub fn run(a: Args) -> Res<()> {
     let ped = Ped::read(&a.ped)?;
     let mut counts = Tally::default();
-    // family -> gene -> (record, pathogenic, class); and the rows to write, in table order
+    // family -> gene -> (record, pathogenic, class); and the rows to write, in table order. Since privasv 0.17.0
+    // the class table has one row per record, transcript and family: a record is kept once per gene, pathogenic
+    // when any of its rows of the gene is, with its most severe class among them
     let mut by_family: BTreeMap<String, BTreeMap<String, Vec<(String, bool, &'static str)>>> = BTreeMap::new();
-    let mut rows: Vec<(String, String, bool)> = Vec::new();
+    let mut rows: Vec<(String, String, String, bool)> = Vec::new();
+    let mut row_of: HashMap<(String, String, String), usize> = HashMap::new();
     let mut wanted: HashSet<String> = HashSet::new();
     // (family, gene) of the records of class pathogenic or likely pathogenic: where second alleles are looked for
     let mut second_genes: HashSet<(String, String)> = HashSet::new();
+    let severity = |c: &str| match c { "pathogenic" => 3, "likely_pathogenic" => 2, "uncertain" => 1, _ => 0 };
     for path in &a.class {
         let mut t = Tsv::open(path)?;
         let c: Vec<usize> = ["variant_id", "family", "gene_name", "PVS1", "PS3"].iter().map(|n| t.col(n))
@@ -275,14 +279,29 @@ pub fn run(a: Args) -> Res<()> {
             counts.add("class_rows", 1);
             counts.add("class_rows_pathogenic", pathogenic as u64);
             if !gene.is_empty() && gene != "." {
-                by_family.entry(family.clone()).or_default().entry(gene.to_string()).or_default()
-                    .push((id.clone(), pathogenic, class));
+                let list = by_family.entry(family.clone()).or_default().entry(gene.to_string()).or_default();
+                match list.iter_mut().find(|(x, _, _)| *x == id) {
+                    Some(entry) => {
+                        entry.1 |= pathogenic;
+                        if severity(class) > severity(entry.2) {
+                            entry.2 = class;
+                        }
+                    }
+                    None => list.push((id.clone(), pathogenic, class)),
+                }
                 if pathogenic_class(class) {
                     second_genes.insert((family.clone(), gene.to_string()));
                 }
             }
             wanted.insert(id.clone());
-            rows.push((id, family, pathogenic));
+            let key = (id.clone(), family.clone(), gene.to_string());
+            match row_of.get(&key) {
+                Some(i) => rows[*i].3 |= pathogenic,
+                None => {
+                    row_of.insert(key, rows.len());
+                    rows.push((id, family, gene.to_string(), pathogenic));
+                }
+            }
         }
     }
     counts.add("genes_with_a_pathogenic_class_record", second_genes.len() as u64);
@@ -346,8 +365,8 @@ pub fn run(a: Args) -> Res<()> {
                 .push(Small { id: field(&r, ci).to_string(), chrom: field(&r, cc).to_string(), gts, flagged, class });
         }
     }
-    // (record, family) -> patients in cis, in trans, and what decided
-    let mut found: HashMap<(String, String), (u64, u64, Vec<String>)> = HashMap::new();
+    // (record, family, gene) -> patients in cis, in trans, and what decided
+    let mut found: HashMap<(String, String, String), (u64, u64, Vec<String>)> = HashMap::new();
     let in_a_vcf = |id: &str| columns.iter().any(|c| c.contains_key(id));
     for (family, genes) in &by_family {
         let patients: Vec<&Person> = ped.members(family).into_iter().filter(|p| p.phenotype == "2" && in_a_vcf(&p.id)).collect();
@@ -409,7 +428,7 @@ pub fn run(a: Args) -> Res<()> {
                     }
                 }
                 for (id, (phase, partner, kind)) in decided {
-                    let e = found.entry((id.to_string(), family.clone())).or_default();
+                    let e = found.entry((id.to_string(), family.clone(), gene.clone())).or_default();
                     e.0 += matches!(phase, "cis" | "both") as u64;
                     e.1 += matches!(phase, "trans" | "both") as u64;
                     e.2.push(format!("{}:{}:{}", phase, kind, partner));
@@ -422,7 +441,7 @@ pub fn run(a: Args) -> Res<()> {
     // pathogenic or pathogenic SV records and its small variants of class pathogenic, likely pathogenic or
     // uncertain that a patient also carries, with the copy (in every family, also without parents: then the
     // copy is unknown)
-    let mut second: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    let mut second: HashMap<(String, String, String), BTreeSet<String>> = HashMap::new();
     for (family, genes) in &by_family {
         let patients: Vec<&Person> = ped.members(family).into_iter().filter(|p| p.phenotype == "2" && in_a_vcf(&p.id)).collect();
         let text = |id: &str, rec: &Record| -> Option<String> {
@@ -476,7 +495,7 @@ pub fn run(a: Args) -> Res<()> {
                             continue;
                         }
                         let phase = own.phase_with(partner);
-                        if second.entry((own.id.clone(), family.clone())).or_default()
+                        if second.entry((own.id.clone(), family.clone(), gene.clone())).or_default()
                             .insert(format!("{}:{}:{}:{}", phase, kind, class, partner.id)) {
                             counts.add(format!("second_allele_pairs:{}:{}:{}", phase, kind, class), 1);
                         }
@@ -486,21 +505,22 @@ pub fn run(a: Args) -> Res<()> {
         }
     }
     let mut out = create(&a.out)?;
-    put_str(&mut out, &["variant_id", "family", "is_pathogenic", "in_cis_pathogenic", "in_trans_pathogenic", "phase_partners",
-        "second_alleles"])?;
+    put_str(&mut out, &["variant_id", "family", "gene_name", "is_pathogenic", "in_cis_pathogenic", "in_trans_pathogenic",
+        "phase_partners", "second_alleles"])?;
     for name in ["rows", "rows_in_cis_with_a_pathogenic_variant", "rows_in_trans_with_a_pathogenic_variant",
         "rows_with_a_second_allele", "rows_with_a_likely_pathogenic_second_allele_in_trans"] {
         counts.add(name, 0);
     }
-    for (id, family, pathogenic) in rows {
-        let (cis, trans, mut partners) = found.remove(&(id.clone(), family.clone())).unwrap_or_default();
+    for (id, family, gene, pathogenic) in rows {
+        let key = (id.clone(), family.clone(), gene.clone());
+        let (cis, trans, mut partners) = found.remove(&key).unwrap_or_default();
         partners.sort();
-        let seconds = second.get(&(id.clone(), family.clone()));
+        let seconds = second.get(&key);
         let in_trans = seconds.is_some_and(|s| s.iter().any(|e| {
             let p: Vec<&str> = e.splitn(4, ':').collect();
             matches!(p[0], "trans" | "both") && pathogenic_class(p.get(2).copied().unwrap_or(""))
         }));
-        put_str(&mut out, &[&id, &family, if pathogenic { "yes" } else { "no" }, &cis.to_string(), &trans.to_string(),
+        put_str(&mut out, &[&id, &family, &gene, if pathogenic { "yes" } else { "no" }, &cis.to_string(), &trans.to_string(),
             &if partners.is_empty() { ".".to_string() } else { partners.join(";") },
             &seconds.map_or(".".to_string(), |s| s.iter().cloned().collect::<Vec<_>>().join(";"))])?;
         counts.add("rows", 1);
@@ -558,9 +578,10 @@ mod tests {
         fs::write(f("ped"), "F1 child father mother 2 2\nF1 father 0 0 1 1\nF1 mother 0 0 2 1\nF2 solo 0 0 1 2\n").unwrap();
         let head = "variant_id\tfamily\tgene_name\tPVS1\tPS3\n";
         // G1: LOF from the father (pathogenic), VUS from the mother: trans. G2: a VUS with a pathogenic small variant
-        // from the same parent: cis. G3: a VUS alone. F2 has no parents and unphased genotypes.
-        fs::write(f("class.tsv"), format!("{}LOF\tF1\tG1\t4\t0\nVUS\tF1\tG1\t0\t0\nVUS2\tF1\tG2\t0\t0\nALONE\tF1\tG3\t0\t0\n\
-            LOF\tF2\tG1\t4\t0\nVUS\tF2\tG1\t0\t0\n", head)).unwrap();
+        // from the same parent: cis. G3: a VUS alone. F2 has no parents and unphased genotypes. Since privasv 0.17.0
+        // one class row per transcript: VUS also touches G4, where it has no partner, and LOF has two G1 rows
+        fs::write(f("class.tsv"), format!("{}LOF\tF1\tG1\t4\t0\nLOF\tF1\tG1\t0\t0\nVUS\tF1\tG1\t0\t0\nVUS\tF1\tG4\t0\t0\n\
+            VUS2\tF1\tG2\t0\t0\nALONE\tF1\tG3\t0\t0\nLOF\tF2\tG1\t4\t0\nVUS\tF2\tG1\t0\t0\n", head)).unwrap();
         fs::write(f("in.vcf"), "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tchild\tfather\tmother\tsolo\n\
             chr1\t100\tLOF\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=200\tGT\t0/1\t0/1\t0/0\t0/1\n\
             chr1\t300\tVUS\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=400\tGT\t0/1\t0/0\t0/1\t0/1\n\
@@ -573,13 +594,17 @@ mod tests {
             small_variant_gene_column: "SYMBOL".into(), small_variant_class_column: "ACMG_class".into(),
             keep_failed_calls: false, out: f("out.tsv"), counts: f("counts.tsv") }).unwrap();
         let out = fs::read_to_string(f("out.tsv")).unwrap();
-        let row = |id: &str, fam: &str| out.lines().find(|l| l.starts_with(&format!("{}\t{}\t", id, fam))).unwrap().to_string();
-        // no class column in these class tables: no second alleles
-        assert_eq!(row("LOF", "F1"), "LOF\tF1\tyes\t0\t0\t.\t.");
-        assert_eq!(row("VUS", "F1"), "VUS\tF1\tno\t0\t1\ttrans:sv:LOF\t.");
-        assert_eq!(row("VUS2", "F1"), "VUS2\tF1\tno\t1\t0\tcis:small:chr2:900:A-T\t.");
-        assert_eq!(row("ALONE", "F1"), "ALONE\tF1\tno\t0\t0\t.\t.");
-        assert_eq!(row("VUS", "F2"), "VUS\tF2\tno\t0\t0\t.\t.");
+        let row = |id: &str, fam: &str, gene: &str| out.lines()
+            .find(|l| l.starts_with(&format!("{}\t{}\t{}\t", id, fam, gene))).unwrap().to_string();
+        // no class column in these class tables: no second alleles; one row per record, family and gene (LOF's two
+        // G1 rows give one, pathogenic as one of them is)
+        assert_eq!(row("LOF", "F1", "G1"), "LOF\tF1\tG1\tyes\t0\t0\t.\t.");
+        assert_eq!(out.lines().filter(|l| l.starts_with("LOF\tF1\t")).count(), 1, "{}", out);
+        assert_eq!(row("VUS", "F1", "G1"), "VUS\tF1\tG1\tno\t0\t1\ttrans:sv:LOF\t.");
+        assert_eq!(row("VUS", "F1", "G4"), "VUS\tF1\tG4\tno\t0\t0\t.\t.");
+        assert_eq!(row("VUS2", "F1", "G2"), "VUS2\tF1\tG2\tno\t1\t0\tcis:small:chr2:900:A-T\t.");
+        assert_eq!(row("ALONE", "F1", "G3"), "ALONE\tF1\tG3\tno\t0\t0\t.\t.");
+        assert_eq!(row("VUS", "F2", "G1"), "VUS\tF2\tG1\tno\t0\t0\t.\t.");
         let counts = fs::read_to_string(f("counts.tsv")).unwrap();
         for line in ["families_assessed\t1", "families_without_parents_or_phased_genotypes\t1", "small_variants_pathogenic\t1",
             "rows_in_trans_with_a_pathogenic_variant\t1", "rows_in_cis_with_a_pathogenic_variant\t1"] {

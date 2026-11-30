@@ -19,6 +19,7 @@ mod gate;
 mod gnomad;
 mod gt;
 mod gtf;
+mod hub;
 mod io;
 mod join;
 mod known;
@@ -80,8 +81,9 @@ enum Cmd {
     PrivaClinvarTranscripts(priva_cache::TranscriptArgs),
     /// Gene gate of PVS1, one row per transcript
     GeneGate(gate::Args),
-    /// Inheritance flags per gene from PriVA's condition cache
-    GeneInheritance(tables::Args),
+    /// PriVA's gene-condition hub per SV and transcript: the effect (LoF, GoF,
+    /// unknown), the conditions it reaches, the inheritance and penetrance
+    MechanismHub(hub::Args),
     /// STRchive's loci as a table
     StrchiveTable(tables::Args),
     /// Lost stretch of each nmd_projector row against the domain spans
@@ -152,7 +154,7 @@ fn main() {
         Cmd::PrivaClinvarExons(a) => priva_cache::clinvar_exons(a),
         Cmd::PrivaClinvarTranscripts(a) => priva_cache::clinvar_transcripts(a),
         Cmd::GeneGate(a) => gate::run(a),
-        Cmd::GeneInheritance(a) => tables::gene_inheritance(a),
+        Cmd::MechanismHub(a) => hub::run(a),
         Cmd::StrchiveTable(a) => tables::strchive(a),
         Cmd::DomainLookup(a) => domains::run(a),
         Cmd::ExpressionLookup(a) => expression::run(a),

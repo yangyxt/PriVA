@@ -42,22 +42,36 @@ process STRCHIVE_TABLE {
     """
 }
 
-process GENE_INHERITANCE_TABLE {
+process MECHANISM_HUB {
     publishDir params.outdir, mode: 'copy'
+    memory params.judge_memory
+    time params.judge_time
 
     input:
-    path cache
+    path criteria, stageAs: 'criteria/*'
+    path condition_cache
+    path hgnc_table
+    path clingen_dosage
+    path loeuf_table
 
     output:
-    path "Gene_Inheritance.tsv", emit: table
+    path "Mechanism_Hub.tsv", emit: table
+    path "Mechanism_Hub_Counts.tsv", emit: counts
 
     script:
-    // PriVA's condition cache (hpo_condition_mechanism_cache.json.gz),
-    // summed per gene: a flag is set when any retained condition of the
-    // gene has it; scope review when any condition is kept for review
+    // PriVA's gene-condition hub copied into privasv (src/hub; user, 29
+    // November 2026): for every SV x transcript row of the criteria tables
+    // the effect (LoF by default, GoF for a protein-level in-frame
+    // elongation, unknown where the consequence could not be judged), the
+    // gene's conditions that effect reaches, and the row's inheritance and
+    // penetrance, which every inheritance-based criterion reads. PriVA's own
+    // files: the condition cache, the HGNC table, the hg19 ClinGen dosage
+    // table and the LOEUF table (PriVA data/)
     """
-    privasv gene-inheritance --json "${cache}" \\
-        --out Gene_Inheritance.tsv
+    privasv mechanism-hub --criteria criteria/* \\
+        --condition-cache "${condition_cache}" --hgnc-table "${hgnc_table}" \\
+        --clingen-dosage "${clingen_dosage}" --loeuf-table "${loeuf_table}" \\
+        --out Mechanism_Hub.tsv --counts Mechanism_Hub_Counts.tsv
     """
 }
 

@@ -53,7 +53,7 @@ include { WORKFLOW_REPORT } from './modules/cohort_steps'
 include { KEEP_ROWS } from './modules/cohort_steps'
 include { CNV_CONCAT } from './modules/cohort_inputs'
 include { STRCHIVE_TABLE } from './modules/cohort_inputs'
-include { GENE_INHERITANCE_TABLE } from './modules/cohort_inputs'
+include { MECHANISM_HUB } from './modules/cohort_inputs'
 include { STIX_ANNOTATE } from './modules/stix'
 include { STIX_EXCORD } from './modules/stix'
 include { STIX_GIGGLE_INDEX } from './modules/stix'
@@ -81,6 +81,27 @@ def cache(name, in_bundle) {
         error "--${name} or --cache_bundle is required for --action ${params.action}"
     }
     return "${params.cache_bundle}/${in_bundle}"
+}
+
+// PriVA's gene-condition hub (privasv mechanism-hub) over the criteria
+// tables: each SV x transcript row's effect and the inheritance and
+// penetrance the class and ranking steps read. PriVA's own four files, each
+// its own parameter or the bundle's copy of PriVA's data/ file. A named
+// workflow, because Nextflow calls a task only from a workflow.
+workflow MECHANISM_HUB_TABLE {
+    take:
+    criteria
+
+    main:
+    hub = MECHANISM_HUB(criteria,
+        file(cache('gene_inheritance_cache', 'hpo_condition_mechanism_cache.json.gz'), checkIfExists: true),
+        file(cache('hgnc_table', 'hgnc_non_alt_loci_set_sha256_890b18743cc8.tsv'), checkIfExists: true),
+        file(cache('clingen_dosage', 'gene_dosage_sensitivity.hg19.tsv'), checkIfExists: true),
+        file(cache('loeuf_table', 'loeuf_dataset.tsv.gz'), checkIfExists: true))
+
+    emit:
+    table = hub.table
+    counts = hub.counts
 }
 
 // PriVA's PM1 regions for the criteria task: --pm1_regions, or the
@@ -452,11 +473,6 @@ workflow {
         // nmd_projector, the PriVA cache annotations and the class, on the
         // records the STIX filter kept. Without --nmd_repo the class step
         // still takes ready criteria tables (--criteria_table).
-        inh = ((params.nmd_repo || params.criteria_table)
-                && (params.gene_inheritance_cache || params.cache_bundle))
-            ? GENE_INHERITANCE_TABLE(file(cache('gene_inheritance_cache',
-                'hpo_condition_mechanism_cache.json.gz'),
-                checkIfExists: true)).table : []
         classInput = evidence.join(freq.table).join(freq.ids).join(clinvar)
             .join(con.table).join(pp1)
         small = params.small_variant_tables
@@ -557,14 +573,23 @@ workflow {
             classed = true
         }
         if( classed ) {
-            // the class without the phase, the phase of all files
-            // together, then the class again with BP2 and PM3
-            draft = SV_CLASSIFY_BEFORE_PHASE(classInput, criteria, inh, bp5,
+            // PriVA's hub for every SV x transcript row of all files, then
+            // the class without the phase, the phase of all files together,
+            // then the class again with BP2 and PM3
+            // (without --gene_inheritance_cache or --cache_bundle no hub:
+            // no row has an inheritance)
+            hubTable = []
+            if( params.gene_inheritance_cache || params.cache_bundle ) {
+                hub = MECHANISM_HUB_TABLE(criteria)
+                hubTable = hub.table
+                counts = counts.mix(hub.counts)
+            }
+            draft = SV_CLASSIFY_BEFORE_PHASE(classInput, criteria, hubTable, bp5,
                 [], 'Before_Phase')
             ph = SV_PHASE(draft.table.map { _s, f -> f }.collect(),
                 genotypes.map { _s, v, _i -> v }.collect(), ped, small,
                 params.workflow_name ?: 'SV')
-            cls = SV_CLASSIFY(classInput, criteria, inh, bp5, ph.table, '')
+            cls = SV_CLASSIFY(classInput, criteria, hubTable, bp5, ph.table, '')
             counts = counts.mix(ph.counts, cls.counts)
         }
         // PriVA's ranking per family over all files, and the candidates
@@ -572,7 +597,7 @@ workflow {
             gv = GENE_VALUES(indexed)
             rk = SV_RANK(cls.table.map { _s, f -> f }.collect(),
                 freq.table.map { _s, f -> f }.collect(),
-                gv.table.collect(), inh,
+                gv.table.collect(),
                 params.phenotype_genes_dir
                     ? file(params.phenotype_genes_dir, type: 'dir',
                         checkIfExists: true) : [],
@@ -686,13 +711,11 @@ workflow {
             file(need('family_evidence'), checkIfExists: true),
             file(need('frequency_table'), checkIfExists: true),
             file(need('frequency_ids'), checkIfExists: true)))
-        inh = params.gene_inheritance_cache
-            ? GENE_INHERITANCE_TABLE(file(params.gene_inheritance_cache,
-                checkIfExists: true)).table : []
+        criteria = channel.fromPath(need('criteria_table'), checkIfExists: true).collect()
+        hub = MECHANISM_HUB_TABLE(criteria)
         SV_CLASSIFY(rows.map { s, e, f, i ->
                 tuple(s, e, f, i, [], [], []) },
-            channel.fromPath(need('criteria_table'),
-                checkIfExists: true).collect(), inh, [], [], '')
+            criteria, hub.table, [], [], '')
     }
     else if( params.action == 'stix_index' ) {
         // STIX index of public 1000 Genomes high-coverage samples

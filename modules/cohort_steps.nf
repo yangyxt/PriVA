@@ -265,7 +265,7 @@ process SV_CLASSIFY {
     tuple val(stem), path(evidence), path(frequency), path(ids),
         path(clinvar), path(controls), path(pp1)
     path criteria, stageAs: 'criteria/*'
-    path inheritance
+    path hub
     path bp5
     path phase
     val kind
@@ -275,7 +275,9 @@ process SV_CLASSIFY {
     path "${stem}_SV_Class${kind ? '_' + kind : ''}_Counts.tsv", emit: counts
 
     script:
-    def inh = inheritance ? "--inheritance \"${inheritance}\"" : ''
+    // one row per record, transcript and family; the inheritance of each
+    // row from MECHANISM_HUB (PriVA's hub)
+    def inh = hub ? "--hub \"${hub}\"" : ''
     def cv = clinvar ? "--clinvar \"${clinvar}\"" : ''
     def b5 = bp5 ? "--bp5 \"${bp5}\"" : ''
     def con = controls ? "--controls \"${controls}\"" : ''

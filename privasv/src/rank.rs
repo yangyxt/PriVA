@@ -30,12 +30,16 @@
 //!                              one lost copy is not known to cause
 //!                              disease in that gene
 //! PriVA's expression factor (pext) is left out (user: "no pext for now").
-//! "One lost copy can cause disease" for SV records: the gene has a
-//! dominant condition in PriVA's condition cache, or it is
-//! haploinsufficient (ClinGen dosage "sufficient evidence", or gnomAD LOEUF
-//! below 0.35: PriVA's own fallback), or on chrX a male proband with an
-//! X-linked condition or a female proband with an X-linked dominant one.
-//! Rows are ordered per family by sort_index, then posterior, then record.
+//! "One lost copy can cause disease" for SV records: the row's inheritance
+//! (since privasv 0.17.0 the masks of the row itself, from PriVA's
+//! gene-condition hub: the gene's conditions the row's effect reaches; the
+//! class table's variant_inheritance and variant_penetrance) is dominant, or
+//! the gene is haploinsufficient (ClinGen dosage "sufficient evidence", or
+//! gnomAD LOEUF below 0.35: PriVA's own fallback), or on chrX a male proband
+//! with an X-linked condition or a female proband with an X-linked dominant
+//! one. The class table has one row per record, transcript and family; each
+//! row is ranked. Rows are ordered per family by sort_index, then posterior,
+//! then record.
 //!
 //! Candidates, a first mechanical shortlist per family (no phenotype text
 //! is read; the phenotype enters only through the gene bonus):
@@ -62,7 +66,7 @@
 //!                                   likely pathogenic
 //! and every family's first --top rows are listed whatever their tier.
 use crate::io::{create, field, put_str, write_counts, Res, Tsv};
-use crate::sv::{load_inheritance, lower, upper, Inh};
+use crate::sv::{lower, upper, Inh};
 use crate::text::Tally;
 use clap::Args as ClapArgs;
 use std::collections::{HashMap, HashSet};
@@ -84,9 +88,6 @@ pub struct Args {
     /// Gene tables of nirvana-query --section genes (GENE_FIELDS)
     #[arg(long, num_args = 1..)]
     pub genes: Vec<String>,
-    /// Gene inheritance table (gene_name and PriVA's condition flags)
-    #[arg(long)]
-    pub inheritance: Option<String>,
     /// Tables of cohort-controls: the cohort's own unaffected people per record
     #[arg(long, num_args = 1..)]
     pub controls: Vec<String>,
@@ -167,7 +168,6 @@ struct Gene {
 }
 
 pub fn run(a: Args) -> Res<()> {
-    let inh_map = match &a.inheritance { Some(p) => load_inheritance(p)?, None => HashMap::new() };
     let dispensable = gene_list(&a.dispensable_genes)?;
     let relevant = gene_list(&a.relevant_genes)?;
     let mut genes: HashMap<String, Gene> = HashMap::new();
@@ -202,16 +202,18 @@ pub fn run(a: Args) -> Res<()> {
             cohort_controls.insert(field(&r, c[0]).to_string(), (num(field(&r, c[1])), num(field(&r, c[2])), num(field(&r, c[3]))));
         }
     }
-    // (record, family) -> the second alleles of sv-phase (phase:kind:class:id entries)
-    let mut seconds: HashMap<(String, String), String> = HashMap::new();
+    // (record, family, gene) -> the second alleles of sv-phase (phase:kind:class:id entries)
+    let mut seconds: HashMap<(String, String, String), String> = HashMap::new();
     if let Some(p) = &a.phase {
         let mut t = Tsv::open(p)?;
         let (ci, cf) = (t.col("variant_id")?, t.col("family")?);
-        let cs = t.col("second_alleles").map_err(|e| format!("{} (a table of sv-phase 0.12.0 or later is needed)", e))?;
+        let need = |e: String| format!("{} (a table of sv-phase 0.17.0 or later is needed)", e);
+        let (cg, cs) = (t.col("gene_name").map_err(need)?, t.col("second_alleles").map_err(need)?);
         while let Some(r) = t.row()? {
             let s = field(&r, cs);
             if !s.is_empty() && s != "." {
-                seconds.insert((field(&r, ci).to_string(), field(&r, cf).to_string()), s.to_string());
+                seconds.insert((field(&r, ci).to_string(), field(&r, cf).to_string(), field(&r, cg).to_string()),
+                    s.to_string());
             }
         }
     }
@@ -273,7 +275,6 @@ pub fn run(a: Args) -> Res<()> {
             phenotype.insert(f, (by, top));
         }
     }
-    let none = Inh::default();
     let mut counts = Tally::default();
     // family -> (sort index, posterior, record, cells)
     let mut by_family: HashMap<String, Vec<(f64, f64, String, Vec<String>, &'static str)>> = HashMap::new();
@@ -285,7 +286,9 @@ pub fn run(a: Args) -> Res<()> {
         let (het, two) = (zyg == "het", zyg == "hom_or_hemi");
         let male = at("proband_sex") == "1";
         let x = at("chrom_type") == "X";
-        let inh = inh_map.get(gene).unwrap_or(&none);
+        // the row's own masks (PriVA's hub; a class table before privasv 0.17.0 has none)
+        let cell = |n: &str| c.get(n).map_or("", |i| field(r, *i));
+        let inh = &Inh::from_hub(cell("variant_inheritance"), cell("variant_penetrance"), false);
         let hi = genes.get(gene).is_some_and(|g| g.haploinsufficient);
         let one_copy_enough = inh.dominant || hi || (x && male && (inh.xlr || inh.xld)) || (x && !male && inh.xld);
         let lof = at("PVS1").parse::<u8>().unwrap_or(0) > 0;
@@ -304,7 +307,7 @@ pub fn run(a: Args) -> Res<()> {
             None => (1.0, ".".to_string()),
         };
         // the gene's other variants in this family's patients: (copy, kind, class)
-        let second_text = seconds.get(&(id.to_string(), family.to_string()));
+        let second_text = seconds.get(&(id.to_string(), family.to_string(), gene.to_string()));
         let partners: Vec<(&str, &str, &str)> = second_text.map(|s| s.split(';').filter_map(|e| {
             let p: Vec<&str> = e.splitn(4, ':').collect();
             (p.len() == 4).then(|| (p[0], p[1], p[2]))
@@ -431,18 +434,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("privasv_rank_{}", std::process::id()));
         std::fs::create_dir_all(dir.join("ph").join("F1_1")).unwrap();
         let f = |n: &str| dir.join(n).to_str().unwrap().to_string();
-        let head = "variant_id\tfamily\tgene_name\tPVS1\tposterior\tclass\tproband_zygosity\tproband_sex\tchrom_type";
+        // each row's inheritance from PriVA's hub (sv-class 0.17.0 carries variant_inheritance, variant_penetrance)
+        let head = "variant_id\tfamily\tgene_name\tPVS1\tposterior\tclass\tproband_zygosity\tproband_sex\tchrom_type\t\
+            variant_inheritance\tvariant_penetrance";
         std::fs::write(f("class.tsv"), format!("{}\n\
-            A\tF1\tDOM\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\n\
-            B\tF1\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\n\
-            C\tF1\tREC\t4\t0.9500\tLikely pathogenic\thom_or_hemi\t2\tAUTOSOMAL\n\
-            D\tF1\tHI\t0\t0.6000\tUncertain significance\thet\t2\tAUTOSOMAL\n\
-            E\tF1\tNONE\t0\t0.1000\tUncertain significance\thet\t2\tAUTOSOMAL\n\
-            G\tF2\tHI\t4\t0.9900\tLikely pathogenic\thet\t1\tAUTOSOMAL\n", head)).unwrap();
-        std::fs::write(f("inh.tsv"), "gene_name\thas_dominant\thas_recessive\thas_x_linked_recessive\thas_x_linked_dominant\t\
-            has_y_linked\thas_mitochondrial\thas_mendelian\thas_non_monogenic\thas_non_mendelian\thas_incomplete_penetrance\t\
-            has_complete_penetrance\tscope_review_required\n\
-            DOM\t1\t0\t0\t0\t0\t0\t1\t0\t0\t0\t0\t0\nREC\t0\t1\t0\t0\t0\t0\t1\t0\t0\t0\t0\t0\n").unwrap();
+            A\tF1\tDOM\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\tdominant\t\n\
+            B\tF1\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\trecessive\t\n\
+            C\tF1\tREC\t4\t0.9500\tLikely pathogenic\thom_or_hemi\t2\tAUTOSOMAL\trecessive\t\n\
+            D\tF1\tHI\t0\t0.6000\tUncertain significance\thet\t2\tAUTOSOMAL\t\t\n\
+            E\tF1\tNONE\t0\t0.1000\tUncertain significance\thet\t2\tAUTOSOMAL\t\t\n\
+            G\tF2\tHI\t4\t0.9900\tLikely pathogenic\thet\t1\tAUTOSOMAL\t\t\n", head)).unwrap();
         std::fs::write(f("genes.tsv"), "gene_name\tloeuf\tpli\thaploinsufficiency\nHI\t0.2\t1\t.\nREC\t1.2\t0\t.\n\
             DOM\t0.9\t0\tsufficient evidence suggesting dosage sensitivity is associated with clinical phenotype\n").unwrap();
         std::fs::write(f("freq.tsv"), "variant_id\tgnomad_sv_status\tgnomad_sv_af\tgnomad_sv_an\tgnomad_sv_homozygotes\n\
@@ -451,7 +452,7 @@ mod tests {
         std::fs::write(f("ph/F1_1/F1_1.gene_ranked.tsv"), "gene_symbol\ttotal_score\nREC\t8\nDOM\t0.08\n").unwrap();
         std::fs::write(f("ph/F10_1.gene_ranked.tsv"), "gene_symbol\ttotal_score\nDOM\t9\n").unwrap();
         run(Args { class: vec![f("class.tsv")], frequency: vec![f("freq.tsv")], genes: vec![f("genes.tsv")], controls: vec![],
-            inheritance: Some(f("inh.tsv")), phenotype_genes_dir: Some(f("ph")), dispensable_genes: None,
+            phenotype_genes_dir: Some(f("ph")), dispensable_genes: None,
             relevant_genes: None, phase: None, top: 2, out: f("ranked.tsv"), out_candidates: f("candidates.tsv"),
             counts: f("counts.tsv") }).unwrap();
         let text = std::fs::read_to_string(f("ranked.tsv")).unwrap();
@@ -484,7 +485,7 @@ mod tests {
         std::fs::write(f("controls.tsv"), "variant_id\tcontrol_AC\tcontrol_AN\tcontrol_AF\tcontrol_nhomalt\n\
             A\t30\t150\t0.200000\t4\nB\t1\t150\t0.006667\t0\n").unwrap();
         run(Args { class: vec![f("class.tsv")], frequency: vec![f("freq.tsv")], genes: vec![f("genes.tsv")],
-            controls: vec![f("controls.tsv")], inheritance: Some(f("inh.tsv")), phenotype_genes_dir: Some(f("ph")),
+            controls: vec![f("controls.tsv")], phenotype_genes_dir: Some(f("ph")),
             dispensable_genes: None, relevant_genes: None, phase: None, top: 2, out: f("ranked2.tsv"),
             out_candidates: f("candidates2.tsv"), counts: f("counts2.tsv") }).unwrap();
         let text = std::fs::read_to_string(f("ranked2.tsv")).unwrap();
@@ -502,19 +503,20 @@ mod tests {
         // second alleles of sv-phase: B (one copy in a recessive gene) has a likely pathogenic small variant on the
         // other copy: two hits, no penalty, ranked above C; in F3 the copy is unknown, in F4 only an uncertain one
         std::fs::write(f("class3.tsv"), format!("{}\n\
-            B\tF1\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\n\
-            C\tF1\tREC\t4\t0.9400\tLikely pathogenic\thom_or_hemi\t2\tAUTOSOMAL\n\
-            B\tF3\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\n\
-            B\tF4\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\n\
-            B\tF5\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\n", head)).unwrap();
-        std::fs::write(f("phase.tsv"), "variant_id\tfamily\tis_pathogenic\tin_cis_pathogenic\tin_trans_pathogenic\t\
+            B\tF1\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\trecessive\t\n\
+            C\tF1\tREC\t4\t0.9400\tLikely pathogenic\thom_or_hemi\t2\tAUTOSOMAL\trecessive\t\n\
+            B\tF3\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\trecessive\t\n\
+            B\tF4\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\trecessive\t\n\
+            B\tF5\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\trecessive\t\n", head)).unwrap();
+        // sv-phase 0.17.0: one row per record, family and gene
+        std::fs::write(f("phase.tsv"), "variant_id\tfamily\tgene_name\tis_pathogenic\tin_cis_pathogenic\tin_trans_pathogenic\t\
             phase_partners\tsecond_alleles\n\
-            B\tF1\tyes\t0\t0\t.\tcis:small:uncertain:chr1:950:C-G;trans:small:likely_pathogenic:chr1:900:A-T\n\
-            B\tF3\tyes\t0\t0\t.\tunknown:small:pathogenic:chr1:900:A-T\n\
-            B\tF4\tyes\t0\t0\t.\tunknown:small:uncertain:chr1:950:C-G\n\
-            B\tF5\tyes\t0\t0\t.\tcis:sv:likely_pathogenic:X\n").unwrap();
+            B\tF1\tREC\tyes\t0\t0\t.\tcis:small:uncertain:chr1:950:C-G;trans:small:likely_pathogenic:chr1:900:A-T\n\
+            B\tF3\tREC\tyes\t0\t0\t.\tunknown:small:pathogenic:chr1:900:A-T\n\
+            B\tF4\tREC\tyes\t0\t0\t.\tunknown:small:uncertain:chr1:950:C-G\n\
+            B\tF5\tREC\tyes\t0\t0\t.\tcis:sv:likely_pathogenic:X\n").unwrap();
         run(Args { class: vec![f("class3.tsv")], frequency: vec![], genes: vec![f("genes.tsv")], controls: vec![],
-            inheritance: Some(f("inh.tsv")), phenotype_genes_dir: None, dispensable_genes: None, relevant_genes: None,
+            phenotype_genes_dir: None, dispensable_genes: None, relevant_genes: None,
             phase: Some(f("phase.tsv")), top: 1, out: f("ranked3.tsv"), out_candidates: f("candidates3.tsv"),
             counts: f("counts3.tsv") }).unwrap();
         let text = std::fs::read_to_string(f("ranked3.tsv")).unwrap();

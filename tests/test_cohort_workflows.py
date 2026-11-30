@@ -261,11 +261,23 @@ def write_fixture(d):
         # PS1 and PM5 (29 November 2026): SV1 gets PM5, SV8 PS1; PP3 and BP4
         # (CADD-SV, the same day): SV8 gets PP3 (no PVS1, protein changed),
         # SV1 neither (PVS1 met)
-        o.write("variant_id\ttranscript_id\tgene_name\tpvs1\tpvs1_label\tpm4\tbp3\tps1\tpm5\tpp3\tbp4\n")
-        o.write("SV1\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t2\t0\t0\n")
-        o.write("SV2\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t0\t0\t0\n")
-        o.write("SV8\tT3\tGENEX\t0\tnot_applicable\t2\t0\t3\t0\t1\t0\n")
-    cache = {"_meta": {}, "genes": {
+        # and since privasv 0.17.0 the columns PriVA's hub reads (chrom and the
+        # judgement columns): SV1 and SV2 a frameshift, SV8 a shorter
+        # in-frame protein, all three LoF for sv_effect
+        o.write("variant_id\ttranscript_id\tgene_name\tpvs1\tpvs1_label\tpm4\tbp3\tps1\tpm5\tpp3\tbp4\t"
+                "chrom\tmessage_state\ttree_frame\ttree_length\tstop_codon_state\n")
+        o.write("SV1\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t2\t0\t0\tchr1\tchanged\tframeshift\ttruncation\tnew\n")
+        o.write("SV2\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t0\t0\t0\tchr1\tchanged\tframeshift\ttruncation\tnew\n")
+        o.write("SV8\tT3\tGENEX\t0\tnot_applicable\t2\t0\t3\t0\t1\t0\tchrX\tchanged\tin_frame\ttruncation\tkept\n")
+    # PriVA's hub reads three more of PriVA's files: the HGNC table, the hg19
+    # ClinGen dosage table and the LOEUF table (made-up ones here)
+    with open(os.path.join(d, "Made_Up_HGNC.tsv"), "w") as o:
+        o.write("hgnc_id\tsymbol\nHGNC:1\tGENEA\nHGNC:2\tGENEX\n")
+    with open(os.path.join(d, "Made_Up_ClinGen.tsv"), "w") as o:
+        o.write("#Gene Symbol\tHaploinsufficiency Score\n")
+    with open(os.path.join(d, "Made_Up_LOEUF.tsv"), "w") as o:
+        o.write("#gene\tcanonical\toe_lof_upper\nGENEA\ttrue\t0.9\n")
+    cache = {"_meta": {"schema_version": "1.2"}, "genes": {
         "GENEA": {"conditions": {"C1": {"inheritance": {"modes": ["autosomal_dominant"]},
                                         "penetrance": {"statuses": []},
                                         "priva_scope": {"decision": "include"}}}},

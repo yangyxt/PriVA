@@ -404,7 +404,6 @@ process SV_RANK {
     path class_tables, stageAs: 'class/*'
     path frequency_tables, stageAs: 'frequency/*'
     path gene_tables, stageAs: 'genes/*'
-    path inheritance
     path phenotype_genes, stageAs: 'phenotype_genes'
     path dispensable_genes
     path relevant_genes
@@ -418,7 +417,8 @@ process SV_RANK {
     path "${name}_SV_Rank_Counts.tsv", emit: counts
 
     script:
-    def inh = inheritance ? "--inheritance \"${inheritance}\"" : ''
+    // each row's inheritance is in the class tables (variant_inheritance and
+    // variant_penetrance of PriVA's hub)
     def ph = phenotype_genes ? '--phenotype-genes-dir phenotype_genes' : ''
     def dis = dispensable_genes ? "--dispensable-genes \"${dispensable_genes}\"" : ''
     def rel = relevant_genes ? "--relevant-genes \"${relevant_genes}\"" : ''
@@ -426,7 +426,7 @@ process SV_RANK {
     def second = phase_table ? '--phase phase/*' : ''
     """
     privasv sv-rank --class class/* --frequency frequency/* \\
-        --genes genes/* ${inh} ${ph} ${dis} ${rel} ${con} ${second} \\
+        --genes genes/* ${ph} ${dis} ${rel} ${con} ${second} \\
         --top ${params.rank_top} \\
         --out "${name}_SV_Ranked.tsv" \\
         --out-candidates "${name}_SV_Candidates.tsv" \\

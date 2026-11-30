@@ -124,3 +124,26 @@ def test_ranking_penalty_reads_every_affected_patient(
     assert ranked.iloc[0][
         "zygosity_inheritance_mechanism_compatibility"
     ] == expected
+
+
+def test_ranking_penalty_stays_off_without_a_pedigree() -> None:
+    variants = pd.DataFrame(
+        {
+            "ACMG_quant_score": [0.95],
+            "BIOTYPE": ["protein_coding"],
+            "PROBAND": ["0/1:20"],
+            "var_plausible_patho_mechs": ["recessive_LOF"],
+            "variant_effect": ["predicted_LOF_high_confidence"],
+            "variant_lof_score": [2],
+            "chrom": ["chr1"],
+            "pos": [100],
+            "ref": ["A"],
+            "alt": ["G"],
+            "variant_id": ["1:100:A-G"],
+            "SYMBOL": ["TESTGENE"],
+        }
+    )
+
+    ranked = sort_and_rank_variants(variants, None, None, dispensable_gene_list=None)
+
+    assert ranked.iloc[0]["zygosity_inheritance_mechanism_compatibility"] == 1.0

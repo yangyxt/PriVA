@@ -269,7 +269,11 @@ process FILTER_FAMILY {
     input:
     tuple val(meta), val(family), path(vcf, stageAs: 'input.vcf.gz'), path(vcf_index, stageAs: 'input.vcf.gz.tbi'), path(cadd, stageAs: 'input.cadd.tsv'), path(bundle, stageAs: 'bundle/*')
     output:
-    tuple val(meta), val(family), path('result/*.filtered.vcf.gz'), path('result/*.filtered.vcf.gz.tbi'), path('result/*.filtered.cadd.tsv'), path('bundle/*', includeInputs: true), emit: filtered
+    // Exact names: the family filter's mosaic callset (FAMILY.mosaic.filtered.*:
+    // the records a patient carries with a call DRAGEN tagged mosaic) sits beside
+    // the filtered VCF and is ranked on its own (user decision, 30 November 2026).
+    tuple val(meta), val(family), path("result/${meta.base}.anno${family ? '.' + family : ''}.filtered.vcf.gz"), path("result/${meta.base}.anno${family ? '.' + family : ''}.filtered.vcf.gz.tbi"), path("result/${meta.base}.anno${family ? '.' + family : ''}.filtered.cadd.tsv"), path('bundle/*', includeInputs: true), emit: filtered
+    tuple val(meta), val(family), path("result/${meta.base}.anno.${family}.mosaic.filtered.vcf.gz"), path("result/${meta.base}.anno.${family}.mosaic.filtered.vcf.gz.tbi"), path("result/${meta.base}.anno.${family}.mosaic.filtered.cadd.tsv"), path('bundle/*', includeInputs: true), optional: true, emit: mosaic
     path('filtration*.provenance.json'), emit: provenance
     script:
     def familyArg = family ? "--family '${family}'" : ''
@@ -286,9 +290,12 @@ process FILTER_FAMILY {
 // Prioritization, one task per step and family: combine builds the family
 // table; the optional SpliceAI2 step fills its empty SpliceAI scores; splicing
 // and 5' UTR add their columns to copies of it side by side; join puts the
-// copies together; ACMG assigns the criteria.
+// copies together; ACMG assigns the criteria. A family's mosaic callset runs
+// through the same steps as its own unit (meta.callset 'mosaic', passed as
+// --callset mosaic): its tables are named FAMILY.mosaic.filtered.*, so a
+// family gets two ranked tables.
 process PRIORITIZE_COMBINE {
-    tag "${family ?: 'no pedigree'}"
+    tag "${family ?: 'no pedigree'}${meta.callset ? ', mosaic callset' : ''}"
     label 'family'
     publishDir "${params.outdir}/pipeline_info", mode: 'copy', overwrite: false, pattern: '*.provenance.json'
     input:
@@ -298,13 +305,15 @@ process PRIORITIZE_COMBINE {
     path('prioritization-combine*.provenance.json'), emit: provenance
     script:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-combine --bundle bundle ${familyArg} --vcf '${vcf}' --vcf-index '${vcf_index}' --cadd '${cadd}' --cpus ${task.cpus}
+    '${meta.priva_binary}' task run --phase prioritization-combine --bundle bundle ${familyArg}${callsetArg} --vcf '${vcf}' --vcf-index '${vcf_index}' --cadd '${cadd}' --cpus ${task.cpus}
     """
     stub:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-combine --bundle bundle ${familyArg} --vcf '${vcf}' --vcf-index '${vcf_index}' --cadd '${cadd}' --cpus ${task.cpus} --stub
+    '${meta.priva_binary}' task run --phase prioritization-combine --bundle bundle ${familyArg}${callsetArg} --vcf '${vcf}' --vcf-index '${vcf_index}' --cadd '${cadd}' --cpus ${task.cpus} --stub
     """
 }
 
@@ -314,7 +323,7 @@ process PRIORITIZE_COMBINE {
 // configuration names the model's weights (spliceai2_model_dir); with an
 // annotation hub each variant is scored once.
 process SCORE_SPLICEAI2 {
-    tag "${family ?: 'no pedigree'}"
+    tag "${family ?: 'no pedigree'}${meta.callset ? ', mosaic callset' : ''}"
     label 'spliceai2'
     publishDir "${params.outdir}/pipeline_info", mode: 'copy', overwrite: false, pattern: '*.provenance.json'
     input:
@@ -324,20 +333,22 @@ process SCORE_SPLICEAI2 {
     path('prioritization-spliceai2*.provenance.json'), emit: provenance
     script:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     def hubArg = params.annotation_hub ? " --annotation-hub '${params.annotation_hub}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-spliceai2 --bundle bundle ${familyArg} --table '${table}'${hubArg} --cpus ${task.cpus}
+    '${meta.priva_binary}' task run --phase prioritization-spliceai2 --bundle bundle ${familyArg}${callsetArg} --table '${table}'${hubArg} --cpus ${task.cpus}
     """
     stub:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     def hubArg = params.annotation_hub ? " --annotation-hub '${params.annotation_hub}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-spliceai2 --bundle bundle ${familyArg} --table '${table}'${hubArg} --cpus ${task.cpus} --stub
+    '${meta.priva_binary}' task run --phase prioritization-spliceai2 --bundle bundle ${familyArg}${callsetArg} --table '${table}'${hubArg} --cpus ${task.cpus} --stub
     """
 }
 
 process PRIORITIZE_SPLICING {
-    tag "${family ?: 'no pedigree'}"
+    tag "${family ?: 'no pedigree'}${meta.callset ? ', mosaic callset' : ''}"
     label 'family'
     publishDir "${params.outdir}/pipeline_info", mode: 'copy', overwrite: false, pattern: '*.provenance.json'
     input:
@@ -347,18 +358,20 @@ process PRIORITIZE_SPLICING {
     path('prioritization-splicing*.provenance.json'), emit: provenance
     script:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-splicing --bundle bundle ${familyArg} --table '${table}' --cpus ${task.cpus}
+    '${meta.priva_binary}' task run --phase prioritization-splicing --bundle bundle ${familyArg}${callsetArg} --table '${table}' --cpus ${task.cpus}
     """
     stub:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-splicing --bundle bundle ${familyArg} --table '${table}' --cpus ${task.cpus} --stub
+    '${meta.priva_binary}' task run --phase prioritization-splicing --bundle bundle ${familyArg}${callsetArg} --table '${table}' --cpus ${task.cpus} --stub
     """
 }
 
 process PRIORITIZE_UTR {
-    tag "${family ?: 'no pedigree'}"
+    tag "${family ?: 'no pedigree'}${meta.callset ? ', mosaic callset' : ''}"
     label 'family'
     publishDir "${params.outdir}/pipeline_info", mode: 'copy', overwrite: false, pattern: '*.provenance.json'
     input:
@@ -368,18 +381,20 @@ process PRIORITIZE_UTR {
     path('prioritization-utr*.provenance.json'), emit: provenance
     script:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-utr --bundle bundle ${familyArg} --table '${table}' --cpus ${task.cpus}
+    '${meta.priva_binary}' task run --phase prioritization-utr --bundle bundle ${familyArg}${callsetArg} --table '${table}' --cpus ${task.cpus}
     """
     stub:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-utr --bundle bundle ${familyArg} --table '${table}' --cpus ${task.cpus} --stub
+    '${meta.priva_binary}' task run --phase prioritization-utr --bundle bundle ${familyArg}${callsetArg} --table '${table}' --cpus ${task.cpus} --stub
     """
 }
 
 process PRIORITIZE_JOIN {
-    tag "${family ?: 'no pedigree'}"
+    tag "${family ?: 'no pedigree'}${meta.callset ? ', mosaic callset' : ''}"
     label 'family'
     publishDir "${params.outdir}/pipeline_info", mode: 'copy', overwrite: false, pattern: '*.provenance.json'
     input:
@@ -389,18 +404,20 @@ process PRIORITIZE_JOIN {
     path('prioritization-join*.provenance.json'), emit: provenance
     script:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-join --bundle bundle ${familyArg} --table '${table}' --splicing-table '${splicing}' --utr-table '${utr}' --cpus ${task.cpus}
+    '${meta.priva_binary}' task run --phase prioritization-join --bundle bundle ${familyArg}${callsetArg} --table '${table}' --splicing-table '${splicing}' --utr-table '${utr}' --cpus ${task.cpus}
     """
     stub:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-join --bundle bundle ${familyArg} --table '${table}' --splicing-table '${splicing}' --utr-table '${utr}' --cpus ${task.cpus} --stub
+    '${meta.priva_binary}' task run --phase prioritization-join --bundle bundle ${familyArg}${callsetArg} --table '${table}' --splicing-table '${splicing}' --utr-table '${utr}' --cpus ${task.cpus} --stub
     """
 }
 
 process PRIORITIZE_ACMG {
-    tag "${family ?: 'no pedigree'}"
+    tag "${family ?: 'no pedigree'}${meta.callset ? ', mosaic callset' : ''}"
     label 'family'
     publishDir "${params.outdir}/prioritization", mode: 'copy', overwrite: false, pattern: 'result/*.tsv'
     publishDir "${params.outdir}/pipeline_info", mode: 'copy', overwrite: false, pattern: '*.provenance.json'
@@ -414,15 +431,17 @@ process PRIORITIZE_ACMG {
     path('prioritization-acmg*.provenance.json'), emit: provenance
     script:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     def rankingArg = ranking ? " --phenotype-gene-ranking '${ranking}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-acmg --bundle bundle ${familyArg} --table '${table}'${rankingArg} --cpus ${task.cpus}
+    '${meta.priva_binary}' task run --phase prioritization-acmg --bundle bundle ${familyArg}${callsetArg} --table '${table}'${rankingArg} --cpus ${task.cpus}
     """
     stub:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     def rankingArg = ranking ? " --phenotype-gene-ranking '${ranking}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-acmg --bundle bundle ${familyArg} --table '${table}'${rankingArg} --cpus ${task.cpus} --stub
+    '${meta.priva_binary}' task run --phase prioritization-acmg --bundle bundle ${familyArg}${callsetArg} --table '${table}'${rankingArg} --cpus ${task.cpus} --stub
     """
 }
 
@@ -431,7 +450,7 @@ process PRIORITIZE_ACMG {
 // gene, transcript, consequence, ACMG result, matched HPO terms, sort index
 // and rank first). Runs for every family, after the ACMG step.
 process PRIORITIZE_WORKBOOK {
-    tag "${family ?: 'no pedigree'}"
+    tag "${family ?: 'no pedigree'}${meta.callset ? ', mosaic callset' : ''}"
     label 'family'
     publishDir "${params.outdir}/prioritization", mode: 'copy', overwrite: false, pattern: 'result/*.review.xlsx'
     publishDir "${params.outdir}/pipeline_info", mode: 'copy', overwrite: false, pattern: '*.provenance.json'
@@ -444,14 +463,16 @@ process PRIORITIZE_WORKBOOK {
     path('prioritization-workbook*.provenance.json'), emit: provenance
     script:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     def rankingArg = ranking ? " --phenotype-gene-ranking '${ranking}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-workbook --bundle bundle ${familyArg} --table '${table}'${rankingArg} --cpus ${task.cpus}
+    '${meta.priva_binary}' task run --phase prioritization-workbook --bundle bundle ${familyArg}${callsetArg} --table '${table}'${rankingArg} --cpus ${task.cpus}
     """
     stub:
     def familyArg = family ? "--family '${family}'" : ''
+    def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     def rankingArg = ranking ? " --phenotype-gene-ranking '${ranking}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-workbook --bundle bundle ${familyArg} --table '${table}'${rankingArg} --cpus ${task.cpus} --stub
+    '${meta.priva_binary}' task run --phase prioritization-workbook --bundle bundle ${familyArg}${callsetArg} --table '${table}'${rankingArg} --cpus ${task.cpus} --stub
     """
 }

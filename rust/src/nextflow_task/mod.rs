@@ -277,11 +277,13 @@ fn parse_task(args: &[String]) -> std::result::Result<(String, Options), String>
                     "threads",
                     "phenotype-gene-ranking",
                     "annotation-hub",
+                    "callset",
                 ],
                 &["stub"],
             )?;
             options.require(&["phase", "bundle", "cpus"])?;
             options.choice("phase", PHASES)?;
+            options.choice("callset", &["germline", "mosaic"])?;
             // The steps after prioritization-combine read the family table.
             if matches!(
                 options.value("phase"),

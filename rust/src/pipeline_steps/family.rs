@@ -451,6 +451,11 @@ pub(crate) fn prioritize(
 /// (`bcftools view -s`), the records priva pedigree-filter keeps, then the
 /// allele-frequency filter on that file; without one, the allele-frequency
 /// filter on the cohort VCF. Then the CADD rows of the records that are left.
+/// With a PED file the family filter also writes the mosaic callset,
+/// FAMILY_VCF.mosaic.filtered.vcf.gz: the records a patient carries with a call
+/// DRAGEN tagged mosaic (user decision, 30 November 2026). It gets the same
+/// allele-frequency filter and its own CADD rows, and the prioritization steps
+/// rank it on its own (`--callset mosaic`).
 pub(crate) fn filtration(context: &Context, vcf: &str, family: Option<&str>) -> Result<()> {
     let ped = context.value("ped_file");
     let threads = context.value("threads_per_fam");
@@ -458,17 +463,24 @@ pub(crate) fn filtration(context: &Context, vcf: &str, family: Option<&str>) -> 
     let filtered = if is_file(&ped) {
         let family_vcf = extract_family(context, vcf, &ped, family, &threads)?;
         let output = replace_vcf(&family_vcf, ".filtered.vcf.gz");
+        let mosaic = replace_vcf(&family_vcf, ".mosaic.filtered.vcf.gz");
         let mut args = Vec::new();
         args.extend(option("-v", &family_vcf));
         args.extend(option("-p", &ped));
         args.extend(option("-f", family));
         args.extend(option("-o", &output));
+        args.extend(option("--mosaic_output", &mosaic));
         context.priva("pedigree-filter", args)?;
-        context.run(
-            "tabix",
-            &["-p".into(), "vcf".into(), "-f".into(), output.clone()],
-        )?;
-        filter_af(context, &output, None, &threads)?;
+        for vcf in [&output, &mosaic] {
+            if !is_file(vcf) {
+                continue;
+            }
+            context.run(
+                "tabix",
+                &["-p".into(), "vcf".into(), "-f".into(), vcf.clone()],
+            )?;
+            filter_af(context, vcf, None, &threads)?;
+        }
         output
     } else {
         log(
@@ -506,7 +518,13 @@ pub(crate) fn filtration(context: &Context, vcf: &str, family: Option<&str>) -> 
         ));
         return Ok(());
     }
-    filter_cadd(context, &filtered, &original_cadd, &family_cadd)
+    filter_cadd(context, &filtered, &original_cadd, &family_cadd)?;
+    let mosaic = format!("{parent}/{base}.mosaic.filtered.vcf.gz");
+    if is_file(&ped) && is_file(&mosaic) {
+        let mosaic_cadd = format!("{parent}/{base}.mosaic.filtered.cadd.tsv");
+        filter_cadd(context, &mosaic, &original_cadd, &mosaic_cadd)?;
+    }
+    Ok(())
 }
 
 /// `extract_fam_vcf`: the family's samples from the PED file (column 2 of

@@ -927,6 +927,15 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         .get("family")
         .filter(|v| !v.is_empty())
         .map(str::to_owned);
+    // The callset a family's prioritization step works on: the main one, or
+    // the mosaic callset the filtration writes beside it (the records a patient
+    // carries with a call DRAGEN tagged mosaic; user decision, 30 November 2026).
+    let mosaic_callset = options.get("callset") == Some("mosaic");
+    if mosaic_callset && !(phase.starts_with("prioritization-") && family.is_some()) {
+        return refuse(
+            "--callset mosaic belongs to a family's prioritization steps (prioritization-combine to prioritization-workbook)",
+        );
+    }
     // A family's gene ranking for its HPO terms: only the ACMG step reads it.
     let phenotype_gene_ranking = options
         .get("phenotype-gene-ranking")
@@ -982,10 +991,15 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         }
         _ => {}
     }
+    let callset = if mosaic_callset { ".mosaic" } else { "" };
     let family_base = match &family {
-        Some(id) => format!("{base}.anno.{id}.filtered"),
+        Some(id) => format!("{base}.anno.{id}{callset}.filtered"),
         None => format!("{base}.anno.filtered"),
     };
+    // The family filter's mosaic callset, written beside the filtered VCF.
+    let mosaic_base = family
+        .as_ref()
+        .map(|id| format!("{base}.anno.{id}.mosaic.filtered"));
     let result = PathBuf::from(crate::python_path::absolute(Path::new("result"))?);
     fs::create_dir(&result).map_err(|e| crate::python_path::os_error(e, &result, None))?;
     let name = match phase {
@@ -1083,16 +1097,18 @@ pub(crate) fn run(options: &Options) -> Result<()> {
                 "STUB_ONLY",
             )?,
             "filtration" => {
-                let destination = result.join(format!("{family_base}.vcf.gz"));
-                copy_writable(&input_vcf, &destination)?;
-                copy_writable(
-                    &input_index,
-                    Path::new(&format!("{}.tbi", display(&destination))),
-                )?;
-                copy_writable(
-                    cadd_path.as_deref().unwrap(),
-                    &result.join(format!("{family_base}.cadd.tsv")),
-                )?;
+                for stem in std::iter::once(&family_base).chain(mosaic_base.as_ref()) {
+                    let destination = result.join(format!("{stem}.vcf.gz"));
+                    copy_writable(&input_vcf, &destination)?;
+                    copy_writable(
+                        &input_index,
+                        Path::new(&format!("{}.tbi", display(&destination))),
+                    )?;
+                    copy_writable(
+                        cadd_path.as_deref().unwrap(),
+                        &result.join(format!("{stem}.cadd.tsv")),
+                    )?;
+                }
             }
             _ => {
                 fs::write(
@@ -1262,10 +1278,19 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     } else {
         &family_base
     };
-    let outputs: Vec<PathBuf> = suffixes
+    let mut outputs: Vec<PathBuf> = suffixes
         .iter()
         .map(|suffix| result.join(format!("{stem}{suffix}")))
         .collect();
+    if phase == "filtration"
+        && let Some(mosaic) = &mosaic_base
+    {
+        outputs.extend(
+            suffixes
+                .iter()
+                .map(|suffix| result.join(format!("{mosaic}{suffix}"))),
+        );
+    }
     for path in &outputs {
         if !path.is_file() {
             return refuse(format!(
@@ -1288,6 +1313,9 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     let mut provenance = record.clone();
     provenance.set("phase", text(phase));
     provenance.set("family", family.clone().map_or(Json::Null, text));
+    if mosaic_callset {
+        provenance.set("callset", text("mosaic"));
+    }
     provenance.set("cpus", Json::Int(cpus as i128));
     if let Some(path) = &phenotype_gene_ranking {
         provenance.set(
@@ -1332,7 +1360,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     );
     // One provenance file per family task, so the published names differ.
     let name = match &family {
-        Some(id) => format!("{phase}.{id}.provenance.json"),
+        Some(id) => format!("{phase}.{id}{callset}.provenance.json"),
         None => format!("{phase}.provenance.json"),
     };
     write_json(Path::new(&name), &provenance)

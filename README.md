@@ -308,6 +308,19 @@ not in the run are left out with a warning, so a mistyped family ID shows up in
 both warnings. Outside Nextflow, the key `phenotype_gene_ranking: FAMILY.gene_ranked.tsv`
 in the configuration of a one-family run does the same.
 
+**Mosaic callset.** The family filter keeps a record only when every patient's
+genotype has FORMAT DP of at least 6 and GQ of at least 10 (`--min_patient_dp`,
+`--min_patient_gq` of `priva pedigree-filter`). A record that a patient carries
+with a call DRAGEN tagged as possibly mosaic goes to a second callset,
+`FAMILY.mosaic.filtered.vcf.gz`, beside the family's filtered VCF: FORMAT FT (the
+person's own DRAGEN FILTER) names `MosaicLowAF` or `MosaicHardQUAL`, or FORMAT
+`MOSAIC` is 1 (the person's own DRAGEN record had INFO `MOSAIC`, "Potential mosaic
+variant"; fill_reference_from_gvcf `--mark-mosaic-calls` writes it). Genotypes stay
+as they are. The mosaic callset goes through the same steps as its own unit, so
+every family gets two ranked tables, `*.FAMILY.filtered.tsv` and
+`*.FAMILY.mosaic.filtered.tsv`, each with its evidence matrix and review workbook.
+Callers that tag no call as mosaic leave the mosaic callset empty.
+
 **Review workbook.** After the ACMG step, every family gets `*.filtered.review.xlsx`
 (task `PRIORITIZE_WORKBOOK`): one Excel sheet with all transcript rows of its top-ranked
 variants (`review_workbook_top_variants` in the configuration, 1,000 by default), for
@@ -381,8 +394,8 @@ read `HGNC_ID`.
 | Directory | Contents |
 |---|---|
 | `annotation/` | The annotated VCF/index and its CADD table |
-| `variants/` | Per family: the filtered VCF/index and matching CADD table |
-| `prioritization/` | Per family: `*.filtered.tsv` ranked transcript rows, `*.filtered.acmg.tsv` evidence matrix and `*.filtered.review.xlsx` review workbook |
+| `variants/` | Per family: the filtered VCF/index and matching CADD table, and the same for its mosaic callset (`*.mosaic.filtered.*`) |
+| `prioritization/` | Per family and callset: `*.filtered.tsv` ranked transcript rows, `*.filtered.acmg.tsv` evidence matrix and `*.filtered.review.xlsx` review workbook; the mosaic callset's files are named `*.mosaic.filtered.*` |
 | `pipeline_info/` | Input/resource bundle, provenance of each task (family tasks carry the family in the name) and Nextflow execution reports |
 
 `ACMG_criteria` records applied evidence; `ACMG_quant_score` is the posterior under PriVA's ACMG model; `ACMG_class` is its classification. `sort_index` additionally includes control, inheritance, gene-list and expression weighting. Read `variant_rank` with allele/variant identifiers and transcript columns, since several transcript rows can represent one variant. The default `apply_clingen_override: true` uses curated ClinGen criteria in place of PriVA-derived criteria where available. These outputs support evidence review, not a diagnosis by themselves.

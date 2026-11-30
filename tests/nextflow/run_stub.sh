@@ -45,18 +45,21 @@ traces = sorted((root / 'pipeline_info').glob('trace-*.tsv'))
 assert len(traces) >= 2, 'Fresh and resume traces are required'
 fresh = sorted(row['name'].split(' ')[0] for row in csv.DictReader(traces[-2].open(), delimiter='\t'))
 PRIORITIZE = ['PRIORITIZE_ACMG', 'PRIORITIZE_COMBINE', 'PRIORITIZE_JOIN', 'PRIORITIZE_SPLICING', 'PRIORITIZE_UTR', 'PRIORITIZE_WORKBOOK']
+# The family's two callsets (its own and its mosaic callset) are each prioritized.
 assert fresh == sorted(['ANNOTATE_CADD', 'ANNOTATE_MERGE', 'ANNOTATE_PREPROCESS'] + ['ANNOTATE_STEP'] * 4 + [
-    'FILTER_FAMILY', 'VALIDATE_INPUTS'] + PRIORITIZE), fresh
+    'FILTER_FAMILY', 'VALIDATE_INPUTS'] + PRIORITIZE * 2), fresh
 resumed = list(csv.DictReader(traces[-1].open(), delimiter='\t'))
-assert len(resumed) == 15 and all(row['status'] == 'CACHED' for row in resumed), resumed
+assert len(resumed) == 21 and all(row['status'] == 'CACHED' for row in resumed), resumed
 assert sorted(p.name for p in (root / 'annotation').iterdir()) == [
     'cohort.anno.cadd.tsv', 'cohort.anno.vcf.gz', 'cohort.anno.vcf.gz.tbi']
 names = sorted(p.name for p in (root / 'pipeline_info').glob('annotation-*.provenance.json'))
 assert names == [f'annotation-{step}.provenance.json' for step in
                  ('cadd', 'clinvar', 'control', 'gnomad', 'merge', 'preprocess', 'vep')], names
-assert len(list(root.rglob('*.filtered.acmg.tsv'))) == 1
-assert len(list(root.rglob('*.filtered.review.xlsx'))) == 1
-assert len(list(root.rglob('*.filtered.vcf.gz'))) == 1
+assert sorted(p.name for p in root.rglob('*.filtered.acmg.tsv')) == [
+    'cohort.anno.FAM.filtered.acmg.tsv', 'cohort.anno.FAM.mosaic.filtered.acmg.tsv']
+assert len(list(root.rglob('*.filtered.review.xlsx'))) == 2
+assert sorted(p.name for p in root.rglob('*.filtered.vcf.gz')) == [
+    'cohort.anno.FAM.filtered.vcf.gz', 'cohort.anno.FAM.mosaic.filtered.vcf.gz']
 print('Annotation as one task per step, and its cached resume, passed')
 PY
 # Annotation hub: the first run stores every step's results; a second run, in
@@ -119,11 +122,13 @@ ANNOTATION_RECORDS = [f'annotation-{s}.provenance.json' for s in ('cadd', 'clinv
 def tasks(case):
     trace = sorted((root / case / 'pipeline_info').glob('trace-*.tsv'))[-1]
     return sorted(row['name'].split(' ')[0] for row in csv.DictReader(trace.open(), delimiter='\t'))
-assert tasks('cohort') == sorted(ANNOTATE + ['FILTER_FAMILY', 'FILTER_FAMILY', 'VALIDATE_INPUTS'] + PRIORITIZE * 2), tasks('cohort')
-assert names('cohort', '*.filtered.acmg.tsv') == ['cohort.anno.FAM.filtered.acmg.tsv', 'cohort.anno.OTHER.filtered.acmg.tsv'], names('cohort', '*.acmg.tsv')
-# Every family gets its review workbook.
-assert names('cohort', '*.review.xlsx') == ['cohort.anno.FAM.filtered.review.xlsx', 'cohort.anno.OTHER.filtered.review.xlsx'], names('cohort', '*.xlsx')
-assert names('cohort', '*.provenance.json') == sorted(ANNOTATION_RECORDS + ['filtration.FAM.provenance.json', 'filtration.OTHER.provenance.json'] + [f'prioritization-{s}.{f}.provenance.json' for s in STEPS for f in ('FAM', 'OTHER')]), names('cohort', '*.provenance.json')
+# Two families, each with its own callset and its mosaic callset.
+assert tasks('cohort') == sorted(ANNOTATE + ['FILTER_FAMILY', 'FILTER_FAMILY', 'VALIDATE_INPUTS'] + PRIORITIZE * 4), tasks('cohort')
+UNITS = [f'{f}{c}' for f in ('FAM', 'OTHER') for c in ('', '.mosaic')]
+assert names('cohort', '*.filtered.acmg.tsv') == sorted(f'cohort.anno.{u}.filtered.acmg.tsv' for u in UNITS), names('cohort', '*.acmg.tsv')
+# Every family gets its review workbooks.
+assert names('cohort', '*.review.xlsx') == sorted(f'cohort.anno.{u}.filtered.review.xlsx' for u in UNITS), names('cohort', '*.xlsx')
+assert names('cohort', '*.provenance.json') == sorted(ANNOTATION_RECORDS + ['filtration.FAM.provenance.json', 'filtration.OTHER.provenance.json'] + [f'prioritization-{s}.{u}.provenance.json' for s in STEPS for u in UNITS]), names('cohort', '*.provenance.json')
 contract = json.loads(next((root / 'cohort').rglob('contract.json')).read_text())
 assert contract['families'] == ['OTHER', 'FAM'], contract['families']
 assert contract['family_samples'] == {'OTHER': ['other'], 'FAM': ['child', 'dad', 'mom']}, contract['family_samples']
@@ -194,10 +199,11 @@ def provenance(root, family):
 root, log = cases / 'phenotype', (logs / 'nextflow-stub-phenotype.log').read_text()
 names = tasks(root)
 assert [t for t in names if t.startswith('RANK_PHENOTYPE_GENES')] == ['RANK_PHENOTYPE_GENES (FAM)', 'RANK_PHENOTYPE_GENES (OTHER)'], names
-assert [t for t in names if t.startswith('PRIORITIZE_ACMG')] == ['PRIORITIZE_ACMG (FAM)', 'PRIORITIZE_ACMG (OTHER)'], names
-for family in ('FAM', 'OTHER'):
+ACMG = sorted(f'PRIORITIZE_ACMG ({f}{c})' for f in ('FAM', 'OTHER') for c in ('', ', mosaic callset'))
+assert [t for t in names if t.startswith('PRIORITIZE_ACMG')] == ACMG, names
+for family in ('FAM', 'OTHER', 'FAM.mosaic', 'OTHER.mosaic'):
     record = provenance(root, family)
-    assert record['phenotype_gene_ranking']['name'] == f'{family}.gene_ranked.tsv', record
+    assert record['phenotype_gene_ranking']['name'] == f'{family.split(".")[0]}.gene_ranked.tsv', record
     assert sorted(p.name for p in (root / 'phenotype_gene_ranking' / family).iterdir()) == sorted(
         [f'{family}.{t}.tsv' for t in ('frontier_gene_evidence', 'frontier_p_terms', 'gene_ranked', 'gene_score_contributions', 'gene_summary', 'p_pairs')] + ['run_summary.tsv'])
 assert 'left out: ABSENT' in log, 'the family missing from the PED file was not reported'
@@ -206,9 +212,11 @@ assert 'Phenotype gene bonus is on for 2 of 2 families' in log
 root, log = cases / 'phenotype-partial', (logs / 'nextflow-stub-phenotype-partial.log').read_text()
 names = tasks(root)
 assert [t for t in names if t.startswith('RANK_PHENOTYPE_GENES')] == ['RANK_PHENOTYPE_GENES (FAM)'], names
-assert [t for t in names if t.startswith('PRIORITIZE_ACMG')] == ['PRIORITIZE_ACMG (FAM)', 'PRIORITIZE_ACMG (OTHER)'], names
+assert [t for t in names if t.startswith('PRIORITIZE_ACMG')] == ACMG, names
 assert provenance(root, 'FAM')['phenotype_gene_ranking']['name'] == 'FAM.gene_ranked.tsv'
+assert provenance(root, 'FAM.mosaic')['phenotype_gene_ranking']['name'] == 'FAM.gene_ranked.tsv'
 assert 'phenotype_gene_ranking' not in provenance(root, 'OTHER')
+assert 'phenotype_gene_ranking' not in provenance(root, 'OTHER.mosaic')
 assert sorted(p.name for p in (root / 'phenotype_gene_ranking').iterdir()) == ['FAM']
 assert 'Phenotype gene bonus is on for 1 of 2 families' in log
 assert 'Phenotype gene bonus is off for families without HPO terms: OTHER' in log, 'the family without terms was not reported'
@@ -231,13 +239,14 @@ import sys
 root = Path(sys.argv[1]) / 'spliceai2'
 trace = sorted((root / 'pipeline_info').glob('trace-*.tsv'))[-1]
 names = sorted(row['name'].split(':')[-1] for row in csv.DictReader(trace.open(), delimiter='\t'))
-assert [n for n in names if n.startswith('SCORE_SPLICEAI2')] == ['SCORE_SPLICEAI2 (FAM)', 'SCORE_SPLICEAI2 (OTHER)'], names
+# Each family's own callset and its mosaic callset.
+assert [n for n in names if n.startswith('SCORE_SPLICEAI2')] == sorted(f'SCORE_SPLICEAI2 ({f}{c})' for f in ('FAM', 'OTHER') for c in ('', ', mosaic callset')), names
 for step in ('COMBINE', 'SPLICING', 'UTR', 'JOIN', 'ACMG', 'WORKBOOK'):
-    assert len([n for n in names if n.startswith(f'PRIORITIZE_{step} ')]) == 2, names
-for family in ('FAM', 'OTHER'):
+    assert len([n for n in names if n.startswith(f'PRIORITIZE_{step} ')]) == 4, names
+for family in ('FAM', 'OTHER', 'FAM.mosaic', 'OTHER.mosaic'):
     record = json.loads((root / 'pipeline_info' / f'prioritization-spliceai2.{family}.provenance.json').read_text())
-    assert record['phase'] == 'prioritization-spliceai2' and record['family'] == family, record
-assert len(list(root.rglob('*.filtered.acmg.tsv'))) == 2
+    assert record['phase'] == 'prioritization-spliceai2' and record['family'] == family.split('.')[0], record
+assert len(list(root.rglob('*.filtered.acmg.tsv'))) == 4
 print('SpliceAI2 scoring wiring passed (one task per family with the weights configured)')
 PY
 # The removed annotated mode and old hub options are refused with a message

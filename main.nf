@@ -130,6 +130,10 @@ Optional: --ped COHORT.ped --family ID --vcf_index VCF.vcf.gz.tbi
             as before
           Every family also gets a review workbook (*.filtered.review.xlsx):
             the top-ranked variants in the reviewers' column order
+          Every PED family gets two ranked tables: the records a patient
+            carries with a call DRAGEN tagged mosaic (FORMAT FT MosaicLowAF or
+            MosaicHardQUAL, or FORMAT MOSAIC 1) are ranked on their own, in
+            FAMILY.mosaic.filtered.* (other callers tag none)
           spliceai2_model_dir and spliceai2_python in CONFIG.yaml: the SpliceAI2
             model scores the insertions, deletions and multi-base
             substitutions its published tables do not hold (SCORE_SPLICEAI2)
@@ -309,9 +313,14 @@ outputs and scientific-profile requirements.'''
         FILTER_FAMILY(annotated.combine(families).map { run, vcf, index, cadd, bundle, family -> [run, family, vcf, index, cadd, bundle] })
         // Families prioritize with their filtered CADD table; the no-pedigree
         // run uses the whole annotation CADD table, as the shell workflow did.
+        // A family's mosaic callset (the records a patient carries with a call
+        // DRAGEN tagged mosaic) is prioritized on its own: meta.callset 'mosaic'.
+        // Joins below match a family's tables by [family, callset].
         def toPrioritize = FILTER_FAMILY.out.filtered.map(bundleLast)
             .combine(annotated.map { it[3] })
             .map { run, family, vcf, index, cadd, bundle, cohortCadd -> [run, family, vcf, index, family ? cadd : cohortCadd, bundle] }
+            .mix(FILTER_FAMILY.out.mosaic.map(bundleLast)
+                .map { run, family, vcf, index, cadd, bundle -> [run + [callset: 'mosaic'], family, vcf, index, cadd, bundle] })
         // Prioritization per family, one task per step: combine, then splicing
         // and 5' UTR side by side on copies of the table, join, then ACMG.
         PRIORITIZE_COMBINE(toPrioritize)
@@ -324,10 +333,10 @@ outputs and scientific-profile requirements.'''
         }
         PRIORITIZE_SPLICING(combined)
         PRIORITIZE_UTR(combined)
-        def toJoin = combined.map { run, family, table, bundle -> [family, run, table, bundle] }
-            .join(PRIORITIZE_SPLICING.out.table.map { run, family, table -> [family, table] })
-            .join(PRIORITIZE_UTR.out.table.map { run, family, table -> [family, table] })
-            .map { family, run, table, bundle, splicing, utr -> [run, family, table, splicing, utr, bundle] }
+        def toJoin = combined.map { run, family, table, bundle -> [[family, run.callset ?: ''], run, family, table, bundle] }
+            .join(PRIORITIZE_SPLICING.out.table.map { run, family, table -> [[family, run.callset ?: ''], table] })
+            .join(PRIORITIZE_UTR.out.table.map { run, family, table -> [[family, run.callset ?: ''], table] })
+            .map { key, run, family, table, bundle, splicing, utr -> [run, family, table, splicing, utr, bundle] }
         PRIORITIZE_JOIN(toJoin)
         // The phenotype gene bonus is on for each family that --phenotype_hpo_terms
         // gives HPO terms for (its proband's terms): that family gets its genes
@@ -348,18 +357,20 @@ outputs and scientific-profile requirements.'''
             RANK_PHENOTYPE_GENES(rankedFamilies.map { family -> [family, phenotypeTerms[family], phenotypeRanking] })
             rankings = RANK_PHENOTYPE_GENES.out.ranking
         }
+        // Both callsets of a family use the family's gene ranking.
+        def callsetRankings = rankings.flatMap { family, ranking -> [[[family, ''], ranking], [[family, 'mosaic'], ranking]] }
         def toAcmg = PRIORITIZE_JOIN.out.table.map(bundleLast)
-            .map { run, family, table, bundle -> [family, run, table, bundle] }
-            .join(rankings, remainder: true)
+            .map { run, family, table, bundle -> [[family, run.callset ?: ''], run, family, table, bundle] }
+            .join(callsetRankings, remainder: true)
             .filter { item -> item[1] != null }
-            .map { family, run, table, bundle, ranking -> [run, family, table, ranking ?: [], bundle] }
+            .map { key, run, family, table, bundle, ranking -> [run, family, table, ranking ?: [], bundle] }
         PRIORITIZE_ACMG(toAcmg)
         // Every family's review workbook, from its ranked table and, where it
         // has one, its gene ranking.
         def toWorkbook = PRIORITIZE_ACMG.out.tables
-            .map { run, family, table, criteria -> [family, table] }
-            .join(toAcmg.map { run, family, table, ranking, bundle -> [family, run, ranking, bundle] })
-            .map { family, table, run, ranking, bundle -> [run, family, table, ranking, bundle] }
+            .map { run, family, table, criteria -> [[family, run.callset ?: ''], table] }
+            .join(toAcmg.map { run, family, table, ranking, bundle -> [[family, run.callset ?: ''], run, family, ranking, bundle] })
+            .map { key, table, run, family, ranking, bundle -> [run, family, table, ranking, bundle] }
         PRIORITIZE_WORKBOOK(toWorkbook)
     }
 }

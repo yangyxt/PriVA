@@ -121,8 +121,9 @@ def pm1Regions() {
 }
 
 // For PS1 and PM5 (29 November 2026): the confident pathogenic ClinVar
-// protein changes (--known_changes: PriVA's PM5 index and the large ClinVar
-// records' file of build_protein_change_cache). Without --known_changes PS1
+// protein changes (--known_changes: PriVA's PM5 index of small variants is
+// enough; the large ClinVar records' file of build_protein_change_cache may
+// be added, optional, a side track). Without --known_changes PS1
 // and PM5 are not assessed ('.'). PriVA's allele-level gain-of-function list
 // is not used for SV records (removed 29 November 2026; the user: "GOF here is
 // only for GENE level inheritance and penetrance mode determination bundled

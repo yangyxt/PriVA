@@ -6,6 +6,10 @@
 //! A patient's call flagged MosaicLowAF in FORMAT FT (DRAGEN's potential
 //! mosaic call below its allele fraction threshold) does not count as
 //! carrying the record (user decision, 29 November 2026; Rust only).
+//! Before that, a record stays only when every patient's genotype has FORMAT
+//! DP of at least 6 and GQ of at least 10 (`--min_patient_dp`,
+//! `--min_patient_gq`; a missing value fails, 0 turns a limit off; user
+//! decision, 29 November 2026; Rust only). Controls are not checked.
 //! Each kept record gets INFO VARIANT_SOURCE: PATERNAL, MATERNAL, DENOVO,
 //! INHERITED or UNKNOWN.
 //!
@@ -49,7 +53,22 @@ use std::fs;
 use std::io::BufRead;
 use std::path::Path;
 
-const USAGE: &str = "usage: priva pedigree-filter -v VCF -p PED_TABLE -f TARGET_FAM -o OUTPUT_VCF";
+const USAGE: &str = "usage: priva pedigree-filter -v VCF -p PED_TABLE -f TARGET_FAM -o OUTPUT_VCF [--min_patient_dp N] [--min_patient_gq N]";
+
+/// The genotype quality rule (user decision, 29 November 2026): a record stays for
+/// the family only when every patient's genotype has FORMAT DP and GQ at or above
+/// these values; a missing value fails. 0 turns a limit off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PatientQuality {
+    pub min_dp: i64,
+    pub min_gq: i64,
+}
+
+impl Default for PatientQuality {
+    fn default() -> Self {
+        PatientQuality { min_dp: 6, min_gq: 10 }
+    }
+}
 const SOURCE_LINE: &str =
     "##INFO=<ID=VARIANT_SOURCE,Number=1,Type=String,Description=\"Source of the variant\">";
 /// Parent IDs the Python script replaces with a missing value.
@@ -75,6 +94,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<()> {
             "-p" | "--ped_table" => "ped_table",
             "-f" | "--target_fam" => "target_fam",
             "-o" | "--output" => "output",
+            "--min_patient_dp" => "min_patient_dp",
+            "--min_patient_gq" => "min_patient_gq",
             _ => return Err(invalid(format!("unknown option {option:?}\n{USAGE}"))),
         };
         let value = match inline {
@@ -100,12 +121,24 @@ pub(crate) fn dispatch(args: &[String]) -> Result<()> {
         take("target_fam")?,
         take("output")?,
     );
+    let mut quality = PatientQuality::default();
+    for (name, slot) in [
+        ("min_patient_dp", &mut quality.min_dp),
+        ("min_patient_gq", &mut quality.min_gq),
+    ] {
+        if let Some(text) = options.remove(name) {
+            *slot = text
+                .parse()
+                .map_err(|_| invalid(format!("--{name} needs a whole number, not {text:?}")))?;
+        }
+    }
     // Like the Python script, a failure after the arguments exits with code 1.
     if let Err(error) = pedigree_filter(
         Path::new(&vcf),
         Path::new(&ped),
         &family,
         Path::new(&output),
+        quality,
     ) {
         eprintln!("priva pedigree-filter: {error}");
         std::process::exit(1);
@@ -206,7 +239,13 @@ struct Roles {
     end_defined: bool,
 }
 
-fn pedigree_filter(vcf: &Path, ped: &Path, target: &str, output: &Path) -> Result<()> {
+fn pedigree_filter(
+    vcf: &Path,
+    ped: &Path,
+    target: &str,
+    output: &Path,
+    quality: PatientQuality,
+) -> Result<()> {
     let rows = read_pedigree(&fs::read_to_string(ped)?)?;
     let Some(family) = family_members(&rows, target)? else {
         eprintln!("ERROR: Family {target} not found in pedigree file.");
@@ -279,12 +318,17 @@ fn pedigree_filter(vcf: &Path, ped: &Path, target: &str, output: &Path) -> Resul
         writer.write_line(b"\n")?;
     }
     // Like pysam's `with` block, close the output even when a record stops the run.
-    let outcome = filter_records(reader.as_mut(), writer.as_mut(), &roles, number);
+    let outcome = filter_records(reader.as_mut(), writer.as_mut(), &roles, number, quality);
     let closed = writer.finish();
-    let mosaic_only = outcome?;
+    let left_out = outcome?;
     closed?;
     eprintln!(
-        "INFO: {mosaic_only} records left out because every patient carrying them has a call flagged MosaicLowAF"
+        "INFO: {} records left out because a patient's genotype has DP below {} or GQ below {} (or none)",
+        left_out.low_quality, quality.min_dp, quality.min_gq
+    );
+    eprintln!(
+        "INFO: {} records left out because every patient carrying them has a call flagged MosaicLowAF",
+        left_out.mosaic_only
     );
     eprintln!("INFO: Filtered VCF written to {}", output.display());
     Ok(())
@@ -319,16 +363,26 @@ fn absent(line: usize, id: &str) -> Box<dyn Error> {
 /// DRAGEN's filter for a potential mosaic call below its allele fraction threshold.
 const MOSAIC_FILTER: &str = "MosaicLowAF";
 
-/// Writes the kept records; returns how many records were left out only because
-/// every patient carrying them has a call flagged MosaicLowAF in FORMAT FT.
+/// Records left out, by reason.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LeftOut {
+    /// A patient's genotype fails the quality rule.
+    low_quality: usize,
+    /// Every patient carrying the record has a call flagged MosaicLowAF in FORMAT FT.
+    mosaic_only: usize,
+}
+
+/// Writes the kept records; returns how many were left out for the quality rule
+/// and for mosaic calls.
 fn filter_records(
     reader: &mut dyn BufRead,
     writer: &mut dyn TextSink,
     roles: &Roles,
     mut number: usize,
-) -> Result<usize> {
+    quality: PatientQuality,
+) -> Result<LeftOut> {
     let mut buffer = Vec::new();
-    let mut mosaic_only = 0usize;
+    let mut left_out = LeftOut::default();
     while let Some(text) = next_line(reader, &mut buffer, &mut number)? {
         if text.is_empty() {
             continue;
@@ -382,9 +436,33 @@ fn filter_records(
         // A patient's call flagged MosaicLowAF in FORMAT FT (the person's own DRAGEN
         // filter) is not a germline call and does not count as carrying the record
         // (user decision, 29 November 2026).
-        let ft_index = fields
-            .get(8)
-            .and_then(|format| format.split(':').position(|key| key == "FT"));
+        let format_index = |tag: &str| {
+            fields
+                .get(8)
+                .and_then(|format| format.split(':').position(|key| key == tag))
+        };
+        let ft_index = format_index("FT");
+        // The quality rule, before anything else: every patient needs DP and GQ at or
+        // above the limits (user decision, 29 November 2026).
+        let value_at = |column: usize, index: Option<usize>| -> Option<i64> {
+            fields
+                .get(column)
+                .and_then(|value| value.split(':').nth(index?))
+                .and_then(|text| text.parse().ok())
+        };
+        let (dp_index, gq_index) = (format_index("DP"), format_index("GQ"));
+        let passes = |limit: i64, value: Option<i64>| limit <= 0 || value.is_some_and(|v| v >= limit);
+        let patients_pass = roles.patients.iter().all(|patient| match patient {
+            Sample::Column(column) => {
+                passes(quality.min_dp, value_at(*column, dp_index))
+                    && passes(quality.min_gq, value_at(*column, gq_index))
+            }
+            Sample::Absent(_) => true,
+        });
+        if !patients_pass {
+            left_out.low_quality += 1;
+            continue;
+        }
         let mosaic_call = |sample: &Sample| -> bool {
             let (Some(index), Sample::Column(column)) = (ft_index, sample) else {
                 return false;
@@ -407,7 +485,7 @@ fn filter_records(
             }
         }
         if !carried {
-            mosaic_only += usize::from(carried_mosaic);
+            left_out.mosaic_only += usize::from(carried_mosaic);
             continue;
         }
         let mut control_homozygous = false;
@@ -455,7 +533,7 @@ fn filter_records(
         writer.write_line(fields.join("\t").as_bytes())?;
         writer.write_line(b"\n")?;
     }
-    Ok(mosaic_only)
+    Ok(left_out)
 }
 
 /// GT text as pysam's allele tuple: an allele beyond the record's alleles is
@@ -586,6 +664,44 @@ mod tests {
     }
 
     #[test]
+    fn records_need_depth_and_quality_in_every_patient() {
+        // Columns 9 and 10: the patients; 11 and 12: the parents (never checked).
+        let record = |kid: &str, sib: &str| {
+            format!("chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:DP:GQ\t{kid}\t{sib}\t0/0:2:3\t./.:.:.\n")
+        };
+        let text = [
+            record("0/1:6:10", "0/0:30:50"),
+            record("0/1:5:40", "0/0:30:50"),
+            record("0/1:30:9", "0/0:30:50"),
+            record("0/1:30:40", "./.:.:."),
+            record("0/1:30:40", "0/1:6:10"),
+        ]
+        .concat();
+        let roles = Roles {
+            patients: vec![Sample::Column(9), Sample::Column(10)],
+            controls: vec![Sample::Column(11), Sample::Column(12)],
+            proband: Some(Sample::Column(9)),
+            father: Some(Sample::Column(11)),
+            mother: Some(Sample::Column(12)),
+            proband_sex: "1".into(),
+            end_defined: false,
+        };
+        let kept = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut writer = Lines(kept.clone());
+        let left_out = filter_records(
+            &mut std::io::Cursor::new(text),
+            &mut writer,
+            &roles,
+            0,
+            PatientQuality::default(),
+        )
+        .unwrap();
+        // Record 2: depth 5; record 3: GQ 9; record 4: the sibling has no values.
+        assert_eq!(left_out, LeftOut { low_quality: 3, mosaic_only: 0 });
+        assert_eq!(kept.borrow().iter().filter(|b| **b == b'\n').count(), 2);
+    }
+
+    #[test]
     fn mosaic_calls_of_patients_do_not_count_as_carried() {
         // Columns 9 and 10: two patients (proband, affected sibling); 11 and 12: parents.
         let record = |kid: &str, sib: &str| {
@@ -609,11 +725,12 @@ mod tests {
         };
         let kept = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut writer = Lines(kept.clone());
+        let off = PatientQuality { min_dp: 0, min_gq: 0 };
         let left_out =
-            filter_records(&mut std::io::Cursor::new(text), &mut writer, &roles, 0).unwrap();
+            filter_records(&mut std::io::Cursor::new(text), &mut writer, &roles, 0, off).unwrap();
         let written = String::from_utf8(kept.borrow().clone()).unwrap();
         // Records 1 and 4 have only mosaic carriers; 2 and 3 have a germline carrier.
-        assert_eq!(left_out, 2);
+        assert_eq!(left_out, LeftOut { low_quality: 0, mosaic_only: 2 });
         let kept_calls: Vec<&str> = written
             .lines()
             .map(|line| line.split('\t').nth(9).unwrap())

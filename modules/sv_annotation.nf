@@ -414,6 +414,9 @@ process SV_RANK {
     output:
     path "${name}_SV_Ranked.tsv", emit: ranked
     path "${name}_SV_Candidates.tsv", emit: candidates
+    // one prioritized table per family (privasv 0.20.0; user, 29 November
+    // 2026: "Each family should come with a prioritized SV table")
+    path "${name}_SV_Prioritized_Per_Family", emit: per_family
     path "${name}_SV_Rank_Counts.tsv", emit: counts
 
     script:
@@ -430,6 +433,7 @@ process SV_RANK {
         --top ${params.rank_top} \\
         --out "${name}_SV_Ranked.tsv" \\
         --out-candidates "${name}_SV_Candidates.tsv" \\
+        --per-family-dir "${name}_SV_Prioritized_Per_Family" \\
         --counts "${name}_SV_Rank_Counts.tsv"
     """
 }

@@ -119,12 +119,27 @@ pub struct Args {
     pub out: String,
     #[arg(long)]
     pub out_candidates: String,
+    /// Folder for one prioritized table per family (user, 29 November 2026:
+    /// "Each family should come with a prioritized SV table"):
+    /// <family>_SV_Prioritized.tsv, the family's rows of the ranked table in
+    /// rank order, with the same columns
+    #[arg(long)]
+    pub per_family_dir: Option<String>,
     #[arg(long)]
     pub counts: String,
 }
 
 fn num(s: &str) -> Option<f64> {
     if s.is_empty() || s == "." { None } else { s.parse().ok().filter(|x: &f64| x.is_finite()) }
+}
+
+/// The per-family table of `family` in `dir`: <family>_SV_Prioritized.tsv,
+/// with any character other than a letter, a digit, '.', '_' or '-' in the
+/// family name written as '_'.
+pub fn per_family_path(dir: &str, family: &str) -> String {
+    let safe: String = family.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
+    format!("{}/{}_SV_Prioritized.tsv", dir.trim_end_matches('/'), if safe.is_empty() { "_" } else { &safe })
 }
 
 fn gene_list(path: &Option<String>) -> Res<HashSet<String>> {
@@ -391,19 +406,38 @@ pub fn run(a: Args) -> Res<()> {
     counts.add("families", families.len() as u64);
     counts.add("families_with_a_phenotype_gene_ranking", families.iter().filter(|f| phenotype.contains_key(**f)).count() as u64);
     let (mut with_strong, mut with_two_hits) = (0u64, 0u64);
+    if let Some(dir) = &a.per_family_dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir, e))?;
+    }
     for f in families {
         let mut list: Vec<&(f64, f64, String, Vec<String>, &'static str)> = by_family[f].iter().collect();
         list.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal)
             .then(y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal)).then(x.2.cmp(&y.2)));
         with_strong += list.iter().any(|x| x.4 == "strong") as u64;
         with_two_hits += list.iter().any(|x| x.4 == "second_allele_in_trans") as u64;
+        // the family's own prioritized table: its rows of the ranked table, in rank order
+        let mut own = match &a.per_family_dir {
+            Some(dir) => {
+                let mut w = create(&per_family_path(dir, f))?;
+                put_str(&mut w, &names)?;
+                counts.add("per_family_tables", 1);
+                Some(w)
+            }
+            None => None,
+        };
         for (i, row) in list.iter().enumerate() {
             let line = format!("{}\t{}", i + 1, row.3.join("\t"));
             writeln!(out, "{}", line).map_err(|e| e.to_string())?;
+            if let Some(w) = own.as_mut() {
+                writeln!(w, "{}", line).map_err(|e| e.to_string())?;
+            }
             if i < a.top || !matches!(row.4, "low" | "common_in_controls") {
                 writeln!(cand, "{}", line).map_err(|e| e.to_string())?;
                 counts.add("candidate_rows", 1);
             }
+        }
+        if let Some(mut w) = own {
+            w.flush().map_err(|e| e.to_string())?;
         }
     }
     counts.add("families_with_a_strong_candidate", with_strong);
@@ -462,7 +496,7 @@ mod tests {
         std::fs::write(f("genes.tsv"), "gene_name\tloeuf\tpli\thaploinsufficiency\nREC\t1.2\t0\t.\nXR\t1.2\t0\t.\n").unwrap();
         run(Args { class: vec![f("class.tsv")], frequency: vec![], genes: vec![f("genes.tsv")], controls: vec![],
             phenotype_genes_dir: None, dispensable_genes: None, relevant_genes: None, phase: None, top: 2,
-            out: f("ranked.tsv"), out_candidates: f("candidates.tsv"), counts: f("counts.tsv") }).unwrap();
+            out: f("ranked.tsv"), out_candidates: f("candidates.tsv"), per_family_dir: None, counts: f("counts.tsv") }).unwrap();
         let text = std::fs::read_to_string(f("ranked.tsv")).unwrap();
         let header: Vec<&str> = text.lines().next().unwrap().split('\t').collect();
         let (id_at, compat_at) = (header.iter().position(|h| *h == "variant_id").unwrap(),
@@ -498,8 +532,19 @@ mod tests {
         run(Args { class: vec![f("class.tsv")], frequency: vec![f("freq.tsv")], genes: vec![f("genes.tsv")], controls: vec![],
             phenotype_genes_dir: Some(f("ph")), dispensable_genes: None,
             relevant_genes: None, phase: None, top: 2, out: f("ranked.tsv"), out_candidates: f("candidates.tsv"),
-            counts: f("counts.tsv") }).unwrap();
+            per_family_dir: Some(f("per_family")), counts: f("counts.tsv") }).unwrap();
         let text = std::fs::read_to_string(f("ranked.tsv")).unwrap();
+        // one prioritized table per family: the header, then that family's rows of the ranked table in rank order
+        let header = text.lines().next().unwrap();
+        for (family, n) in [("F1", 5), ("F2", 1)] {
+            let own = std::fs::read_to_string(per_family_path(&f("per_family"), family)).unwrap();
+            let rows: Vec<&str> = text.lines().skip(1).filter(|l| l.split('\t').nth(2) == Some(family)).collect();
+            assert_eq!(own.lines().next(), Some(header));
+            assert_eq!(own.lines().skip(1).collect::<Vec<_>>(), rows, "{}", family);
+            assert_eq!(rows.len(), n);
+        }
+        assert_eq!(std::fs::read_dir(f("per_family")).unwrap().count(), 2);
+        assert_eq!(per_family_path("d/", "F 1/x"), "d/F_1_x_SV_Prioritized.tsv");
         let order: Vec<(String, String)> = text.lines().skip(1).map(|l| {
             let c: Vec<&str> = l.split('\t').collect();
             (c[2].to_string(), c[1].to_string())
@@ -531,7 +576,7 @@ mod tests {
         run(Args { class: vec![f("class.tsv")], frequency: vec![f("freq.tsv")], genes: vec![f("genes.tsv")],
             controls: vec![f("controls.tsv")], phenotype_genes_dir: Some(f("ph")),
             dispensable_genes: None, relevant_genes: None, phase: None, top: 2, out: f("ranked2.tsv"),
-            out_candidates: f("candidates2.tsv"), counts: f("counts2.tsv") }).unwrap();
+            out_candidates: f("candidates2.tsv"), per_family_dir: None, counts: f("counts2.tsv") }).unwrap();
         let text = std::fs::read_to_string(f("ranked2.tsv")).unwrap();
         // without the last column (second_alleles)
         let row = |id: &str| text.lines().find(|l| l.split('\t').nth(1) == Some(id)).map(|l| l.rsplit_once('\t').unwrap().0)
@@ -562,7 +607,7 @@ mod tests {
         run(Args { class: vec![f("class3.tsv")], frequency: vec![], genes: vec![f("genes.tsv")], controls: vec![],
             phenotype_genes_dir: None, dispensable_genes: None, relevant_genes: None,
             phase: Some(f("phase.tsv")), top: 1, out: f("ranked3.tsv"), out_candidates: f("candidates3.tsv"),
-            counts: f("counts3.tsv") }).unwrap();
+            per_family_dir: None, counts: f("counts3.tsv") }).unwrap();
         let text = std::fs::read_to_string(f("ranked3.tsv")).unwrap();
         let tier = |id: &str, fam: &str| -> (String, String, String) {
             let l = text.lines().find(|l| { let c: Vec<&str> = l.split('\t').collect(); c[1] == id && c[2] == fam }).unwrap();

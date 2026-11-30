@@ -614,6 +614,13 @@ def check_after_filter_a(out, no_affected_carrier, nirvana=True):
         assert first["candidate_tier"] == "strong" and float(first["sort_index"]) > 0.99, first
         cand = table(os.path.join(out, "SV_SV_Candidates.tsv"))
         assert len(cand) == 3, cand
+        # one prioritized table per family: that family's rows of the ranked table, in rank order
+        per_family = os.path.join(out, "SV_SV_Prioritized_Per_Family")
+        assert sorted(os.listdir(per_family)) == [
+            "FAM1_SV_Prioritized.tsv", "FAM2_SV_Prioritized.tsv", "FAM3_SV_Prioritized.tsv"], os.listdir(per_family)
+        for fam in ("FAM1", "FAM2", "FAM3"):
+            own = table(os.path.join(per_family, fam + "_SV_Prioritized.tsv"))
+            assert own == [r for r in ranked if r["family"] == fam], (fam, own)
     # one strong (PS1), two moderate criteria and PP3: likely pathogenic,
     # with or without BP6
     assert sv8["class"] == "Likely pathogenic", sv8

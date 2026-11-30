@@ -103,7 +103,7 @@ pub struct QueryArgs {
 #[derive(ClapArgs)]
 pub struct FieldsArgs {
     /// The step whose --fields to print
-    #[arg(long = "for", value_parser = ["coding_filter", "population_filter", "concepts", "clinvar", "genes"])]
+    #[arg(long = "for", value_parser = ["coding_filter", "population_filter", "concepts", "clinvar"])]
     pub step: String,
 }
 
@@ -114,7 +114,6 @@ pub fn fields(a: FieldsArgs) -> Res<()> {
         "coding_filter" => crate::coding::TRANSCRIPT_FIELDS,
         "population_filter" => crate::population::NIRVANA_FIELDS,
         "clinvar" => crate::clinvar::NIRVANA_FIELDS,
-        "genes" => crate::rank::GENE_FIELDS,
         _ => crate::join::TRANSCRIPT_FIELDS,
     });
     Ok(())

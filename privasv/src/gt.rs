@@ -27,6 +27,14 @@ pub fn hom_or_hemi(g: &Option<Gt>) -> bool {
     }
 }
 
+/// PriVA's copy count for the ranking's one-copy penalty (acmg_scoring.rs,
+/// pedigree copies: the number of '1' characters in the genotype text): how
+/// often allele 1 appears. "0/1" and a male's single "1" are one copy,
+/// "1/1" two; a missing genotype none.
+pub fn allele_one_copies(g: &Option<Gt>) -> usize {
+    g.as_ref().map_or(0, |g| g.iter().filter(|a| **a == Some(1)).count())
+}
+
 /// _genotype_exists: every allele called.
 pub fn complete(g: &Option<Gt>) -> bool {
     match g {

@@ -540,12 +540,16 @@ pub fn run(a: Args) -> Res<()> {
     // there the recessive-only comparison of affected members stays off.
     let (affected_carriers_col, affected_hom_col) =
         (e.col("affected_carriers")?, e.col("affected_hom_or_hemi_carriers").ok());
+    // PriVA's copies for the ranking's one-copy penalty, passed on to sv-rank (privasv 0.21.0)
+    let copy_cols: Vec<usize> = ["affected_two_copy_carriers", "affected_male_one_copy", "affected_female_one_copy"]
+        .iter().map(|n| e.col(n).map_err(|x| format!("{} (an evidence table of privasv 0.21.0 or later is needed)", x)))
+        .collect::<Res<Vec<_>>>()?;
     let mut out = create(&a.out)?;
     put_str(&mut out, &["variant_id", "family", "transcript_id", "gene_name", "inheritance", "source", "PVS1", "PM4",
         "BP3", "PM2", "BA1", "BS1", "BS2", "PS2", "PM6", "BS4", "criteria", "posterior", "class", "notes", "PS3", "BS3",
         "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type", "PM1", "PP1", "PM3", "BP2", "PS1", "PM5",
         "PP3", "BP4", "sv_effect", "variant_inheritance", "variant_penetrance", "variant_inheritance_basis",
-        "affected_hom_or_hemi_carriers"])?;
+        "affected_two_copy_carriers", "affected_male_one_copy", "affected_female_one_copy"])?;
     let mut tally: HashMap<String, u64> = HashMap::new();
     while let Some(r) = e.row()? {
         let id = field(&r, ec[0]).to_string();
@@ -613,7 +617,8 @@ pub fn run(a: Args) -> Res<()> {
                 cells.map_or(String::new(), |c| c.inheritance.clone()),
                 cells.map_or(String::new(), |c| c.penetrance.clone()),
                 cells.map_or(".".to_string(), |c| c.inheritance_basis.clone()),
-                affected_hom_col.map_or(".".to_string(), |c| field(&r, c).to_string())];
+                field(&r, copy_cols[0]).to_string(), field(&r, copy_cols[1]).to_string(),
+                field(&r, copy_cols[2]).to_string()];
             *tally.entry(format!("class:{}", class(post))).or_default() += 1;
             *tally.entry("rows_with_an_inheritance".into()).or_default() += inh.known as u64;
             for (name, at) in [("PS2", 13), ("PM6", 14), ("BS2", 12), ("BS4", 15), ("PM1", 28), ("PP1", 29), ("PM3", 30), ("BP2", 31),

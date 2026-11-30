@@ -45,6 +45,17 @@ impl SvEffect {
         }
     }
 
+    /// The effect named by `word` (the class table's sv_effect column), or none
+    /// (".": no hub row).
+    pub fn from_word(word: &str) -> Option<SvEffect> {
+        match word {
+            "LoF" => Some(SvEffect::Lof),
+            "GoF" => Some(SvEffect::Gof),
+            "unknown" => Some(SvEffect::Unknown),
+            _ => None,
+        }
+    }
+
     /// The effect as PriVA's hub reads it.
     pub fn as_effect(self) -> Effect {
         match self {

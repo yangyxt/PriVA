@@ -338,10 +338,7 @@ process PP1_SEGREGATION {
 // Cis or trans with a pathogenic variant of the same gene, for BP2 and PM3:
 // the classed SV records of all cohort files against each other and, with
 // --small_variant_tables, against the pathogenic small variants of the
-// same people (PriVA's family tables). Since 29 November 2026 it also lists
-// the second alleles of each likely pathogenic or pathogenic record (the
-// gene's other such SV records, and small variants of PriVA's ACMG_class
-// pathogenic, likely pathogenic or uncertain, with their copy) for SV_RANK.
+// same people (PriVA's family tables).
 process SV_PHASE {
     publishDir params.outdir, mode: 'copy'
     memory params.judge_memory
@@ -360,8 +357,7 @@ process SV_PHASE {
 
     script:
     def small = small_variants
-        ? "--small-variants small/* --small-variant-gene-column \"${params.small_variant_gene_column}\"" +
-            " --small-variant-class-column \"${params.small_variant_class_column}\"" : ''
+        ? "--small-variants small/* --small-variant-gene-column \"${params.small_variant_gene_column}\"" : ''
     """
     privasv sv-phase --class class/* --vcf vcf/* --ped "${ped}" ${small} \\
         --out "${name}_SV_Phase.tsv" \\
@@ -369,31 +365,9 @@ process SV_PHASE {
     """
 }
 
-process GENE_VALUES {
-    tag "${stem}"
-    memory params.judge_memory
-    time params.judge_time
-
-    input:
-    tuple val(stem), path(nirvana_json), path(nirvana_index)
-
-    output:
-    path "${stem}_Gene_Values.tsv", emit: table
-
-    script:
-    """
-    privasv nirvana-query --json "${nirvana_json}" \\
-        --index "${nirvana_index}" --section genes \\
-        --fields "\$(privasv nirvana-fields --for genes)" \\
-        --out "${stem}_Gene_Values.tsv"
-    """
-}
-
-// PriVA's ranking of the classed records per family, over all cohort
-// files together, and the first candidate shortlist per family. With the
-// table of SV_PHASE, a likely pathogenic record in a recessive gene with a
-// likely pathogenic second allele on the other copy (an SV record or a small
-// variant) is ranked as two hits (since 29 November 2026).
+// PriVA's ranking of the classed rows per family, over all cohort files
+// together (PriVA's sort index, with its pext factor since privasv 0.21.0),
+// and one prioritized table per family.
 process SV_RANK {
     tag "${name}"
     publishDir params.outdir, mode: 'copy'
@@ -402,37 +376,35 @@ process SV_RANK {
 
     input:
     path class_tables, stageAs: 'class/*'
-    path frequency_tables, stageAs: 'frequency/*'
-    path gene_tables, stageAs: 'genes/*'
+    path expression_tables, stageAs: 'expression/*'
     path phenotype_genes, stageAs: 'phenotype_genes'
     path dispensable_genes
     path relevant_genes
     path control_tables, stageAs: 'controls/*'
-    path phase_table, stageAs: 'phase/*'
     val name
 
     output:
     path "${name}_SV_Ranked.tsv", emit: ranked
-    path "${name}_SV_Candidates.tsv", emit: candidates
     // one prioritized table per family (privasv 0.20.0; user, 29 November
     // 2026: "Each family should come with a prioritized SV table")
     path "${name}_SV_Prioritized_Per_Family", emit: per_family
     path "${name}_SV_Rank_Counts.tsv", emit: counts
 
     script:
-    // each row's inheritance is in the class tables (variant_inheritance and
-    // variant_penetrance of PriVA's hub)
+    // each row's hub effect, inheritance and copies are in the class tables;
+    // its pext in the expression tables (PRIVA_CACHE_ANNOTATION)
     def ph = phenotype_genes ? '--phenotype-genes-dir phenotype_genes' : ''
     def dis = dispensable_genes ? "--dispensable-genes \"${dispensable_genes}\"" : ''
     def rel = relevant_genes ? "--relevant-genes \"${relevant_genes}\"" : ''
     def con = control_tables ? '--controls controls/*' : ''
-    def second = phase_table ? '--phase phase/*' : ''
+    def ex = expression_tables ? '--expression expression/*' : ''
     """
-    privasv sv-rank --class class/* --frequency frequency/* \\
-        --genes genes/* ${ph} ${dis} ${rel} ${con} ${second} \\
-        --top ${params.rank_top} \\
+    privasv sv-rank --class class/* ${ex} ${ph} ${dis} ${rel} ${con} \\
+        --pext-tissues "${params.rank_pext_tissues}" \\
+        --pext-low-expression-cutoff ${params.rank_pext_low_expression_cutoff} \\
+        --pext-penalty-floor ${params.rank_pext_penalty_floor} \\
+        --pext-penalty-shape ${params.rank_pext_penalty_shape} \\
         --out "${name}_SV_Ranked.tsv" \\
-        --out-candidates "${name}_SV_Candidates.tsv" \\
         --per-family-dir "${name}_SV_Prioritized_Per_Family" \\
         --counts "${name}_SV_Rank_Counts.tsv"
     """

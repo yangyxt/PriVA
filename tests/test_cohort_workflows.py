@@ -611,9 +611,16 @@ def check_after_filter_a(out, no_affected_carrier, nirvana=True):
         assert {(r["family"], r["variant_id"], r["family_rank"]) for r in ranked} == \
             {("FAM1", "SV1", "1"), ("FAM2", "SV8", "1"), ("FAM3", "SV5", "1")}, ranked
         first = [r for r in ranked if r["variant_id"] == "SV1"][0]
-        assert first["candidate_tier"] == "strong" and float(first["sort_index"]) > 0.99, first
-        cand = table(os.path.join(out, "SV_SV_Candidates.tsv"))
-        assert len(cand) == 3, cand
+        # PriVA's sort index (privasv 0.21.0): the posterior times its factors, the pext factor among them
+        assert (first["posterior"], first["sort_index"], first["pext_sort_index"], first["sv_effect"]) == \
+            ("0.9997", "0.999700", "1.0000", "LoF"), first
+        assert "candidate_tier" not in first and not os.path.exists(os.path.join(out, "SV_SV_Candidates.tsv")), first
+        # this workflow starts from a made-up criteria table, so no expression step runs and the ranking has no
+        # pext; the pext factor and its join (record and transcript) are checked by rank.rs's unit tests, and the
+        # join on the 29 November cohort outputs (146,433 of 146,433 criteria rows found in the expression tables)
+        rc = counts(os.path.join(out, "SV_SV_Rank_Counts.tsv"))
+        assert (rc["pext_column"], rc["transcript_rows_with_an_expression_value"], rc["rows_with_a_loss_effect"]) == \
+            (".", "0", "2"), rc
         # one prioritized table per family: that family's rows of the ranked table, in rank order
         per_family = os.path.join(out, "SV_SV_Prioritized_Per_Family")
         assert sorted(os.listdir(per_family)) == [

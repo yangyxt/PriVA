@@ -8,7 +8,6 @@ include { NMD_PROJECTOR } from './modules/sv_annotation'
 include { VEP_PROTEIN_CHANGE } from './modules/sv_annotation'
 include { PRIVA_CACHE_ANNOTATION } from './modules/sv_annotation'
 include { CLINVAR_CRITERIA } from './modules/sv_annotation'
-include { GENE_VALUES } from './modules/sv_annotation'
 include { COHORT_CONTROLS } from './modules/sv_annotation'
 include { PP1_SEGREGATION } from './modules/sv_annotation'
 include { SV_PHASE } from './modules/sv_annotation'
@@ -480,6 +479,8 @@ workflow {
             ? channel.fromPath(params.small_variant_tables,
                 checkIfExists: true).collect() : []
         classed = false
+        // the expression tables of PRIVA_CACHE_ANNOTATION, for the ranking's pext
+        expression = []
         if( params.nmd_repo ) {
             if( params.filter_a_source != 'nirvana' ) {
                 error "the annotation tasks read the Nirvana JSON: " +
@@ -565,6 +566,7 @@ workflow {
                     checkIfExists: true),
                 pm1Regions(), knownChanges())
             criteria = ann.criteria.map { _s, f -> f }.collect()
+            expression = ann.expression.map { _s, f -> f }.collect()
             counts = counts.mix(nmd.counts, ann.counts.flatten())
             classed = true
         }
@@ -593,12 +595,10 @@ workflow {
             cls = SV_CLASSIFY(classInput, criteria, hubTable, bp5, ph.table, '')
             counts = counts.mix(ph.counts, cls.counts)
         }
-        // PriVA's ranking per family over all files, and the candidates
+        // PriVA's ranking per family over all files, one table per family
         if( classed && params.filter_a_source == 'nirvana' ) {
-            gv = GENE_VALUES(indexed)
             rk = SV_RANK(cls.table.map { _s, f -> f }.collect(),
-                freq.table.map { _s, f -> f }.collect(),
-                gv.table.collect(),
+                expression,
                 params.phenotype_genes_dir
                     ? file(params.phenotype_genes_dir, type: 'dir',
                         checkIfExists: true) : [],
@@ -609,9 +609,6 @@ workflow {
                 params.relevant_genes
                     ? file(params.relevant_genes, checkIfExists: true) : [],
                 con.table.map { _s, f -> f }.collect(),
-                // the second alleles of each likely pathogenic record (SV
-                // records and PriVA's small variants), from SV_PHASE
-                ph.table,
                 params.workflow_name ?: 'SV')
             counts = counts.mix(rk.counts)
         }

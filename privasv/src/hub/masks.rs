@@ -65,9 +65,43 @@ pub fn variant_condition_masks(variant_inheritance: &str, variant_penetrance: &s
     }
 }
 
+/// Copied from PriVA `rust/src/acmg_variant_mechanism/variant_mechanism_masks.rs`
+/// (branch feature/nextflow-rust-migration at 54b62e45), `effect_match`: the
+/// effect text names `token` as `exact_known_TOKEN` or as a `+TOKEN` part.
+fn effect_match(s: &str, token: &str) -> bool {
+    let right = |r: &str| r.is_empty() || r.starts_with('+') || r == "\n";
+    if s.strip_prefix("exact_known_").and_then(|r| r.strip_prefix(token)).is_some_and(right) {
+        return true;
+    }
+    s.match_indices('+').any(|(i, _)| s[i + 1..].strip_prefix(token).is_some_and(right))
+}
+
+/// PriVA's `is_predicted_lof` (the same file): not `uncertain`, and a
+/// loss-of-function score of at least 1 or the effect
+/// `predicted_LOF_high_confidence`. The ranking's one-copy penalty reads it.
+pub fn is_predicted_lof(variant_effect: &str, lof_score: f64) -> bool {
+    variant_effect != "uncertain" && (lof_score >= 1.0 || variant_effect == "predicted_LOF_high_confidence")
+}
+
+/// PriVA's `is_exact_gof` (the same file): a gain-of-function score of 2, or
+/// the effect names GOF.
+pub fn is_exact_gof(variant_effect: &str, gof_score: f64) -> bool {
+    gof_score == 2.0 || effect_match(variant_effect, "GOF")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priva_loss_and_gain_tests() {
+        assert!(is_predicted_lof("exact_known_LOF", 2.0) && !is_exact_gof("exact_known_LOF", 0.0));
+        assert!(!is_predicted_lof("exact_known_GOF", 0.0) && is_exact_gof("exact_known_GOF", 2.0));
+        // uncertain: every mechanism allowed, neither a predicted loss nor an exact gain
+        assert!(!is_predicted_lof("uncertain", 1.0) && !is_exact_gof("uncertain", 1.0));
+        assert!(is_predicted_lof("predicted_LOF_high_confidence", f64::NAN));
+        assert!(effect_match("predicted_LOF+GOF", "GOF") && !effect_match("exact_known_GOFX", "GOF"));
+    }
 
     #[test]
     fn masks_from_tokens() {

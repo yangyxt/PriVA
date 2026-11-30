@@ -51,7 +51,7 @@ pub struct Args {
     pub keep_failed_calls: bool,
 }
 
-pub const EVIDENCE_COLUMNS: [&str; 24] = [
+pub const EVIDENCE_COLUMNS: [&str; 27] = [
     "variant_id", "family", "chrom_type", "members_in_vcf", "affected_members",
     "affected_carriers", "affected_noncarriers", "unaffected_members",
     "unaffected_carriers", "proband", "proband_sex", "proband_zygosity",
@@ -59,7 +59,15 @@ pub const EVIDENCE_COLUMNS: [&str; 24] = [
     "source", "transmitting_parent", "transmitting_parent_affected",
     "other_affected_carriers", "family_kind", "carriers_in_family",
     "source_if_missing_is_reference", "affected_hom_or_hemi_carriers",
+    "affected_two_copy_carriers", "affected_male_one_copy", "affected_female_one_copy",
 ];
+
+/// PriVA's patient sexes for the ranking (acmg_scoring.rs): male "1", "1.0",
+/// "m" or "male"; female "2", "2.0", "f" or "female"; anything else neither.
+fn patient_sex(sex: &str) -> (bool, bool) {
+    let s = sex.trim().to_ascii_lowercase();
+    (["1", "1.0", "m", "male"].contains(&s.as_str()), ["2", "2.0", "f", "female"].contains(&s.as_str()))
+}
 
 fn expected_copies(ct: &str, sex: &str) -> u32 {
     match (ct, sex) {
@@ -268,6 +276,13 @@ pub fn run(a: Args) -> Res<()> {
             };
             let aff_non = affected.iter().filter(|p| gt::complete(g(p)) && !gt::carrier(g(p))).count();
             let other_aff = affected.iter().filter(|p| p.id != pid && gt::carrier(g(p))).count();
+            // PriVA's copies of the ranking's one-copy penalty (privasv 0.21.0): patients
+            // holding allele 1 twice, and whether a male or a female patient holds it once
+            let copies = |p: &Person| gt::allele_one_copies(g(p));
+            let two_copy = affected.iter().filter(|p| copies(p) >= 2).count();
+            let one_copy_of = |male: bool| affected.iter()
+                .any(|p| copies(p) == 1 && if male { patient_sex(&p.sex).0 } else { patient_sex(&p.sex).1 });
+            let yes = |b: bool| if b { "yes" } else { "no" }.to_string();
             let row = vec![
                 id.clone(), fam.clone(), ct.to_string(), members.len().to_string(), affected.len().to_string(),
                 affected.iter().filter(|p| gt::carrier(g(p))).count().to_string(), aff_non.to_string(),
@@ -277,6 +292,7 @@ pub fn run(a: Args) -> Res<()> {
                 pheno(&fid).to_string(), pheno(&mid).to_string(), src.to_string(), transmitting.to_string(),
                 tp_aff, other_aff.to_string(), family_kind(members, *proband, &col).to_string(), carriers.to_string(),
                 src_ref.to_string(), affected.iter().filter(|p| gt::hom_or_hemi(g(p))).count().to_string(),
+                two_copy.to_string(), yes(one_copy_of(true)), yes(one_copy_of(false)),
             ];
             *by_source.entry(match src_ref {
                 "DENOVO" => "if_missing_is_reference:DENOVO",
@@ -345,5 +361,10 @@ mod tests {
         assert!(gt::hom_or_hemi(&gt::from_copy_number(Some(2.0), 1, false)));
         assert!(!gt::carrier(&gt::from_copy_number(Some(2.0), 2, false)));
         assert!(gt::from_copy_number(None, 2, true).is_none());
+        // PriVA's copy count of the ranking: a male's single "1" is one copy, "1/1" two
+        assert_eq!([g("0/1"), g("1"), g("1/1"), g("1|1"), g("./."), g("0/0"), g("./1"), None]
+            .iter().map(gt::allele_one_copies).collect::<Vec<_>>(), [1, 1, 2, 2, 0, 0, 1, 0]);
+        assert_eq!([patient_sex("1"), patient_sex("Male"), patient_sex(" 2 "), patient_sex("0")],
+            [(true, false), (true, false), (false, true), (false, false)]);
     }
 }

@@ -270,6 +270,18 @@ pub struct Freq { pub status: String, pub af: Option<f64>, pub an: Option<f64>, 
 
 fn num(s: &str) -> Option<f64> { if s.is_empty() || s == "." { None } else { s.parse().ok() } }
 
+/// PriVA's is_exact_gof on the hub's effect of a row (sv_effect: LoF, GoF or
+/// unknown): PriVA's pvs1_criteria sets PVS1 to 0 on such a row.
+pub fn is_exact_gof_effect(sv_effect: &str) -> bool {
+    crate::hub::sv_effect::SvEffect::from_word(sv_effect).is_some_and(|e| {
+        let e = e.as_effect();
+        crate::hub::masks::is_exact_gof(&e.variant_effect, e.scores[1] as f64)
+    })
+}
+
+/// A text cell, or "." when empty.
+fn or_dot(s: &str) -> String { if s.is_empty() { ".".to_string() } else { s.to_string() } }
+
 /// PM2, BA1, BS1, BS2 by PriVA's rules on gnomAD-SV (values 0-5) and
 /// a note.
 pub fn frequency_criteria(f: &Freq, inh: &Inh, ct: &str, control: Option<(f64, f64)>) -> (u8, u8, u8, u8, String) {
@@ -549,7 +561,8 @@ pub fn run(a: Args) -> Res<()> {
         "BP3", "PM2", "BA1", "BS1", "BS2", "PS2", "PM6", "BS4", "criteria", "posterior", "class", "notes", "PS3", "BS3",
         "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type", "PM1", "PP1", "PM3", "BP2", "PS1", "PM5",
         "PP3", "BP4", "sv_effect", "variant_inheritance", "variant_penetrance", "variant_inheritance_basis",
-        "affected_two_copy_carriers", "affected_male_one_copy", "affected_female_one_copy"])?;
+        "affected_two_copy_carriers", "affected_male_one_copy", "affected_female_one_copy", "variant_condition_ids",
+        "variant_condition_histories"])?;
     let mut tally: HashMap<String, u64> = HashMap::new();
     while let Some(r) = e.row()? {
         let id = field(&r, ec[0]).to_string();
@@ -582,17 +595,24 @@ pub fn run(a: Args) -> Res<()> {
             let pp1 = segregation.get(&id).map_or(0, |c| crate::pp1::pp1_strength(c, inh, ct));
             let (bp2, pm3) = bp2_pm3(inh, cis, trans, pm2);
             let ps1 = if own_pathogenic { 0 } else { cr.ps1 };
-            let path = [cr.pvs1, cr.pm4, pm2, ps2, pm6, ps3, pp5, cr.pm1, pp1, pm3, ps1, cr.pm5, cr.pp3];
+            // PriVA's pvs1_criteria sets PVS1 to 0 on a row whose effect is an exact gain of function
+            // (is_exact_gof; user, 30 November 2026: "for variant effect only known to GOF, then do not give it PVS1")
+            let exact_gof = cells.is_some_and(|c| is_exact_gof_effect(&c.sv_effect));
+            let pvs1 = if exact_gof { 0 } else { cr.pvs1 };
+            let path = [pvs1, cr.pm4, pm2, ps2, pm6, ps3, pp5, cr.pm1, pp1, pm3, ps1, cr.pm5, cr.pp3];
             let ben = [cr.bp3, ba1, bs1, bs2, b4, bs3, bp6, b5, bp2, cr.bp4];
             let post = posterior(&path, &ben);
             let mut names = Vec::new();
-            for (n, v) in [("PVS1", cr.pvs1), ("PS1", ps1), ("PS2", ps2), ("PS3", ps3), ("PM1", cr.pm1), ("PM2", pm2),
+            for (n, v) in [("PVS1", pvs1), ("PS1", ps1), ("PS2", ps2), ("PS3", ps3), ("PM1", cr.pm1), ("PM2", pm2),
                 ("PM3", pm3), ("PM4", cr.pm4), ("PM5", cr.pm5), ("PM6", pm6), ("PP1", pp1), ("PP3", cr.pp3), ("PP5", pp5),
                 ("BA1", ba1), ("BS1", bs1), ("BS2", bs2), ("BS3", bs3), ("BS4", b4), ("BP2", bp2), ("BP3", cr.bp3),
                 ("BP4", cr.bp4), ("BP5", b5), ("BP6", bp6)] {
                 if v > 0 { names.push(label(n, v)); }
             }
             let mut notes = vec![format!("PVS1 row: {}", cr.pvs1_label)];
+            if exact_gof && cr.pvs1 > 0 {
+                notes.push("PVS1 cleared: the hub calls the row a gain of function (PriVA's rule)".into());
+            }
             if !note.is_empty() { notes.push(note); }
             if !inh.known {
                 notes.push(match cells {
@@ -606,7 +626,7 @@ pub fn run(a: Args) -> Res<()> {
                 notes.push("PS1 cleared: the record is itself a pathogenic ClinVar entry with two stars or more".into());
             }
             let row = vec![id.clone(), family.clone(), cr.transcript.clone(), cr.gene.clone(), inh.modes(),
-                field(&r, ec[9]).to_string(), cr.pvs1.to_string(), cr.pm4.to_string(), cr.bp3.to_string(), pm2.to_string(),
+                field(&r, ec[9]).to_string(), pvs1.to_string(), cr.pm4.to_string(), cr.bp3.to_string(), pm2.to_string(),
                 ba1.to_string(), bs1.to_string(), bs2.to_string(), ps2.to_string(), pm6.to_string(), b4.to_string(),
                 if names.is_empty() { ".".into() } else { names.join(";") }, format!("{:.4}", post), class(post).into(), notes.join("; "),
                 ps3.to_string(), bs3.to_string(), pp5.to_string(), bp6.to_string(), b5.to_string(),
@@ -618,9 +638,13 @@ pub fn run(a: Args) -> Res<()> {
                 cells.map_or(String::new(), |c| c.penetrance.clone()),
                 cells.map_or(".".to_string(), |c| c.inheritance_basis.clone()),
                 field(&r, copy_cols[0]).to_string(), field(&r, copy_cols[1]).to_string(),
-                field(&r, copy_cols[2]).to_string()];
+                field(&r, copy_cols[2]).to_string(),
+                // the conditions that decided the row, for review (user, 30 November 2026)
+                cells.map_or(".".to_string(), |c| or_dot(&c.condition_ids)),
+                cells.map_or(".".to_string(), |c| or_dot(&c.condition_histories))];
             *tally.entry(format!("class:{}", class(post))).or_default() += 1;
             *tally.entry("rows_with_an_inheritance".into()).or_default() += inh.known as u64;
+            *tally.entry("rows_with_pvs1_cleared_as_gain_of_function".into()).or_default() += (exact_gof && cr.pvs1 > 0) as u64;
             for (name, at) in [("PS2", 13), ("PM6", 14), ("BS2", 12), ("BS4", 15), ("PM1", 28), ("PP1", 29), ("PM3", 30), ("BP2", 31),
                 ("PS1", 32), ("PM5", 33), ("PP3", 34), ("BP4", 35)] {
                 *tally.entry(format!("rows_with:{}", name)).or_default() += (row[at] != "0") as u64;
@@ -660,6 +684,13 @@ mod ps1_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pvs1_cleared_only_on_gain_of_function() {
+        // PriVA: PVS1 is set to 0 on an exact gain of function; LoF and unknown keep it
+        assert!(super::is_exact_gof_effect("GoF"));
+        assert!(!super::is_exact_gof_effect("LoF") && !super::is_exact_gof_effect("unknown") && !super::is_exact_gof_effect("."));
+    }
+
     use super::*;
     #[test]
     fn scoring_matches_priva_examples() {

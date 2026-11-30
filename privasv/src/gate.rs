@@ -7,7 +7,9 @@
 //! gene_has_lof_mechanism_history in gene_mechanism_conditions.rs). Any one of
 //! six sources opens the gate:
 //!   hpo                a curated loss-of-function mechanism in PriVA's
-//!                      condition cache
+//!                      condition cache, looked up as PriVA's hub does
+//!                      (gene_lof_mechanism_history): the gene name resolved
+//!                      to its HGNC symbol first (since privasv 0.21.0)
 //!   clinvar            the gene has a pathogenic or likely pathogenic
 //!                      ClinVar record at two stars or better
 //!   loeuf              LOEUF (gnomAD oe_lof_upper of the transcript) below
@@ -42,6 +44,10 @@ pub struct Args {
     pub nonlof_json: String,
     #[arg(long)]
     pub hpo_cache: String,
+    /// PriVA's HGNC table: the hub's symbol resolution before the condition
+    /// cache is read (privasv 0.21.0)
+    #[arg(long)]
+    pub hgnc_table: String,
     #[arg(long)]
     pub out: String,
     #[arg(long)]
@@ -73,8 +79,20 @@ fn get<'a>(v: &'a Value, key: &str) -> Res<Option<&'a Value>> {
 /// assertion (ClinGen's only with sufficient evidence): since privasv 0.17.0
 /// the copy of PriVA's function in the hub (src/hub/conditions.rs), so that
 /// privasv holds one copy of it.
+#[cfg(test)]
 fn gene_has_lof_mechanism_history(record: &Value) -> Res<bool> {
     Ok(crate::hub::conditions::gene_has_lof_mechanism_history(record))
+}
+
+/// The gene's loss-of-function history as PriVA's hub writes it
+/// (gene_lof_mechanism_history of annotate_gene_mechanism_categories): the
+/// gene name resolved to its HGNC symbol, the condition cache read by the
+/// hub's reader (each gene under its cache spelling and its resolved
+/// symbol), then the hub's gene_has_lof_mechanism_history (privasv 0.21.0;
+/// user, 30 November 2026: "If it is, pls follow PriVA's implementation").
+pub fn lof_history_of(name: &str, resolver: &crate::hub::resources::HgncResolver,
+    cache: &crate::hub::resources::ConditionCache) -> bool {
+    cache.gene(&resolver.resolve(name, false)).is_some_and(crate::hub::conditions::gene_has_lof_mechanism_history)
 }
 
 /// (transcript ID without version, gene ID, gene name), each once, in order.
@@ -184,12 +202,12 @@ pub fn run(a: Args) -> Res<()> {
     })?;
     let clingen = clingen_scores(&a.clingen_dosage)?;
     let non_lof = load_non_lof_gene_set(&a.nonlof_json)?;
-    let cache = read_json(&a.hpo_cache)?;
-    let records = cache.get("genes").unwrap_or(&cache).as_object().ok_or("the condition cache is not an object")?;
-    let mut hpo: HashSet<&str> = HashSet::new();
-    for (symbol, record) in records {
-        if record.is_object() && gene_has_lof_mechanism_history(record)? {
-            hpo.insert(symbol);
+    let resolver = crate::hub::resources::HgncResolver::load(&a.hgnc_table)?;
+    let cache = crate::hub::resources::ConditionCache::read(&a.hpo_cache, &resolver)?;
+    let mut hpo: HashMap<&str, bool> = HashMap::new();
+    for (_, _, name) in &transcripts {
+        if !hpo.contains_key(name.as_str()) {
+            hpo.insert(name.as_str(), lof_history_of(name, &resolver, &cache));
         }
     }
 
@@ -204,7 +222,7 @@ pub fn run(a: Args) -> Res<()> {
         let value = loeuf.get(tid.as_str()).copied();
         let am = am_gene.get(gene.as_str()).copied();
         let score = clingen.get(name.as_str()).copied();
-        let curated = hpo.contains(name.as_str());
+        let curated = hpo.get(name.as_str()).copied().unwrap_or(false);
         let sources: Vec<&str> = [("hpo", curated), ("clinvar", clinvar_genes.contains(gene.as_str())),
             ("loeuf", value.is_some_and(|x| x < LOEUF_CUTOFF)),
             ("alphamissense", am.is_some_and(|x| x > ALPHAMISSENSE_CUTOFF)), ("clingen_hi", score == Some(3)),
@@ -234,7 +252,7 @@ pub fn run(a: Args) -> Res<()> {
     items.extend([item("genes_in_annotation", genes.len()), item("genes_with_open_gate", genes_open.len()),
         item("clinvar_transcripts_read", clinvar_tx.len()), item("clinvar_transcripts_not_in_annotation",
             clinvar_tx.iter().filter(|t| !gene_of.contains_key(t.as_str())).count()),
-        item("clinvar_pathogenic_genes", clinvar_genes.len()), item("hpo_genes_with_lof_history", hpo.len()),
+        item("clinvar_pathogenic_genes", clinvar_genes.len()), item("hpo_genes_with_lof_history", hpo.values().filter(|h| **h).count()),
         item("non_lof_gene_symbols", non_lof.len()), item("clingen_genes_with_a_score", clingen.len())]);
     write_items(&a.counts, &items)
 }
@@ -260,5 +278,21 @@ mod tests {
         assert!(!has(json!({"conditions": null})));
         // the hub's copy reads a malformed condition as missing
         assert!(!has(json!({"conditions": {"c": 3}})));
+    }
+
+    #[test]
+    fn history_by_the_hubs_resolved_symbol() {
+        // a gene named by its previous symbol finds its history, as in PriVA's hub
+        let resolver = crate::hub::resources::HgncResolver::parse("hgnc_id\tsymbol\tprev_symbol\nHGNC:1\tNEWNAME\tOLDNAME\n");
+        let dir = std::env::temp_dir().join(format!("privasv_gate_hgnc_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.json");
+        let g = gene("include", "GenCC", "", "curated");
+        std::fs::write(&path, json!({"_meta": {"schema_version": "1.2"}, "genes": {"NEWNAME": g, "OTHER": {}}}).to_string())
+            .unwrap();
+        let cache = crate::hub::resources::ConditionCache::read(path.to_str().unwrap(), &resolver).unwrap();
+        assert!(lof_history_of("OLDNAME", &resolver, &cache) && lof_history_of("NEWNAME", &resolver, &cache));
+        assert!(!lof_history_of("OTHER", &resolver, &cache) && !lof_history_of("MISSING", &resolver, &cache));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

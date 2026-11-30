@@ -60,6 +60,8 @@ process BUILD_GENE_GATE {
         --nonlof-json \\
             "${m}/gene_nonlof_mechanism_curated_assertions.json.gz" \\
         --hpo-cache "${m}/hpo_condition_mechanism_cache.json.gz" \\
+        --hgnc-table \\
+            "${priva_data}/hgnc/hgnc_non_alt_loci_set_sha256_890b18743cc8.tsv" \\
         --out Gene_Gate.tsv --counts Gene_Gate_Counts.tsv
     """
 }

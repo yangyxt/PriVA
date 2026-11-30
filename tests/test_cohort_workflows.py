@@ -590,6 +590,8 @@ def check_after_filter_a(out, no_affected_carrier, nirvana=True):
         rows = {k: r for k, r in rows.items() if k[0] != "SV7"}
     assert set(rows) == {("SV1", "FAM1"), ("SV5", "FAM3"), ("SV8", "FAM2")}, rows.keys()
     sv1 = rows[("SV1", "FAM1")]
+    # the conditions that decided each row, from the mechanism hub (privasv 0.21.0; user, 30 November 2026)
+    assert (sv1["variant_condition_ids"], sv1["variant_condition_histories"]) == ("C1", "C1|UNRESOLVED|dominant|"), sv1
     assert sv1["class"] == "Pathogenic" and sv1["source"] == "DENOVO", sv1
     assert set(sv1["criteria"].split(";")) == {"PVS1", "PS2", "PM2", "PM5"}, sv1["criteria"]
     assert (sv1["PS1"], sv1["PM5"], sv1["PP3"], sv1["BP4"]) == ("0", "2", "0", "0"), sv1

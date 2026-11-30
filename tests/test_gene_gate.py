@@ -72,7 +72,7 @@ def hpo_cache():
                 "pathogenic_mechanisms": {"LOF": {"evidence": [{
                     "assertion_basis": basis, "source": source,
                     "mechanism_confidence": confidence}]}}}
-    return {"_meta": {}, "genes": {
+    return {"_meta": {"schema_version": "1.2"}, "genes": {
         "GENEA": {"conditions": {"c1": condition("include", "curated")}},
         # Deduced only, out of scope, weak ClinGen call: no history.
         "GENEB": {"conditions": {
@@ -87,10 +87,17 @@ def hpo_cache():
     }}
 
 
+HGNC_NAME = "hgnc_non_alt_loci_set_sha256_890b18743cc8.tsv"
+
+
 def write_fixture(folder):
     data = os.path.join(folder, "data")
-    for sub in ("loeuf", "alphamissense", "clingen", "patho_mechanism"):
+    for sub in ("loeuf", "alphamissense", "clingen", "patho_mechanism", "hgnc"):
         os.makedirs(os.path.join(data, sub))
+    # PriVA's HGNC table: the hub's symbol resolution before the condition cache is read
+    with open(os.path.join(data, "hgnc", HGNC_NAME), "w") as out:
+        out.write("hgnc_id\tsymbol\tprev_symbol\n" + "".join(
+            "HGNC:%d\tGENE%s\t\n" % (i, c) for i, c in enumerate("ABCDEFG", 1)))
     with open(os.path.join(folder, "Gate.gtf"), "w") as out:
         out.write(gtf())
     for name, obj in (("aa.rkyv", AA), ("splice.rkyv", SPLICE),
@@ -205,6 +212,7 @@ class GateTests(unittest.TestCase):
                        ".json.gz"),
                 "--hpo-cache", os.path.join(
                     m, "hpo_condition_mechanism_cache.json.gz"),
+                "--hgnc-table", os.path.join(data, "hgnc", HGNC_NAME),
                 "--out", out, "--counts", out + ".counts")
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(out) as handle:

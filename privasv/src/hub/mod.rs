@@ -193,6 +193,11 @@ pub struct HubCells {
     pub inheritance_basis: String,
     pub scope_review: bool,
     pub known: bool,
+    /// The conditions that decided the row (PriVA's variant_condition_ids and
+    /// variant_condition_histories), shown in the class and family tables
+    /// for review (user, 30 November 2026)
+    pub condition_ids: String,
+    pub condition_histories: String,
 }
 
 /// The hub table by (variant_id, transcript_id).
@@ -201,12 +206,14 @@ pub fn load_hub_table(paths: &[String]) -> Res<HashMap<(String, String), HubCell
     for path in paths {
         let mut t = Tsv::open(path)?;
         let c: Vec<usize> = ["variant_id", "transcript_id", "sv_effect", "variant_inheritance", "variant_penetrance",
-            "variant_inheritance_basis", "scope_review_required", "gene_in_condition_cache"].iter().map(|n| t.col(n))
+            "variant_inheritance_basis", "scope_review_required", "gene_in_condition_cache", "variant_condition_ids",
+            "variant_condition_histories"].iter().map(|n| t.col(n))
             .collect::<Res<Vec<_>>>()?;
         while let Some(r) = t.row()? {
             let at = |i: usize| field(&r, c[i]).to_string();
             m.insert((at(0), at(1)), HubCells { sv_effect: at(2), inheritance: at(3), penetrance: at(4),
-                inheritance_basis: at(5), scope_review: at(6) == "true", known: at(7) == "true" });
+                inheritance_basis: at(5), scope_review: at(6) == "true", known: at(7) == "true", condition_ids: at(8),
+                condition_histories: at(9) });
         }
     }
     Ok(m)

@@ -147,10 +147,6 @@ pub struct Args {
     /// (history_matcher protein-change-cache)
     #[arg(long, num_args = 1..)]
     pub known_changes: Vec<String>,
-    /// HGVSp texts (as the index writes them, one per line) of the confident
-    /// pathogenic missense entries PriVA's curated matcher calls gain of function
-    #[arg(long)]
-    pub gof_hgvsp: Option<String>,
     /// For PP3 and BP4: the records table of cadd-sv-input for this file
     #[arg(long, requires = "cadd_sv_scores")]
     pub cadd_sv_records: Option<String>,
@@ -839,7 +835,7 @@ pub fn run(a: Args) -> Res<()> {
         j.push(&Row { f: &f, at: &at }, &look);
         protein_change.push([0, 1, 2].map(|k| pc[k].map_or(String::new(), |i| filled(&f[i]).to_string())));
     }
-    let known = if a.known_changes.is_empty() { None } else { Some(Known::read(&a.known_changes, a.gof_hgvsp.as_deref(), &wanted)?) };
+    let known = if a.known_changes.is_empty() { None } else { Some(Known::read(&a.known_changes, &wanted)?) };
     // pass 2: the criteria, column by column
     let c = criteria(&j, a.pm1_regions.is_some())?;
 
@@ -958,7 +954,6 @@ pub fn run(a: Args) -> Res<()> {
     items.push(item("known_change_files", known.as_ref().map_or(0, |k| k.files)));
     items.push(item("known_change_entries_of_the_table_transcripts", known.as_ref().map_or(0, |k| k.entries_read as usize)));
     items.push(item("known_change_transcripts", known.as_ref().map_or(0, |k| k.transcripts())));
-    items.push(item("gain_of_function_hgvsp_listed", known.as_ref().map_or(0, |k| k.gain_of_function_entries())));
     items.push(item("cadd_sv_tables_given", yes_no(cadd.is_some())));
     items.push(item("cadd_sv_records_read", cadd.as_ref().map_or(0, |t| t.records)));
     items.push(item("cadd_sv_intervals_scored", cadd.as_ref().map_or(0, |t| t.intervals_scored)));

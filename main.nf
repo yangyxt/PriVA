@@ -23,7 +23,6 @@ include { EXPRESSION_LOOKUP } from './modules/expression_lookup'
 include { JOIN_CONCEPTS } from './modules/join_concepts'
 include { EXPORT_PRIVA_CLINVAR_CACHES } from './modules/acmg_criteria'
 include { BUILD_GENE_GATE } from './modules/acmg_criteria'
-include { BUILD_GOF_LIST } from './modules/acmg_criteria'
 include { ACMG_CRITERIA } from './modules/acmg_criteria'
 include { CADD_SV_INPUT } from './modules/cadd_sv'
 include { CADD_SV } from './modules/cadd_sv'
@@ -102,18 +101,17 @@ def pm1Regions() {
 
 // For PS1 and PM5 (29 November 2026): the confident pathogenic ClinVar
 // protein changes (--known_changes: PriVA's PM5 index and the large ClinVar
-// records' file of build_protein_change_cache) and PriVA's gain-of-function
-// list (--gof_hgvsp, of build_gof_list). Without --known_changes PS1 and PM5
-// are not assessed ('.').
+// records' file of build_protein_change_cache). Without --known_changes PS1
+// and PM5 are not assessed ('.'). PriVA's allele-level gain-of-function list
+// is not used for SV records (removed 29 November 2026; the user: "GOF here is
+// only for GENE level inheritance and penetrance mode determination bundled
+// with LOF").
 def knownChanges() {
     if( !params.known_changes ) {
         return []
     }
     params.known_changes.toString().tokenize(',')
         .collect { p -> files(p.trim(), checkIfExists: true) }.flatten()
-}
-def gofList() {
-    params.gof_hgvsp ? file(params.gof_hgvsp, checkIfExists: true) : []
 }
 
 // The evidence files of a STIX index: STIX opens them at query time by
@@ -216,19 +214,11 @@ workflow {
             file(need('repeats'), checkIfExists: true),
             params.annotsv_table
                 ? file(params.annotsv_table, checkIfExists: true) : [],
-            knownChanges(), gofList(),
+            knownChanges(),
             params.cadd_sv_records
                 ? file(params.cadd_sv_records, checkIfExists: true) : [],
             params.cadd_sv_scores
                 ? file(params.cadd_sv_scores, checkIfExists: true) : [])
-    }
-    else if( params.action == 'build_gof_list' ) {
-        BUILD_GOF_LIST(
-            file(need('clinvar_pm5_index'), checkIfExists: true),
-            params.history_transcripts
-                ? file(params.history_transcripts, checkIfExists: true) : [],
-            file(need('gof_mechanism_json'), checkIfExists: true),
-            file(need('hgnc_table'), checkIfExists: true))
     }
     else if( params.action == 'build_protein_change_cache' ) {
         def vfasta = file(need('vep_fasta'), checkIfExists: true)
@@ -556,7 +546,7 @@ workflow {
                     checkIfExists: true),
                 file(cache('repeats', 'ucsc.hg38.fasta.repeat.bed.gz'),
                     checkIfExists: true),
-                pm1Regions(), knownChanges(), gofList())
+                pm1Regions(), knownChanges())
             criteria = ann.criteria.map { _s, f -> f }.collect()
             counts = counts.mix(nmd.counts, ann.counts.flatten())
             classed = true
@@ -738,7 +728,7 @@ workflow {
             "nirvana_reader, build_domain_spans, export_intolerant_list, " +
             "judge_domain_function, domain_lookup, expression_lookup, " +
             "join_concepts, export_clinvar_caches, build_gene_gate, " +
-            "acmg_criteria, build_gof_list, build_effect_cache, " +
+            "acmg_criteria, build_effect_cache, " +
             "build_large_clinvar_vcf, build_projected_effect_cache, " +
             "build_protein_change_cache, match_effect, " +
             "build_allele_cache, match_allele, build_gnomad_sv_files, " +

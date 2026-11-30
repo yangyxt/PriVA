@@ -191,7 +191,6 @@ process PRIVA_CACHE_ANNOTATION {
     path repeats
     path pm1_regions
     path known_changes, stageAs: 'known/*'
-    path gof_hgvsp
 
     output:
     tuple val(stem), path("${stem}_Domain_Lookup.tsv"), emit: domains
@@ -202,7 +201,6 @@ process PRIVA_CACHE_ANNOTATION {
 
     script:
     def pm1 = pm1_regions ? "--pm1-regions \"${pm1_regions}\"" : ''
-    def gof = gof_hgvsp ? "--gof-hgvsp \"${gof_hgvsp}\"" : ''
     def change = protein_change ? "--protein-change \"${protein_change}\"" : ''
     def cadd = (cadd_sv_records && cadd_sv_scores)
         ? "--cadd-sv-records \"${cadd_sv_records}\" --cadd-sv-scores \"${cadd_sv_scores}\"" : ''
@@ -247,7 +245,7 @@ process PRIVA_CACHE_ANNOTATION {
         --counts "${stem}_Concepts_Counts.tsv"
     privasv acmg-criteria --concepts "${stem}_Concepts.tsv" \\
         --gene-gate "${gene_gate}" --exon-af "${exon_af}" \\
-        --repeats "${repeats}" ${pm1} ${gof} ${cadd} \\
+        --repeats "${repeats}" ${pm1} ${cadd} \\
         \${known_args[@]+"\${known_args[@]}"} \\
         --out "${stem}_ACMG_Criteria.tsv" \\
         --counts "${stem}_ACMG_Criteria_Counts.tsv"

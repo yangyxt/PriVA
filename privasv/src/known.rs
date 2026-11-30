@@ -27,17 +27,19 @@
 //!
 //! | Confident pathogenic ClinVar change | Row changes that get PM5 |
 //! |---|---|
-//! | 1. missense, not gain of function | missense at the same residue; in-frame deletion covering it; frameshift or stop-gain at or upstream of it |
-//! | 1b. missense, gain of function | missense at the same residue; in-frame deletion covering it |
+//! | 1. missense | missense at the same residue; in-frame deletion covering it; frameshift or stop-gain at or upstream of it |
 //! | 2. in-frame deletion | in-frame deletion spanning all its residues; frameshift or stop-gain upstream of it |
 //! | 3. frameshift escaping NMD | frameshift at or upstream of it |
 //! | 3b. stop-gain escaping NMD | frameshift or stop-gain at or upstream of it |
 //! | 4. in-frame insertion or duplication | the same type covering all its residues |
 //! | 5. truncation that triggers NMD, any other change | not counted |
 //!
-//! Gain of function is PriVA's curated matcher (`match_curated_nonlof_variant`,
-//! GoFCards alleles), run once over the index's missense entries; its list of
-//! HGVSp (`--gof-hgvsp`) is read here as PriVA's `ListedGainOfFunction`.
+//! PriVA's row 1b (a gain-of-function missense gives no PM5 to a truncation
+//! upstream of it, by the curated matcher's allele list) is not used for SV
+//! rows: gain of function enters SV interpretation only at the gene level, for
+//! the inheritance and penetrance bundled with loss of function (the user, 29
+//! November 2026: "GOF here is only for GENE level inheritance and penetrance
+//! mode determination bundled with LOF"). Removed in privasv 0.16.0.
 //!
 //! Where SV rows differ from PriVA, and why:
 //! - The transcript is matched without its version, and an entry whose
@@ -195,8 +197,8 @@ pub enum Rule {
 impl Rule {
     pub fn label(self) -> &'static str {
         match self {
-            Rule::MissenseAtResidue => "1/1b missense at the residue",
-            Rule::MissenseDownstreamOfTruncation => "1 missense (not GoF) at or downstream",
+            Rule::MissenseAtResidue => "1 missense at the residue",
+            Rule::MissenseDownstreamOfTruncation => "1 missense at or downstream",
             Rule::InframeDeletion => "2 in-frame deletion",
             Rule::FrameshiftEscapingNmd => "3 frameshift escaping NMD",
             Rule::StopGainEscapingNmd => "3b stop-gain escaping NMD",
@@ -205,10 +207,9 @@ impl Rule {
     }
 }
 
-/// PriVA's `pm5_rule`: the rule under which `entry` gives PM5 to `query`,
-/// if any; `gain_of_function` is asked only when it decides.
-pub fn pm5_rule(entry: &Entry, query: &Change, query_hgvsp: Option<&str>, gain_of_function: &dyn Fn(&Entry) -> bool)
-    -> Option<Rule> {
+/// PriVA's `pm5_rule` without its row 1b: the rule under which `entry` gives
+/// PM5 to `query`, if any.
+pub fn pm5_rule(entry: &Entry, query: &Change, query_hgvsp: Option<&str>) -> Option<Rule> {
     let change = entry.change?;
     if query_hgvsp.map(bare_hgvsp) == Some(bare_hgvsp(&entry.hgvsp)) {
         return None;
@@ -219,7 +220,7 @@ pub fn pm5_rule(entry: &Entry, query: &Change, query_hgvsp: Option<&str>, gain_o
         (Kind::Missense, Kind::Missense) => (query.first == first).then_some(Rule::MissenseAtResidue),
         (Kind::Missense, Kind::InframeDeletion) => covers(first, first).then_some(Rule::MissenseAtResidue),
         (Kind::Missense, Kind::Frameshift | Kind::StopGain) => {
-            (query.first <= first && !gain_of_function(entry)).then_some(Rule::MissenseDownstreamOfTruncation)
+            (query.first <= first).then_some(Rule::MissenseDownstreamOfTruncation)
         }
         (Kind::InframeDeletion, Kind::InframeDeletion) => covers(first, last).then_some(Rule::InframeDeletion),
         (Kind::InframeDeletion, Kind::Frameshift | Kind::StopGain) => (query.first < first).then_some(Rule::InframeDeletion),
@@ -236,12 +237,11 @@ pub fn pm5_rule(entry: &Entry, query: &Change, query_hgvsp: Option<&str>, gain_o
     }
 }
 
-/// The known changes of the table's transcripts, and the gain-of-function list.
+/// The known changes of the table's transcripts.
 #[derive(Default)]
 pub struct Known {
     /// transcript without version -> (the transcript version the entry's HGVSc names, entry)
     entries: HashMap<String, Vec<(String, Entry)>>,
-    gain_of_function: HashSet<String>,
     pub files: usize,
     pub entries_read: u64,
 }
@@ -255,7 +255,7 @@ impl Known {
     /// Reads index files (`label=path`, or a path, labelled by its order) for
     /// the transcripts in `wanted` (without version); a row of another kind
     /// than a confident pathogenic one stops the read.
-    pub fn read(files: &[String], gof: Option<&str>, wanted: &HashSet<String>) -> Res<Known> {
+    pub fn read(files: &[String], wanted: &HashSet<String>) -> Res<Known> {
         let mut known = Known::default();
         for (n, given) in files.iter().enumerate() {
             let (label, path) = match given.split_once('=') {
@@ -292,9 +292,6 @@ impl Known {
                 }));
             }
         }
-        if let Some(path) = gof {
-            known.gain_of_function = crate::io::read_lines(path)?.into_iter().filter(|l| !l.is_empty()).collect();
-        }
         Ok(known)
     }
 
@@ -302,17 +299,12 @@ impl Known {
         self.entries.len()
     }
 
-    pub fn gain_of_function_entries(&self) -> usize {
-        self.gain_of_function.len()
-    }
-
     #[cfg(test)]
-    pub fn from_entries(entries: Vec<(&str, &str, Entry)>, gof: &[&str]) -> Known {
+    pub fn from_entries(entries: Vec<(&str, &str, Entry)>) -> Known {
         let mut known = Known::default();
         for (tx, v, e) in entries {
             known.entries.entry(tx.to_string()).or_default().push((v.to_string(), e));
         }
-        known.gain_of_function = gof.iter().map(|s| s.to_string()).collect();
         known
     }
 }
@@ -392,9 +384,8 @@ pub fn judge(known: &Known, tx: &str, consequence: &str, position: &str, hgvsp: 
         };
         return j;
     }
-    let gof = |e: &Entry| known.gain_of_function.contains(&e.hgvsp);
     for e in &entries {
-        if let Some(rule) = pm5_rule(e, &query, query_hgvsp, &gof) {
+        if let Some(rule) = pm5_rule(e, &query, query_hgvsp) {
             j.pm5 = 2;
             j.pm5_reason = format!("{}: confident pathogenic ClinVar {}", rule.label(), e.describe());
             return j;
@@ -426,14 +417,9 @@ mod tests {
         }
     }
 
-    /// One entry of transcript ENST1; with `gof` its HGVSp is on the gain-of-function list.
-    fn one(e: Entry, gof: bool) -> Known {
-        let listed = e.hgvsp.clone();
-        let mut k = Known::from_entries(vec![("ENST1", "", e)], &[]);
-        if gof {
-            k.gain_of_function.insert(listed);
-        }
-        k
+    /// One entry of transcript ENST1.
+    fn one(e: Entry) -> Known {
+        Known::from_entries(vec![("ENST1", "", e)])
     }
 
     fn pm5(k: &Known, consequence: &str, position: &str, hgvsp: &str, pvs1: i64) -> (u8, String) {
@@ -465,7 +451,7 @@ mod tests {
     fn ps1_takes_any_kind_and_clears_pm5() {
         // a delins and a start loss count for PS1, though PM5 ignores them
         let k = Known::from_entries(vec![("ENST1", "", entry("inframe_deletion", "55-70/403", "p.Arg55_Leu70delinsSer", false)),
-            ("ENST1", "", entry("start_lost", "1/403", "p.Met1?", false))], &[]);
+            ("ENST1", "", entry("start_lost", "1/403", "p.Met1?", false))]);
         let j = judge(&k, "ENST1.8", "inframe_deletion", "55-70/403", &p("p.Arg55_Leu70delinsSer"), Some(0));
         assert_eq!((j.ps1, j.pm5), (3, 0));
         assert!(j.ps1_reason.contains("p.Arg55_Leu70delinsSer"));
@@ -482,7 +468,7 @@ mod tests {
         assert_eq!((none.ps1, none.pm5), (0, 0));
         // no HGVSp, though a consequence and a position (an exon-level change
         // VEP leaves without a protein change): neither, said so
-        let k5 = Known::from_entries(vec![("ENST1", "", entry("missense_variant", "60/403", "p.Arg60Cys", false))], &[]);
+        let k5 = Known::from_entries(vec![("ENST1", "", entry("missense_variant", "60/403", "p.Arg60Cys", false))]);
         assert_eq!(pm5(&k5, "inframe_deletion", "50-70/403", "p.Leu50_Ala70del", 0).0, 2);
         let empty = judge(&k5, "ENST1.8", "inframe_deletion", "50-70/403", "", Some(0));
         assert_eq!((empty.ps1, empty.pm5), (0, 0));
@@ -496,7 +482,7 @@ mod tests {
     #[test]
     fn rule_1_missense_entry() {
         let e = entry("missense_variant", "120/400", "p.Arg120Cys", false);
-        let k = one(e.clone(), false);
+        let k = one(e);
         assert_eq!(pm5(&k, "missense_variant", "120/400", "p.Arg120His", 0).0, 2);
         assert_eq!(pm5(&k, "missense_variant", "121/400", "p.Gly121Ser", 0).0, 0);
         assert_eq!(pm5(&k, "inframe_deletion", "110-130/400", "p.Leu110_Ala130del", 0).0, 2);
@@ -511,16 +497,11 @@ mod tests {
         assert!(why.contains("PVS1 met"));
         assert!(judge(&k, "ENST1.1", "frameshift_variant", "100/400", "p.Lys100GlufsTer9", None).pm5_reason
             .contains("not assessed"));
-        // rule 1b: a gain-of-function missense gives no PM5 to a truncation
-        let gof = one(e, true);
-        assert_eq!(pm5(&gof, "frameshift_variant", "100/400", "p.Lys100GlufsTer9", 0).0, 0);
-        assert_eq!(pm5(&gof, "missense_variant", "120/400", "p.Arg120His", 0).0, 2);
-        assert_eq!(pm5(&gof, "inframe_deletion", "110-130/400", "p.Leu110_Ala130del", 0).0, 2);
     }
 
     #[test]
     fn rule_2_inframe_deletion_entry() {
-        let k = one(entry("inframe_deletion", "150-152/500", "p.Arg150_Gly152del", false), false);
+        let k = one(entry("inframe_deletion", "150-152/500", "p.Arg150_Gly152del", false));
         assert_eq!(pm5(&k, "inframe_deletion", "140-160/500", "p.Leu140_Ser160del", 0).0, 2);
         assert_eq!(pm5(&k, "inframe_deletion", "151-160/500", "p.Lys151_Ser160del", 0).0, 0);
         assert_eq!(pm5(&k, "frameshift_variant", "149/500", "p.Ala149GlyfsTer5", 0).0, 2);
@@ -531,38 +512,38 @@ mod tests {
 
     #[test]
     fn rule_3_truncations_that_escape_nmd() {
-        let fs = one(entry("frameshift_variant", "300/400", "p.Gln300ArgfsTer12", true), false);
+        let fs = one(entry("frameshift_variant", "300/400", "p.Gln300ArgfsTer12", true));
         assert_eq!(pm5(&fs, "frameshift_variant", "300/400", "p.Gln300SerfsTer4", 0).0, 2);
         assert_eq!(pm5(&fs, "frameshift_variant", "301/400", "p.Asp301GlyfsTer3", 0).0, 0);
         assert_eq!(pm5(&fs, "stop_gained", "250/400", "p.Trp250Ter", 0).0, 0);
-        let stop = one(entry("stop_gained", "300/400", "p.Gln300Ter", true), false);
+        let stop = one(entry("stop_gained", "300/400", "p.Gln300Ter", true));
         assert_eq!(pm5(&stop, "stop_gained", "290/400", "p.Trp290Ter", 0).0, 2);
         assert_eq!(pm5(&stop, "frameshift_variant", "300/400", "p.Gln300SerfsTer4", 0).0, 2);
         // rule 5: a truncation that triggers NMD is not counted
-        let decayed = one(entry("stop_gained", "300/400", "p.Gln300Ter", false), false);
+        let decayed = one(entry("stop_gained", "300/400", "p.Gln300Ter", false));
         assert_eq!(pm5(&decayed, "stop_gained", "290/400", "p.Trp290Ter", 0).0, 0);
-        let fs_decayed = one(entry("frameshift_variant", "300/400", "p.Gln300ArgfsTer12", false), false);
+        let fs_decayed = one(entry("frameshift_variant", "300/400", "p.Gln300ArgfsTer12", false));
         assert_eq!(pm5(&fs_decayed, "frameshift_variant", "200/400", "p.Gln200ArgfsTer9", 0).0, 0);
     }
 
     #[test]
     fn rule_4_insertions_and_duplications() {
-        let dup = one(entry("inframe_insertion", "1440/1566", "p.Leu1438_His1439dup", false), false);
+        let dup = one(entry("inframe_insertion", "1440/1566", "p.Leu1438_His1439dup", false));
         assert_eq!(pm5(&dup, "inframe_insertion", "1400-1450/1566", "p.Ala1400_Leu1450dup", 0).0, 2);
         assert_eq!(pm5(&dup, "inframe_insertion", "1441-1450/1566", "p.Gly1441_Leu1450dup", 0).0, 0);
         // an insertion is not a duplication
         assert_eq!(pm5(&dup, "inframe_insertion", "1439-1440/1566", "p.His1439_Pro1440insGly", 0).0, 0);
-        let ins = one(entry("inframe_insertion", "126/522", "p.Trp125_Met126insIleTrp", false), false);
+        let ins = one(entry("inframe_insertion", "126/522", "p.Trp125_Met126insIleTrp", false));
         assert_eq!(pm5(&ins, "inframe_insertion", "125-126/522", "p.Trp125_Met126insGly", 0).0, 2);
         assert_eq!(pm5(&ins, "inframe_deletion", "120-130/522", "p.Leu120_Ser130del", 0).0, 0);
         // rule 5: a delins entry is not counted
-        let delins = one(entry("inframe_deletion", "55-70/403", "p.Arg55_Leu70delinsSer", false), false);
+        let delins = one(entry("inframe_deletion", "55-70/403", "p.Arg55_Leu70delinsSer", false));
         assert_eq!(pm5(&delins, "inframe_deletion", "50-80/403", "p.Gly50_Asp80del", 0).0, 0);
     }
 
     #[test]
     fn another_version_is_left_out_and_counted() {
-        let k = Known::from_entries(vec![("ENST1", "7", entry("missense_variant", "120/400", "p.Arg120Cys", false))], &[]);
+        let k = Known::from_entries(vec![("ENST1", "7", entry("missense_variant", "120/400", "p.Arg120Cys", false))]);
         let j = judge(&k, "ENST1.8", "missense_variant", "120/400", &p("p.Arg120Cys"), Some(0));
         assert_eq!((j.ps1, j.other_version), (0, 1));
         assert_eq!(judge(&k, "ENST1.7", "missense_variant", "120/400", &p("p.Arg120Cys"), Some(0)).ps1, 3);

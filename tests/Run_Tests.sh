@@ -109,8 +109,8 @@ nf --action acmg_criteria \
     --repeats "$tmp/criteria/repeats.bed.gz"
 diff "$tmp/criteria/direct.tsv" \
     "$tmp/out/Made_Up_Concepts_ACMG_Criteria.tsv"
-# PS1 and PM5 (29 November 2026): the task with the known changes and the
-# gain-of-function list gives what privasv gives directly
+# PS1 and PM5 (29 November 2026): the task with the known changes gives what
+# privasv gives directly
 python3 -B "$repo/tests/test_acmg_criteria.py" \
     --write-known-fixture "$tmp/known"
 privasv acmg-criteria --concepts "$tmp/known/Made_Up_Known_Concepts.tsv" \
@@ -118,15 +118,14 @@ privasv acmg-criteria --concepts "$tmp/known/Made_Up_Known_Concepts.tsv" \
     --exon-af "$tmp/known/exon_af.tsv.gz" \
     --repeats "$tmp/known/repeats.bed.gz" \
     --known-changes "small=$tmp/known/small.tsv.gz" \
-    "large=$tmp/known/large.tsv.gz" --gof-hgvsp "$tmp/known/gof.txt" \
+    "large=$tmp/known/large.tsv.gz" \
     --out "$tmp/known/direct.tsv" --counts "$tmp/known/direct.counts"
 nf --action acmg_criteria \
     --concepts "$tmp/known/Made_Up_Known_Concepts.tsv" \
     --gene_gate "$tmp/known/gate.tsv" \
     --exon_af "$tmp/known/exon_af.tsv.gz" \
     --repeats "$tmp/known/repeats.bed.gz" \
-    --known_changes "$tmp/known/small.tsv.gz,$tmp/known/large.tsv.gz" \
-    --gof_hgvsp "$tmp/known/gof.txt"
+    --known_changes "$tmp/known/small.tsv.gz,$tmp/known/large.tsv.gz"
 diff "$tmp/known/direct.tsv" \
     "$tmp/out/Made_Up_Known_Concepts_ACMG_Criteria.tsv"
 # PP3 and BP4 (29 November 2026): the task with CADD-SV's tables gives what

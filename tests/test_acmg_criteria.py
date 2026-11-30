@@ -296,7 +296,7 @@ CASES = [
 # protein change on both sides): made-up confident pathogenic ClinVar
 # protein changes in the 13 columns of PriVA's PM5 index ("small"), and in
 # the same columns plus the ClinVar VariationID ("large", the file of
-# build_protein_change_cache), and PriVA's gain-of-function list. The rows'
+# build_protein_change_cache). The rows'
 # protein change is VEP's text, with the protein ID.
 INDEX = ["transcript", "protein_position", "hgvsp", "consequence", "nmd",
          "symbol", "hgvsc", "chrom", "pos", "ref", "alt", "clnsig",
@@ -332,7 +332,6 @@ LARGE = [
      "chr5", "3000", ".", "<DUP:TANDEM>", "Pathogenic", TWO_STARS, "1002",
      "8000"],
 ]
-GOF = ["ENSP%s.1:p.Gly300Asp" % CLOSED_TX[4:]]
 CHANGE_COLUMNS = ["hgvsp", "hgvsp_consequence", "hgvsp_position"]
 
 
@@ -372,18 +371,20 @@ KNOWN_CASES = [
     (changed("pm5_deletion_covers_missense", "p.Leu110_Ala130del",
              "inframe_deletion", "110-130/1000",
              **inframe(transcript_id=CLOSED)),
-     ("0", "2", "1/1b missense at the residue: confident pathogenic "
+     ("0", "2", "1 missense at the residue: confident pathogenic "
       "ClinVar small chr5:1000:A:G p.Arg120Cys")),
     # rule 1: a truncation upstream of it, PVS1 not met (gate closed)
     (changed("pm5_truncation_upstream", "p.Lys100GlufsTer9",
              "frameshift_variant", "100/1000",
              **trunc(transcript_id=CLOSED)),
-     ("0", "2", "1 missense (not GoF) at or downstream")),
-    # rule 1b: downstream only a gain-of-function missense
-    (changed("pm5_truncation_gof_downstream", "p.Ser200GlufsTer9",
+     ("0", "2", "1 missense at or downstream")),
+    # rule 1 for any missense after the truncation: PriVA's row 1b (a
+    # gain-of-function missense does not count) is not used for SV rows
+    (changed("pm5_truncation_missense_downstream", "p.Ser200GlufsTer9",
              "frameshift_variant", "200/1000",
              **trunc(transcript_id=CLOSED, protein_position="200/1000")),
-     ("0", "0", "no confident pathogenic ClinVar change fits")),
+     ("0", "2", "1 missense at or downstream: confident pathogenic "
+      "ClinVar small chr5:1000:A:G p.Gly300Asp")),
     # a truncation with PVS1 met is not asked
     (changed("pm5_truncation_pvs1_met", "p.Lys100GlufsTer9",
              "frameshift_variant", "100/1000", **trunc(decay="expected")),
@@ -426,8 +427,6 @@ def write_known_fixture(folder):
     with gzip.open(os.path.join(folder, "large.tsv.gz"), "wt") as out:
         out.write("\n".join("\t".join(r) for r in
                             [INDEX + ["clinvar_id", "end"]] + LARGE) + "\n")
-    with open(os.path.join(folder, "gof.txt"), "w") as out:
-        out.write("\n".join(GOF) + "\n")
 
 
 def write_fixture(folder):
@@ -585,7 +584,6 @@ def run_known(folder, out, small="small.tsv.gz"):
         "--repeats", os.path.join(folder, "repeats.bed.gz"),
         "--known-changes", "small=" + os.path.join(folder, small),
         "large=" + os.path.join(folder, "large.tsv.gz"),
-        "--gof-hgvsp", os.path.join(folder, "gof.txt"),
         "--out", out, "--counts", out + ".counts"],
         capture_output=True, text=True)
 
@@ -614,9 +612,8 @@ class KnownChangeTests(unittest.TestCase):
                 self.assertEqual(got[col["hgvsp"]], row["hgvsp"])
             with open(out + ".counts") as handle:
                 c = dict(l.rstrip("\n").split("\t") for l in handle)
-            self.assertEqual((c["ps1_met"], c["pm5_met"]), ("4", "4"))
+            self.assertEqual((c["ps1_met"], c["pm5_met"]), ("4", "5"))
             self.assertEqual(c["known_change_files"], "2")
-            self.assertEqual(c["gain_of_function_hgvsp_listed"], "1")
             # the version-2 entry is left out for each of the seven rows of
             # its transcript that reach the comparison (the row read the most
             # benign way does not)

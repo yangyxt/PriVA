@@ -414,7 +414,9 @@ struct LeftOut {
 fn filter_records(
     reader: &mut dyn BufRead,
     writer: &mut dyn TextSink,
-    mut mosaic_writer: Option<&mut dyn TextSink>,
+    // `+ 'static`, the boxed writer's own bound: with the default bound the
+    // borrow of the box would have to last as long as the box itself.
+    mut mosaic_writer: Option<&mut (dyn TextSink + 'static)>,
     roles: &Roles,
     mut number: usize,
     quality: PatientQuality,
@@ -732,7 +734,7 @@ mod tests {
         let left_out = filter_records(
             &mut std::io::Cursor::new(text),
             &mut writer,
-            mosaic.then_some(&mut mosaic_writer as &mut dyn TextSink),
+            mosaic.then_some(&mut mosaic_writer as &mut (dyn TextSink + 'static)),
             &two_patients(),
             0,
             quality,

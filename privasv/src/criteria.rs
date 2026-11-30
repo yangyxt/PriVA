@@ -102,13 +102,15 @@
 //! not be assessed for gets no PM1 value either.
 //!
 //! PP3 and BP4 (user, 29 November 2026: "Yes, with the gate"; privasv
-//! 0.15.0): from CADD-SV v2.0's PHRED, with --cadd-sv-records (the table of
-//! cadd-sv-input) and --cadd-sv-scores (CADD-SV's output for the same file),
-//! matched to the record by its interval and type; supporting (1) at the
-//! calibrated cutoffs of cadd_sv::CUTOFFS, only on a row that changes the
-//! protein and whose PVS1 is assessed and not met at any strength, as PM1;
-//! never BP4 on a row read the most benign way. Without the two tables both
-//! are '.' (not assessed). See cadd_sv.rs.
+//! 0.15.0; without PVS1 since 0.19.0, the user that night: "I guess for
+//! PriVA-SV , PP3 and BP4 should not consider PVS1"): from CADD-SV v2.0's
+//! PHRED, with --cadd-sv-records (the table of cadd-sv-input) and
+//! --cadd-sv-scores (CADD-SV's output for the same file), matched to the
+//! record by its interval and type; supporting (1) at the calibrated cutoffs
+//! of cadd_sv::CUTOFFS, on a row that changes the protein whatever its PVS1
+//! ('.' when the consequence tree cannot say whether it does); never BP4 on
+//! a row read the most benign way. Without the two tables both are '.' (not
+//! assessed). See cadd_sv.rs.
 //!
 //! With --annotsv (the table of annotsv-collect), AnnotSV's ClinGen/ACMG
 //! copy-number scoring is added to every row of the record (user, 2026-11-16:
@@ -616,8 +618,9 @@ struct Criteria {
     basis: Vec<&'static str>,
     pm1: Vec<Option<i64>>,
     pm1_reason: Vec<String>,
-    /// the row changes the transcript's protein (PM1's branches; the gate of PP3 and BP4)
-    changes_protein: Vec<bool>,
+    /// the row's protein from the consequence tree, for PP3 and BP4: changed (Some(true)),
+    /// unchanged (Some(false)) or not judged (None)
+    protein_change: Vec<Option<bool>>,
 }
 
 fn criteria(j: &Judgements, regions_given: bool) -> Res<Criteria> {
@@ -758,8 +761,16 @@ fn criteria(j: &Judgements, regions_given: bool) -> Res<Criteria> {
         pm1.push(value);
         pm1_reason.push(reason);
     }
+    // PP3 and BP4 read the protein from the tree, not PVS1 (privasv 0.19.0): a changed message,
+    // a lost start codon, the whole transcript deleted or no normal message change it
+    let lost = is(&j.message_state, "whole_transcript_deleted").or(&is(&j.message_state, "no_message"));
+    let changed = is(&j.message_state, "changed").or(&lost).or(&start_lost);
+    let kept = unchanged.and(&start_lost.not());
+    let protein_change = (0..n)
+        .map(|i| if changed.0[i] { Some(true) } else if kept.0[i] { Some(false) } else { None })
+        .collect();
     Ok(Criteria { pm4: strength(&pm4_met, 2), bp3, pvs1: p.value, reason: p.reason, basis, pm1,
-        pm1_reason, changes_protein: changes_protein.0 })
+        pm1_reason, protein_change })
 }
 
 /// PM1 of a row that changes the protein without PVS1: met when a
@@ -868,8 +879,8 @@ pub fn run(a: Args) -> Res<()> {
         let (ps1, pm5) = judged.as_ref().map_or((EMPTY.to_string(), EMPTY.to_string()),
             |x| (x.ps1.to_string(), x.pm5.to_string()));
         // PP3 and BP4 from CADD-SV's PHRED; '.' without the CADD-SV tables
-        let scored = cadd.as_ref().map(|t| cadd_sv::judge(&t.get(or_empty(&id[1])), c.pvs1[i],
-            c.changes_protein[i], j.most_benign[i]));
+        let scored = cadd.as_ref().map(|t| cadd_sv::judge(&t.get(or_empty(&id[1])), c.protein_change[i],
+            j.most_benign[i]));
         let (cadd_status, cadd_phred, pp3, bp4, pp3_bp4_reason) = match &scored {
             Some(x) => (x.status.clone(), x.phred.clone(), number(x.pp3), number(x.bp4), x.reason.clone()),
             None => (EMPTY.to_string(), EMPTY.to_string(), EMPTY.to_string(), EMPTY.to_string(),

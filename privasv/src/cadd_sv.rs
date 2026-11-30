@@ -39,14 +39,19 @@
 //! Records with the same interval and type are scored once. CADD-SV's output
 //! keeps each input line's chrom, start, end and type, so the match is exact.
 //!
-//! PP3 and BP4 (user, 29 November 2026: "Yes, with the gate"): supporting
-//! strength (1) at the cutoffs of `CUTOFFS`, only on a row that changes the
-//! transcript's protein (the record changes its coding sequence) and whose
-//! PVS1 is assessed and not met at any strength, as for PM1. PP3 when the
-//! PHRED is at or above the PP3 cutoff of the record's type and size, BP4
-//! when it is below the BP4 cutoff. A row read the most benign way (an
-//! incomplete insertion) gets no BP4, as it gets no BP3: its criteria are a
-//! floor. Values: 1 met, 0 not met, '.' not assessed.
+//! PP3 and BP4 (user, 29 November 2026: "Yes, with the gate"; that night:
+//! "I guess for PriVA-SV , PP3 and BP4 should not consider PVS1", privasv
+//! 0.19.0): supporting strength (1) at the cutoffs of `CUTOFFS`, on a row
+//! that changes the transcript's protein, whatever its PVS1, because the
+//! calibration's truth set holds coding SVs only. The protein comes from the
+//! consequence tree of acmg-criteria: changed (a new stop codon, an in-frame
+//! change, a stop codon lost or read through, no stop codon left, a lost
+//! start codon, the whole transcript deleted, no normal message), unchanged,
+//! or not judged ('.'). PP3 when the PHRED is at or above the PP3 cutoff of
+//! the record's type and size, BP4 when it is below the BP4 cutoff. A row
+//! read the most benign way (an incomplete insertion) gets no BP4, as it gets
+//! no BP3: its criteria are a floor. Values: 1 met, 0 not met, '.' not
+//! assessed.
 use crate::io::{create, open, put_str, read_ids, Res};
 use crate::join::Table;
 use crate::text::{item, write_items, Tally, EMPTY};
@@ -367,11 +372,11 @@ fn range(c: &Cutoff) -> String {
     format!("{} {}-{}", c.sv_type, c.from, c.to - 1)
 }
 
-/// PP3 and BP4 of one row (see the module notes): `pvs1` is the row's PVS1
-/// (None: not assessed), `changes_protein` whether the row changes the
-/// transcript's protein, `most_benign` whether it is an incomplete insertion
-/// read the most benign way.
-pub fn judge(found: &Found, pvs1: Option<i64>, changes_protein: bool, most_benign: bool) -> Judged {
+/// PP3 and BP4 of one row (see the module notes): `protein` is the row's
+/// protein from the consequence tree (Some(true): changed, Some(false):
+/// unchanged, None: not judged), `most_benign` whether it is an incomplete
+/// insertion read the most benign way. PVS1 is not read.
+pub fn judge(found: &Found, protein: Option<bool>, most_benign: bool) -> Judged {
     let phred = found.phred.as_ref().map_or(EMPTY.to_string(), |p| p.0.clone());
     let out = |pp3: Option<i64>, bp4: Option<i64>, reason: String| Judged { status: found.status.clone(), phred: phred.clone(),
         pp3, bp4, reason };
@@ -379,14 +384,10 @@ pub fn judge(found: &Found, pvs1: Option<i64>, changes_protein: bool, most_benig
         (Some((_, v)), true) => *v,
         _ => return out(None, None, format!("no CADD-SV score: {}", status_words(&found.status))),
     };
-    if pvs1.is_none() {
-        return out(None, None, "PVS1 not assessed".into());
-    }
-    if pvs1.is_some_and(|p| p > 0) {
-        return out(Some(0), Some(0), "PVS1 met".into());
-    }
-    if !changes_protein {
-        return out(Some(0), Some(0), "no protein change".into());
+    match protein {
+        None => return out(None, None, "protein change not judged".into()),
+        Some(false) => return out(Some(0), Some(0), "no protein change".into()),
+        Some(true) => {}
     }
     let c = match found.size.and_then(|s| cutoff(&found.sv_type, s)) {
         Some(c) => c,
@@ -488,31 +489,31 @@ mod tests {
     }
 
     #[test]
-    fn pp3_and_bp4_with_the_gate() {
-        let j = judge(&found("DEL", Some(200), 7.5), Some(0), true, false);
+    fn pp3_and_bp4_on_rows_that_change_the_protein() {
+        let j = judge(&found("DEL", Some(200), 7.5), Some(true), false);
         assert_eq!((j.pp3, j.bp4), (Some(1), Some(0)));
-        let j = judge(&found("DEL", Some(200), 3.2), Some(0), true, false);
+        let j = judge(&found("DEL", Some(200), 3.2), Some(true), false);
         assert_eq!((j.pp3, j.bp4), (Some(0), Some(1)));
-        let j = judge(&found("DEL", Some(200), 4.5), Some(0), true, false);
+        let j = judge(&found("DEL", Some(200), 4.5), Some(true), false);
         assert_eq!((j.pp3, j.bp4), (Some(0), Some(0)));
         assert!(j.reason.starts_with("PHRED 4.5 between"));
-        // the gate: PVS1 met, PVS1 not assessed, no protein change
-        assert_eq!(judge(&found("DEL", Some(200), 30.0), Some(4), true, false).pp3, Some(0));
-        assert_eq!(judge(&found("DEL", Some(200), 30.0), None, true, false).pp3, None);
-        let j = judge(&found("DEL", Some(200), 1.0), Some(0), false, false);
+        // the protein: unchanged, or not judged by the consequence tree
+        let j = judge(&found("DEL", Some(200), 1.0), Some(false), false);
         assert_eq!((j.pp3, j.bp4, j.reason.as_str()), (Some(0), Some(0), "no protein change"));
+        let j = judge(&found("DEL", Some(200), 30.0), None, false);
+        assert_eq!((j.pp3, j.bp4, j.reason.as_str()), (None, None, "protein change not judged"));
         // no cutoff: inversions, large insertions, unknown sizes
-        assert_eq!(judge(&found("INV", Some(600), 30.0), Some(0), true, false).pp3, None);
-        assert_eq!(judge(&found("INS", None, 30.0), Some(0), true, false).pp3, None);
+        assert_eq!(judge(&found("INV", Some(600), 30.0), Some(true), false).pp3, None);
+        assert_eq!(judge(&found("INS", None, 30.0), Some(true), false).pp3, None);
         // a class without a PP3 cutoff still gives BP4
-        let j = judge(&found("DUP", Some(1000), 2.0), Some(0), true, false);
+        let j = judge(&found("DUP", Some(1000), 2.0), Some(true), false);
         assert_eq!((j.pp3, j.bp4), (Some(0), Some(1)));
         // read the most benign way: never BP4
-        let j = judge(&found("INS", Some(100), 2.0), Some(0), true, true);
+        let j = judge(&found("INS", Some(100), 2.0), Some(true), true);
         assert_eq!((j.pp3, j.bp4), (Some(0), None));
         // not scored
         let none = Found { status: "not_scored_breakend".into(), sv_type: String::new(), size: None, phred: None };
-        let j = judge(&none, Some(0), true, false);
+        let j = judge(&none, Some(true), false);
         assert_eq!((j.pp3, j.bp4, j.phred.as_str()), (None, None, "."));
     }
 }

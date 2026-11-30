@@ -446,7 +446,7 @@ def write_fixture(folder):
 
 
 # PP3 and BP4 from CADD-SV (29 November 2026): the records table of
-# cadd-sv-input and CADD-SV's score table for twelve of the CASES. Each:
+# cadd-sv-input and CADD-SV's score table for fifteen of the CASES. Each:
 # variant_id, chrom, start, end, type, size, status, PHRED in the score table
 # (None: no line), expected pp3, bp4 and the start of pp3_bp4_reason. Every
 # other row is missing from the records table.
@@ -465,12 +465,21 @@ CADD_CASES = [
     ("inframe_gate_closed", "chr5", "130", "430", "DEL", "300", "scored",
      "4.5", "0", "0",
      "PHRED 4.5 between the BP4 cutoff 4 and the PP3 cutoff 5 (DEL 50-499)"),
+    # PVS1 is not read (privasv 0.19.0): a row with PVS1 met, or with PVS1
+    # not assessed while its protein changes, is judged on its PHRED
     ("stop_decay_expected", "chr5", "140", "440", "DEL", "300", "scored",
-     "30", "0", "0", "PVS1 met"),
+     "30", "1", "0", "PHRED 30 at or above the PP3 cutoff 5 (DEL 50-499)"),
     ("no_change_frame", "chr5", "150", "450", "DEL", "300", "scored",
      "30", "0", "0", "no protein change"),
     ("transcript_without_gate", "chr5", "160", "460", "DEL", "300", "scored",
-     "30", ".", ".", "PVS1 not assessed"),
+     "30", "1", "0", "PHRED 30 at or above the PP3 cutoff 5 (DEL 50-499)"),
+    ("whole_deleted", "chr5", "1000", "61000", "DEL", "60000", "scored",
+     "15", "1", "0",
+     "PHRED 15 at or above the PP3 cutoff 10 (DEL 50000-999999)"),
+    ("start_lost", "chr5", "200", "500", "DEL", "300", "scored",
+     "2", "0", "1", "PHRED 2 below the BP4 cutoff 4 (DEL 50-499)"),
+    ("unknown_situation", "chr5", "210", "510", "DEL", "300", "scored",
+     "30", ".", ".", "protein change not judged"),
     ("stop_lost", "chr5", "170", "770", "INV", "600", "scored",
      "30", ".", ".", "no calibrated cutoff for INV of 600 bases"),
     ("escapes_exons_common", "chr5", "180", "181", "INS", ".",
@@ -549,10 +558,10 @@ class CaddSvTests(unittest.TestCase):
             self.assertEqual(
                 (c["pp3_met"], c["bp4_met"], c["pp3_bp4_neither"],
                  c["pp3_bp4_not_assessed"]),
-                ("2", "2", "3", str(len(CASES) - 7)))
+                ("5", "3", "2", str(len(CASES) - 10)))
             self.assertEqual(
                 (c["cadd_sv_tables_given"], c["cadd_sv_records_read"],
-                 c["cadd_sv_intervals_scored"]), ("yes", "12", "10"))
+                 c["cadd_sv_intervals_scored"]), ("yes", "15", "13"))
 
     def test_one_table_alone_stops(self):
         with tempfile.TemporaryDirectory() as tmp:

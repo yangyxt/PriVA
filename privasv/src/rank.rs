@@ -24,11 +24,16 @@
 //!                              or one folder below it, named by the
 //!                              family or by the family and '_' and more,
 //!                              as <family>_1 for a proband)
-//!     x compatibility          0.9 when the posterior is above 0.89, the
-//!                              proband carries one copy, the record
-//!                              destroys the gene's product (PVS1 met) and
-//!                              one lost copy is not known to cause
-//!                              disease in that gene
+//!     x compatibility          0.9 when the posterior is above 0.89, no
+//!                              affected member has two copies (user, 29
+//!                              November 2026; the pedigree filter keeps
+//!                              only records an affected member carries),
+//!                              the record destroys the gene's product
+//!                              (PVS1 met) and one lost copy is not known
+//!                              to cause disease in that gene. Class
+//!                              tables without the column
+//!                              affected_hom_or_hemi_carriers fall back to
+//!                              the proband carrying one copy.
 //! PriVA's expression factor (pext) is left out (user: "no pext for now").
 //! "One lost copy can cause disease" for SV records: the row's inheritance
 //! (since privasv 0.17.0 the masks of the row itself, from PriVA's
@@ -37,7 +42,10 @@
 //! the gene is haploinsufficient (ClinGen dosage "sufficient evidence", or
 //! gnomAD LOEUF below 0.35: PriVA's own fallback), or on chrX a male proband
 //! with an X-linked condition or a female proband with an X-linked dominant
-//! one. The class table has one row per record, transcript and family; each
+//! one. For the compatibility penalty read over all affected members, chrX
+//! counts only an X-linked dominant condition: an affected male carrier is
+//! hemizygous, which already counts as two copies and ends the penalty.
+//! The class table has one row per record, transcript and family; each
 //! row is ranked. Rows are ordered per family by sort_index, then posterior,
 //! then record.
 //!
@@ -291,6 +299,13 @@ pub fn run(a: Args) -> Res<()> {
         let inh = &Inh::from_hub(cell("variant_inheritance"), cell("variant_penetrance"), false);
         let hi = genes.get(gene).is_some_and(|g| g.haploinsufficient);
         let one_copy_enough = inh.dominant || hi || (x && male && (inh.xlr || inh.xld)) || (x && !male && inh.xld);
+        // The penalty reads every affected member when the class table says how many
+        // have two copies (user, 29 November 2026); older tables keep the proband.
+        let affected_two = c.get("affected_hom_or_hemi_carriers").and_then(|i| field(r, *i).parse::<u64>().ok());
+        let (single_copy, penalty_copy_enough) = match affected_two {
+            Some(n) => (n == 0, inh.dominant || hi || (x && inh.xld)),
+            None => (het, one_copy_enough),
+        };
         let lof = at("PVS1").parse::<u8>().unwrap_or(0) > 0;
         let (af, an, hom) = controls.get(id).copied().unwrap_or((None, None, None));
         let (common_gnomad, index_gnomad) = control_common(af, an, hom, two);
@@ -316,7 +331,8 @@ pub fn run(a: Args) -> Res<()> {
             .any(|(ph, _, cl)| copies.contains(ph) && matches!(*cl, "pathogenic" | "likely_pathogenic"));
         let (second_trans, second_unknown) = (likely_second(&["trans", "both"]), likely_second(&["unknown"]));
         let second_uncertain = partners.iter().any(|(ph, _, cl)| *cl == "uncertain" && *ph != "cis");
-        let compatibility = if post > 0.89 && het && lof && !one_copy_enough && !second_trans { 0.9 } else { 1.0 };
+        let compatibility =
+            if post > 0.89 && single_copy && lof && !penalty_copy_enough && !second_trans { 0.9 } else { 1.0 };
         let sort_index = post * common_index * dispensable_index * relevant_index.max(ph_index) * compatibility;
         let likely = matches!(at("class"), "Pathogenic" | "Likely pathogenic");
         let recessive_only = inh.recessive && !one_copy_enough;
@@ -427,6 +443,34 @@ mod tests {
         assert!((phenotype_index(5.0, 5.0) - 1.2).abs() < 1e-12);
         assert!((phenotype_index(0.5, 5.0) - 1.1).abs() < 1e-12);
         assert!((phenotype_index(0.05, 5.0) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn penalty_reads_every_affected_member() {
+        let dir = std::env::temp_dir().join(format!("privasv_rank_affected_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n).to_str().unwrap().to_string();
+        let head = "variant_id\tfamily\tgene_name\tPVS1\tposterior\tclass\tproband_zygosity\tproband_sex\tchrom_type\t\
+            variant_inheritance\tvariant_penetrance\taffected_hom_or_hemi_carriers";
+        // P: only a sibling carries one copy; Q: a sibling has two copies; R: one copy in the
+        // proband; S: chrX, only a female sibling carries it, the male proband does not.
+        std::fs::write(f("class.tsv"), format!("{}\n\
+            P\tF1\tREC\t4\t0.9500\tLikely pathogenic\treference\t2\tAUTOSOMAL\trecessive\t\t0\n\
+            Q\tF1\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\trecessive\t\t1\n\
+            R\tF1\tREC\t4\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\trecessive\t\t0\n\
+            S\tF1\tXR\t4\t0.9500\tLikely pathogenic\treference\t1\tX\tx_linked_recessive\t\t0\n", head)).unwrap();
+        std::fs::write(f("genes.tsv"), "gene_name\tloeuf\tpli\thaploinsufficiency\nREC\t1.2\t0\t.\nXR\t1.2\t0\t.\n").unwrap();
+        run(Args { class: vec![f("class.tsv")], frequency: vec![], genes: vec![f("genes.tsv")], controls: vec![],
+            phenotype_genes_dir: None, dispensable_genes: None, relevant_genes: None, phase: None, top: 2,
+            out: f("ranked.tsv"), out_candidates: f("candidates.tsv"), counts: f("counts.tsv") }).unwrap();
+        let text = std::fs::read_to_string(f("ranked.tsv")).unwrap();
+        let header: Vec<&str> = text.lines().next().unwrap().split('\t').collect();
+        let (id_at, compat_at) = (header.iter().position(|h| *h == "variant_id").unwrap(),
+            header.iter().position(|h| *h == "zygosity_inheritance_compatibility").unwrap());
+        let compat = |id: &str| text.lines().skip(1).map(|l| l.split('\t').collect::<Vec<_>>())
+            .find(|c| c[id_at] == id).map(|c| c[compat_at].to_string()).unwrap();
+        assert_eq!([compat("P"), compat("Q"), compat("R"), compat("S")], ["0.9", "1.0", "0.9", "0.9"], "{}", text);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

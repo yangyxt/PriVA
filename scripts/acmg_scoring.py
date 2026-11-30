@@ -500,9 +500,12 @@ def sort_and_rank_variants(df: pd.DataFrame,
     # NOTE: the patients' copy counts must be read AFTER filtering to match df's shape.
     # Every affected relative (pedigree phenotype 2) with a genotype column counts,
     # not only the proband (user decision, 29 November 2026): a row is a single-copy
-    # row when no patient has two copies and at least one patient has one copy.
-    no_patient_two_copies = pd.Series(True, index=df.index)
-    some_patient_one_copy = pd.Series(False, index=df.index)
+    # row when no patient has two copies. The pedigree filter upstream keeps only
+    # records that at least one patient carries, so no further test is needed.
+    # Without a pedigree, or with no patient genotype in the table, the penalty
+    # stays off.
+    no_patient_two_copies = pd.Series(False, index=df.index)
+    patients_read = 0
     male_patient_one_copy = pd.Series(False, index=df.index)
     female_patient_one_copy = pd.Series(False, index=df.index)
     if ped_df is not None and fam_name is not None:
@@ -530,8 +533,10 @@ def sort_and_rank_variants(df: pd.DataFrame,
                 df.loc[:, patient].str.split(":", n=1).str[0].str.count("1").fillna(0)
             )
             one_copy = copies == 1
-            no_patient_two_copies = no_patient_two_copies & (copies <= 1)
-            some_patient_one_copy = some_patient_one_copy | one_copy
+            no_patient_two_copies = (
+                (copies <= 1) if patients_read == 0 else (no_patient_two_copies & (copies <= 1))
+            )
+            patients_read += 1
             if patient_is_male:
                 male_patient_one_copy = male_patient_one_copy | one_copy
             if patient_is_female:
@@ -539,7 +544,6 @@ def sort_and_rank_variants(df: pd.DataFrame,
     else:
         logger.warning("No ped_table provided, skip the zygosity/inheritance/mechanism compatibility penalty")
         proband = None
-    patients_single_copy = no_patient_two_copies & some_patient_one_copy
 
     # Control-common penalty: halve sort_index for variants common in control cohort
     df = compute_control_common(df, proband)
@@ -550,7 +554,7 @@ def sort_and_rank_variants(df: pd.DataFrame,
     #
     # Down-weight a single-allele predicted-LOF call when the upstream hub does
     # not provide a dominant-compatible assertion. A single-allele row is one
-    # where no patient has two copies and at least one has one copy; on chrX a
+    # where no patient has two copies; on chrX a
     # male patient with one copy, or a female patient under X-linked dominant
     # history, has a compatible dose. No raw annotation or gene-level fallback
     # is allowed at this stage.
@@ -603,7 +607,7 @@ def sort_and_rank_variants(df: pd.DataFrame,
     )
 
     high_acmg_lof = df["ACMG_quant_score"] > 0.89
-    compatibility_penalty_rows = high_acmg_lof & patients_single_copy & heterozygous_lof_incompatible
+    compatibility_penalty_rows = high_acmg_lof & no_patient_two_copies & heterozygous_lof_incompatible
     pext_modulation_rows = high_acmg_lof
 
     logger.info(

@@ -51,14 +51,14 @@ pub struct Args {
     pub keep_failed_calls: bool,
 }
 
-pub const EVIDENCE_COLUMNS: [&str; 23] = [
+pub const EVIDENCE_COLUMNS: [&str; 24] = [
     "variant_id", "family", "chrom_type", "members_in_vcf", "affected_members",
     "affected_carriers", "affected_noncarriers", "unaffected_members",
     "unaffected_carriers", "proband", "proband_sex", "proband_zygosity",
     "father_status", "mother_status", "father_affected", "mother_affected",
     "source", "transmitting_parent", "transmitting_parent_affected",
     "other_affected_carriers", "family_kind", "carriers_in_family",
-    "source_if_missing_is_reference",
+    "source_if_missing_is_reference", "affected_hom_or_hemi_carriers",
 ];
 
 fn expected_copies(ct: &str, sex: &str) -> u32 {
@@ -276,7 +276,7 @@ pub fn run(a: Args) -> Res<()> {
                 parent_status(&fid, &col, &gts).to_string(), parent_status(&mid, &col, &gts).to_string(),
                 pheno(&fid).to_string(), pheno(&mid).to_string(), src.to_string(), transmitting.to_string(),
                 tp_aff, other_aff.to_string(), family_kind(members, *proband, &col).to_string(), carriers.to_string(),
-                src_ref.to_string(),
+                src_ref.to_string(), affected.iter().filter(|p| gt::hom_or_hemi(g(p))).count().to_string(),
             ];
             *by_source.entry(match src_ref {
                 "DENOVO" => "if_missing_is_reference:DENOVO",

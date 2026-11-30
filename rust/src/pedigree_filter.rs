@@ -3,6 +3,9 @@
 //! Keeps the records of a family VCF that at least one patient (pedigree
 //! phenotype 2) carries, with allele 1 or 2 in GT, and that no control
 //! (phenotype 1) has as a homozygous or hemizygous non-reference genotype.
+//! A patient's call flagged MosaicLowAF in FORMAT FT (DRAGEN's potential
+//! mosaic call below its allele fraction threshold) does not count as
+//! carrying the record (user decision, 29 November 2026; Rust only).
 //! Each kept record gets INFO VARIANT_SOURCE: PATERNAL, MATERNAL, DENOVO,
 //! INHERITED or UNKNOWN.
 //!
@@ -278,8 +281,11 @@ fn pedigree_filter(vcf: &Path, ped: &Path, target: &str, output: &Path) -> Resul
     // Like pysam's `with` block, close the output even when a record stops the run.
     let outcome = filter_records(reader.as_mut(), writer.as_mut(), &roles, number);
     let closed = writer.finish();
-    outcome?;
+    let mosaic_only = outcome?;
     closed?;
+    eprintln!(
+        "INFO: {mosaic_only} records left out because every patient carrying them has a call flagged MosaicLowAF"
+    );
     eprintln!("INFO: Filtered VCF written to {}", output.display());
     Ok(())
 }
@@ -310,13 +316,19 @@ fn absent(line: usize, id: &str) -> Box<dyn Error> {
     ))
 }
 
+/// DRAGEN's filter for a potential mosaic call below its allele fraction threshold.
+const MOSAIC_FILTER: &str = "MosaicLowAF";
+
+/// Writes the kept records; returns how many records were left out only because
+/// every patient carrying them has a call flagged MosaicLowAF in FORMAT FT.
 fn filter_records(
     reader: &mut dyn BufRead,
     writer: &mut dyn TextSink,
     roles: &Roles,
     mut number: usize,
-) -> Result<()> {
+) -> Result<usize> {
     let mut buffer = Vec::new();
+    let mut mosaic_only = 0usize;
     while let Some(text) = next_line(reader, &mut buffer, &mut number)? {
         if text.is_empty() {
             continue;
@@ -367,14 +379,35 @@ fn filter_records(
                 Some(Sample::Column(_)) => Ok(None),
             }
         };
+        // A patient's call flagged MosaicLowAF in FORMAT FT (the person's own DRAGEN
+        // filter) is not a germline call and does not count as carrying the record
+        // (user decision, 29 November 2026).
+        let ft_index = fields
+            .get(8)
+            .and_then(|format| format.split(':').position(|key| key == "FT"));
+        let mosaic_call = |sample: &Sample| -> bool {
+            let (Some(index), Sample::Column(column)) = (ft_index, sample) else {
+                return false;
+            };
+            fields
+                .get(*column)
+                .and_then(|value| value.split(':').nth(index))
+                .is_some_and(|ft| ft.split(';').any(|name| name == MOSAIC_FILTER))
+        };
         let mut carried = false;
+        let mut carried_mosaic = false;
         for patient in &roles.patients {
             if is_variant_carrier(&required(patient)?) {
-                carried = true;
-                break;
+                if mosaic_call(patient) {
+                    carried_mosaic = true;
+                } else {
+                    carried = true;
+                    break;
+                }
             }
         }
         if !carried {
+            mosaic_only += usize::from(carried_mosaic);
             continue;
         }
         let mut control_homozygous = false;
@@ -422,7 +455,7 @@ fn filter_records(
         writer.write_line(fields.join("\t").as_bytes())?;
         writer.write_line(b"\n")?;
     }
-    Ok(())
+    Ok(mosaic_only)
 }
 
 /// GT text as pysam's allele tuple: an allele beyond the record's alleles is
@@ -537,6 +570,55 @@ mod tests {
 
     fn gt(text: &str) -> Genotype {
         parse_gt(text, 4).unwrap()
+    }
+
+    /// Collects written lines in memory.
+    struct Lines(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl TextSink for Lines {
+        fn write_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+            self.0.borrow_mut().extend_from_slice(line);
+            Ok(())
+        }
+        fn finish(self: Box<Self>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mosaic_calls_of_patients_do_not_count_as_carried() {
+        // Columns 9 and 10: two patients (proband, affected sibling); 11 and 12: parents.
+        let record = |kid: &str, sib: &str| {
+            format!("chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:FT\t{kid}\t{sib}\t0/0:PASS\t0/0:PASS\n")
+        };
+        let text = [
+            record("0/1:MosaicLowAF", "0/0:PASS"),
+            record("0/1:PASS", "0/0:PASS"),
+            record("0/1:MosaicLowAF", "0/1:PASS"),
+            record("0/1:MosaicLowAF;LowDepth", "0/1:MosaicLowAF"),
+        ]
+        .concat();
+        let roles = Roles {
+            patients: vec![Sample::Column(9), Sample::Column(10)],
+            controls: vec![Sample::Column(11), Sample::Column(12)],
+            proband: Some(Sample::Column(9)),
+            father: Some(Sample::Column(11)),
+            mother: Some(Sample::Column(12)),
+            proband_sex: "1".into(),
+            end_defined: false,
+        };
+        let kept = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut writer = Lines(kept.clone());
+        let left_out =
+            filter_records(&mut std::io::Cursor::new(text), &mut writer, &roles, 0).unwrap();
+        let written = String::from_utf8(kept.borrow().clone()).unwrap();
+        // Records 1 and 4 have only mosaic carriers; 2 and 3 have a germline carrier.
+        assert_eq!(left_out, 2);
+        let kept_calls: Vec<&str> = written
+            .lines()
+            .map(|line| line.split('\t').nth(9).unwrap())
+            .collect();
+        assert_eq!(kept_calls, ["0/1:PASS", "0/1:MosaicLowAF"]);
     }
 
     #[test]

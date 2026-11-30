@@ -682,55 +682,110 @@ fn sex_text(cell: Option<Cell<'_>>) -> String {
     python_strip(&text).to_lowercase()
 }
 
-/// R2: the proband, its sex flags and `proband_het` (`df[proband].str.count("1") == 1`).
+/// Per-row copy flags of the affected relatives (pedigree phenotype 2) that have a
+/// genotype column; copies are the `1`s of the GT before the first `:`.
+struct PatientCopies {
+    /// No patient has two copies and at least one has one copy.
+    single_copy: Vec<bool>,
+    /// A male patient has one copy.
+    male_one_copy: Vec<bool>,
+    /// A female patient has one copy.
+    female_one_copy: Vec<bool>,
+}
+
+/// R2: the proband (the family's first patient row) and the copy flags of every
+/// patient, not only the proband (user decision, 29 November 2026). A missing
+/// genotype counts as no copy; a patient without a column is skipped.
 fn pedigree_context(
     table: &Table,
     ped: Option<&Table>,
     fam_name: Option<&str>,
-) -> Result<(Option<String>, bool, bool, Vec<bool>)> {
+) -> Result<(Option<String>, PatientCopies)> {
+    let rows = table.rows;
+    let mut copies = PatientCopies {
+        single_copy: vec![false; rows],
+        male_one_copy: vec![false; rows],
+        female_one_copy: vec![false; rows],
+    };
     let (Some(ped), Some(fam_name)) = (ped, fam_name) else {
-        return Ok((None, false, false, vec![false; table.rows]));
+        return Ok((None, copies));
     };
     let family = family_rows(ped, fam_name)?;
     let phenotypes = ped.column("Phenotype")?;
-    let first = family.into_iter().find(|row| match phenotypes.cell(*row) {
-        Cell::Text(text) => text == "2",
-        Cell::Int(number) => number == 2,
-        Cell::Float(number) => number == 2.0,
-        _ => false,
-    });
-    let Some(row) = first else {
+    let patients: Vec<usize> = family
+        .into_iter()
+        .filter(|row| match phenotypes.cell(*row) {
+            Cell::Text(text) => text == "2",
+            Cell::Int(number) => number == 2,
+            Cell::Float(number) => number == 2.0,
+            _ => false,
+        })
+        .collect();
+    let Some(&first) = patients.first() else {
         return Err(python_error(
             "IndexError",
             "single positional indexer is out-of-bounds",
         ));
     };
-    let proband = match ped.column("IndividualID")?.cell(row) {
-        Cell::Text(text) => text.to_owned(),
-        other => return Err(refuse(format!("a proband ID that is not text ({other:?})"))),
+    let ids = ped.column("IndividualID")?;
+    let id_of = |row: usize| match ids.cell(row) {
+        Cell::Text(text) => Ok(text.to_owned()),
+        other => Err(refuse(format!("a patient ID that is not text ({other:?})"))),
     };
-    let sex = sex_text(ped.column("Sex").ok().map(|column| column.cell(row)));
-    let male = ["1", "1.0", "m", "male"].contains(&sex.as_str());
-    let female = ["2", "2.0", "f", "female"].contains(&sex.as_str());
+    let proband = id_of(first)?;
     let not_text = || {
         python_error(
             "AttributeError",
             "Can only use .str accessor with string values!",
         )
     };
-    let het = match table.column(&proband)? {
-        Column::Text(values) => values
-            .iter()
-            .map(|value| value.is_some_and(|text| text.matches('1').count() == 1))
-            .collect(),
-        Column::Object(_) => {
-            return Err(refuse(format!(
-                "the proband column {proband} mixes kinds of values"
-            )));
+    let mut no_patient_two_copies = vec![true; rows];
+    let mut some_patient_one_copy = vec![false; rows];
+    for row in patients {
+        let patient = id_of(row)?;
+        if !table.has_column(&patient) {
+            continue;
         }
-        _ => return Err(not_text()),
-    };
-    Ok((Some(proband), male, female, het))
+        let sex = sex_text(ped.column("Sex").ok().map(|column| column.cell(row)));
+        let male = ["1", "1.0", "m", "male"].contains(&sex.as_str());
+        let female = ["2", "2.0", "f", "female"].contains(&sex.as_str());
+        if !(male || female) {
+            eprintln!(
+                "WARNING: Unrecognized pedigree sex {sex:?} for patient {patient}; neither X-linked recessive nor X-linked dominant ranking compatibility will be assumed from this patient"
+            );
+        }
+        let counts: Vec<usize> = match table.column(&patient)? {
+            Column::Text(values) => values
+                .iter()
+                .map(|value| {
+                    value.as_deref().map_or(0, |text| {
+                        text.split(':').next().unwrap_or("").matches('1').count()
+                    })
+                })
+                .collect(),
+            Column::Object(_) => {
+                return Err(refuse(format!(
+                    "the patient column {patient} mixes kinds of values"
+                )));
+            }
+            _ => return Err(not_text()),
+        };
+        for (index, count) in counts.into_iter().enumerate() {
+            let one = count == 1;
+            no_patient_two_copies[index] &= count <= 1;
+            some_patient_one_copy[index] |= one;
+            if male {
+                copies.male_one_copy[index] |= one;
+            }
+            if female {
+                copies.female_one_copy[index] |= one;
+            }
+        }
+    }
+    for index in 0..rows {
+        copies.single_copy[index] = no_patient_two_copies[index] && some_patient_one_copy[index];
+    }
+    Ok((Some(proband), copies))
 }
 
 /// `pd.read_table(path, header=None, names=["SYMBOL"], comment="#")` as a set of
@@ -1052,8 +1107,8 @@ pub(crate) fn sort_and_rank_variants(
     let mut df = df.into_filtered(&keep);
     let rows = df.rows;
 
-    // R2: the proband from the pedigree.
-    let (proband, male, female, proband_het) = pedigree_context(&df, ped, fam_name)?;
+    // R2: the proband and the copy flags of every patient from the pedigree.
+    let (proband, copies) = pedigree_context(&df, ped, fam_name)?;
 
     // Control-common penalty (R3 multiplies it in).
     compute_control_common(&mut df, proband.as_deref())?;
@@ -1099,12 +1154,12 @@ pub(crate) fn sort_and_rank_variants(
         let compatible = dom_lof[row]
             || dom_unresolved[row]
             || (x_locus[row]
-                && male
+                && copies.male_one_copy[row]
                 && (xr_lof[row] || xr_unresolved[row] || xd_lof[row] || xd_unresolved[row]))
-            || (x_locus[row] && female && (xd_lof[row] || xd_unresolved[row]));
+            || (x_locus[row] && copies.female_one_copy[row] && (xd_lof[row] || xd_unresolved[row]));
         let incompatible = predicted_lof[row] && !exact_gof[row] && !compatible;
         high_acmg_lof[row] = quant_values[row] > 0.89;
-        penalty_rows[row] = high_acmg_lof[row] && proband_het[row] && incompatible;
+        penalty_rows[row] = high_acmg_lof[row] && copies.single_copy[row] && incompatible;
     }
     let compatibility: Vec<f64> = penalty_rows
         .iter()
@@ -1567,6 +1622,60 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(error, "KeyError: '#FamilyID'");
+    }
+
+    #[test]
+    fn ranking_penalty_reads_every_affected_patient() {
+        // (chrom, mechanism, proband, sibling, sibling sex, expected compatibility)
+        let cases = [
+            ("chr1", "recessive_LOF", "0/0:20", "0/1:20", "2", 0.9),
+            ("chr1", "recessive_LOF", "0/1:20", "1/1:20", "2", 1.0),
+            ("chr1", "recessive_LOF", "0/1:20", "0/1:20", "2", 0.9),
+            ("chrX", "x_linked_recessive_LOF", "0/0:20", "1:20", "1", 1.0),
+            ("chrX", "x_linked_recessive_LOF", "0/0:20", "0/1:20", "2", 0.9),
+        ];
+        let options = RankingOptions {
+            pext_tissues: "",
+            pext_low_expression_cutoff: 0.1,
+            pext_penalty_floor: 0.8,
+            pext_penalty_shape: 0.5,
+            relevant_gene_list: None,
+            dispensable_gene_list: None,
+            phenotype_gene_ranking: None,
+            keep_listed_genes: false,
+            spliceai_keep_score: None,
+        };
+        for (chrom, mechanism, proband, sibling, sibling_sex, expected) in cases {
+            let input = table(vec![
+                ("chrom", texts(&[chrom])),
+                ("pos", Column::Int(vec![100])),
+                ("ref", texts(&["A"])),
+                ("alt", texts(&["G"])),
+                ("BIOTYPE", texts(&["protein_coding"])),
+                ("SYMBOL", texts(&["TESTGENE"])),
+                ("ACMG_quant_score", Column::Float(vec![0.95])),
+                ("PROBAND", texts(&[proband])),
+                ("SIB", texts(&[sibling])),
+                ("var_plausible_patho_mechs", texts(&[mechanism])),
+                ("variant_effect", texts(&["predicted_LOF_high_confidence"])),
+                ("variant_lof_score", Column::Int(vec![2])),
+                ("variant_id", texts(&["1:100:A-G"])),
+            ]);
+            let ped = table(vec![
+                ("#FamilyID", texts(&["F1", "F1"])),
+                ("IndividualID", texts(&["PROBAND", "SIB"])),
+                ("Phenotype", texts(&["2", "2"])),
+                ("Sex", texts(&["2", sibling_sex])),
+            ]);
+            let ranked = sort_and_rank_variants(input, Some(&ped), Some("F1"), &options).unwrap();
+            assert_eq!(
+                ranked
+                    .column("zygosity_inheritance_mechanism_compatibility")
+                    .unwrap(),
+                &Column::Float(vec![expected]),
+                "{chrom} {proband} {sibling}"
+            );
+        }
     }
 
     #[test]

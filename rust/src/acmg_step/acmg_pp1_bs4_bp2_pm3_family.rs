@@ -9,7 +9,11 @@
 //!   exactly where Python's do.
 //! - `BS4_criteria`: genotype doses of affected and unaffected relatives of
 //!   the family (count of `1` in the GT before the first `:`; a male's chrX or
-//!   chrY carrier counts 2) against the inheritance gates; 3 wins over 1.
+//!   chrY carrier counts 2) against the inheritance gates; 3 wins over 1. Two
+//!   affected relatives give BS4 when one carries the variant and the other,
+//!   genotyped, has no copy (any inheritance, no gate), or when one is
+//!   homozygous and the other has one copy in a recessive-only gene (user
+//!   decision, 29 November 2026).
 //! - `BP2_PM3_criteria`: `determine_phase` with the pathogenic partners
 //!   `vep_consq_lof | splicing_lof | 5UTR_lof | (PS1 & PS3) | PVS1` (PS1 & PS3
 //!   is numpy's bitwise and of the strengths, as in Python), then BP2 (1) and
@@ -293,9 +297,6 @@ pub(crate) fn bs4_criteria_with(
     let hom_hemi_only: Vec<bool> = (0..rows)
         .map(|row| hom_hemi_requirement[row] && !(dominant[row] || x_dominant[row]))
         .collect();
-    let dominant_affected_vs_affected: Vec<bool> = (0..rows)
-        .map(|row| dominant_like[row] && !hom_hemi_requirement[row])
-        .collect();
     let dominant_no_biallelic: Vec<bool> = (0..rows)
         .map(|row| dominant_like[row] && !recessive[row])
         .collect();
@@ -354,16 +355,18 @@ pub(crate) fn bs4_criteria_with(
             let (b_dose, b_called) = &doses[sample_b];
             let (a_ok, b_ok) = (&applicable_of[sample_a], &applicable_of[sample_b]);
             for row in 0..rows {
-                let called = a_called[row] && b_called[row] && valid[row] && a_ok[row] && b_ok[row];
-                if !(called && mendelian_locus[row]) {
+                if !(a_called[row] && b_called[row] && mendelian_locus[row]) {
                     continue;
                 }
                 let (a, b) = (a_dose[row], b_dose[row]);
-                let hom_wt = (a >= 2 && b == 0) || (b >= 2 && a == 0);
+                // Branch 1, any inheritance (user decision, 29 November 2026): an
+                // affected relative with a genotype and no copy cannot share the cause.
+                final_criteria[row] |= (a >= 1 && b == 0) || (b >= 1 && a == 0);
+                // Branch 2, recessive-only genes: one affected relative is homozygous
+                // (or a hemizygous male) and another has one copy.
+                let gated = valid[row] && a_ok[row] && b_ok[row];
                 let hom_het = (a >= 2 && b == 1) || (b >= 2 && a == 1);
-                let het_wt = (a == 1 && b == 0) || (b == 1 && a == 0);
-                final_criteria[row] |= hom_wt || (het_wt && dominant_affected_vs_affected[row]);
-                supporting[row] |= hom_het && hom_hemi_only[row];
+                final_criteria[row] |= gated && hom_het && hom_hemi_only[row];
             }
         }
     }
@@ -763,10 +766,10 @@ mod tests {
             ("variant_penetrance", texts(&["complete", "", "", "", ""])),
         ]);
         let output = bs4_criteria_with(&variants, &pedigree(), "F", &token_masks).unwrap();
-        // Row 0: affected hom against affected WT. Row 1: affected het against affected WT
-        // (dominant). Row 2: affected het against unaffected het (dominant): supporting.
-        // Row 3: the healthy father's chrX carrier counts 2 against the affected son.
-        // Row 4: polygenic history fails the gate.
+        // Rows 0, 1 and 3: the affected sister has no copy while the affected son
+        // carries it. Row 2: affected het against unaffected het (dominant): supporting.
+        // Row 4: both affected children carry it, and polygenic history fails the gate
+        // of the comparison with the healthy father.
         assert_eq!(
             output.criterion("BS4"),
             Some(&Column::Int(vec![3, 3, 1, 3, 0]))
@@ -776,6 +779,48 @@ mod tests {
                 .unwrap()
                 .criterion("BS4"),
             Some(&Column::Int(vec![0; 5]))
+        );
+    }
+
+    #[test]
+    fn bs4_compares_affected_children_as_the_user_decided() {
+        let variants = table(vec![
+            (
+                "chrom",
+                texts(&["chr1", "chr1", "chr1", "chrM", "chr1", "chr1", "chr1"]),
+            ),
+            (
+                "kid",
+                texts(&["0/0", "./.", "0/0", "0/0", "1/1", "1/1", "0/1"]),
+            ),
+            (
+                "sib",
+                texts(&["0/1", "0/1", "0/1", "0/1", "0/1", "0/1", "0/1"]),
+            ),
+            ("dad", texts(&["0/0"; 7])),
+            ("mum", texts(&["0/0"; 7])),
+            (
+                "variant_inheritance",
+                texts(&[
+                    "recessive",
+                    "recessive",
+                    "recessive;polygenic",
+                    "mitochondrial",
+                    "recessive",
+                    "recessive;dominant",
+                    "recessive",
+                ]),
+            ),
+            ("variant_penetrance", texts(&["", "", "", "", "", "", ""])),
+        ]);
+        let output = bs4_criteria_with(&variants, &pedigree(), "F", &token_masks).unwrap();
+        // Row 0: one copy in the sister, none in the son, recessive gene. Row 1: the son
+        // has no call. Row 2: no history gate for an affected child without a copy.
+        // Row 3: chrM is left out. Row 4: homozygous against one copy, recessive-only.
+        // Row 5: a dominant history explains one copy. Row 6: one copy in both.
+        assert_eq!(
+            output.criterion("BS4"),
+            Some(&Column::Int(vec![3, 0, 3, 0, 3, 0, 0]))
         );
     }
 

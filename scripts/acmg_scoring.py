@@ -497,31 +497,49 @@ def sort_and_rank_variants(df: pd.DataFrame,
     df["sort_index"] = df.loc[:, "ACMG_quant_score"]
     df = df.loc[df["BIOTYPE"] == "protein_coding", :]
 
-    # NOTE: proband_het must be created AFTER filtering to match df's shape
+    # NOTE: the patients' copy counts must be read AFTER filtering to match df's shape.
+    # Every affected relative (pedigree phenotype 2) with a genotype column counts,
+    # not only the proband (user decision, 29 November 2026): a row is a single-copy
+    # row when no patient has two copies and at least one patient has one copy.
+    no_patient_two_copies = pd.Series(True, index=df.index)
+    some_patient_one_copy = pd.Series(False, index=df.index)
+    male_patient_one_copy = pd.Series(False, index=df.index)
+    female_patient_one_copy = pd.Series(False, index=df.index)
     if ped_df is not None and fam_name is not None:
-        proband_row = ped_df.loc[
+        patient_rows = ped_df.loc[
             (ped_df['#FamilyID'] == fam_name)
             & (ped_df['Phenotype'].isin(["2", 2]))
-        ].iloc[0]
-        proband = proband_row['IndividualID']
-        proband_sex = str(proband_row.get("Sex", "")).strip().lower()
-        proband_is_male = proband_sex in {"1", "1.0", "m", "male"}
-        proband_is_female = proband_sex in {"2", "2.0", "f", "female"}
-        if not (proband_is_male or proband_is_female):
-            logger.warning(
-                "Unrecognized pedigree sex %r for proband %s; neither "
-                "X-linked recessive nor X-linked dominant ranking "
-                "compatibility will be assumed",
-                proband_row.get("Sex", ""),
-                proband,
+        ]
+        proband = patient_rows.iloc[0]['IndividualID']
+        for _, patient_row in patient_rows.iterrows():
+            patient = patient_row['IndividualID']
+            if patient not in df.columns:
+                continue
+            patient_sex = str(patient_row.get("Sex", "")).strip().lower()
+            patient_is_male = patient_sex in {"1", "1.0", "m", "male"}
+            patient_is_female = patient_sex in {"2", "2.0", "f", "female"}
+            if not (patient_is_male or patient_is_female):
+                logger.warning(
+                    "Unrecognized pedigree sex %r for patient %s; neither "
+                    "X-linked recessive nor X-linked dominant ranking "
+                    "compatibility will be assumed from this patient",
+                    patient_row.get("Sex", ""),
+                    patient,
+                )
+            copies = (
+                df.loc[:, patient].str.split(":", n=1).str[0].str.count("1").fillna(0)
             )
-        proband_het = (df.loc[:, proband].str.count("1") == 1)
+            one_copy = copies == 1
+            no_patient_two_copies = no_patient_two_copies & (copies <= 1)
+            some_patient_one_copy = some_patient_one_copy | one_copy
+            if patient_is_male:
+                male_patient_one_copy = male_patient_one_copy | one_copy
+            if patient_is_female:
+                female_patient_one_copy = female_patient_one_copy | one_copy
     else:
         logger.warning("No ped_table provided, skip the zygosity/inheritance/mechanism compatibility penalty")
         proband = None
-        proband_is_male = False
-        proband_is_female = False
-        proband_het = pd.Series([False] * len(df), index=df.index)  # Use Series with matching index
+    patients_single_copy = no_patient_two_copies & some_patient_one_copy
 
     # Control-common penalty: halve sort_index for variants common in control cohort
     df = compute_control_common(df, proband)
@@ -531,8 +549,11 @@ def sort_and_rank_variants(df: pd.DataFrame,
     # Zygosity / inheritance / mechanism compatibility penalty.
     #
     # Down-weight a single-allele predicted-LOF call when the upstream hub does
-    # not provide a dominant-compatible assertion. No raw annotation or
-    # gene-level fallback is allowed at this stage.
+    # not provide a dominant-compatible assertion. A single-allele row is one
+    # where no patient has two copies and at least one has one copy; on chrX a
+    # male patient with one copy, or a female patient under X-linked dominant
+    # history, has a compatible dose. No raw annotation or gene-level fallback
+    # is allowed at this stage.
     # ---------------------------------------------------------------------
     mechanism_masks = _variant_mechanism_masks(df)
     chrom = df.get("chrom", pd.Series("", index=df.index)).fillna("").astype(str)
@@ -542,7 +563,7 @@ def sort_and_rank_variants(df: pd.DataFrame,
         | mechanism_masks["has_dom_unresolved_history"]
         | (
             x_locus
-            & proband_is_male
+            & male_patient_one_copy
             & (
                 mechanism_masks["has_x_recessive_lof_history"]
                 | mechanism_masks["has_x_recessive_unresolved_history"]
@@ -552,7 +573,7 @@ def sort_and_rank_variants(df: pd.DataFrame,
         )
         | (
             x_locus
-            & proband_is_female
+            & female_patient_one_copy
             & (
                 mechanism_masks["has_x_dominant_lof_history"]
                 | mechanism_masks["has_x_dominant_unresolved_history"]
@@ -582,7 +603,7 @@ def sort_and_rank_variants(df: pd.DataFrame,
     )
 
     high_acmg_lof = df["ACMG_quant_score"] > 0.89
-    compatibility_penalty_rows = high_acmg_lof & proband_het & heterozygous_lof_incompatible
+    compatibility_penalty_rows = high_acmg_lof & patients_single_copy & heterozygous_lof_incompatible
     pext_modulation_rows = high_acmg_lof
 
     logger.info(

@@ -411,7 +411,7 @@ def test_bs4_does_not_treat_female_x_recessive_carriers_as_dominant() -> None:
     assert result.tolist() == [0, 1, 1]
 
 
-def test_bs4_uses_only_sex_compatible_explicit_x_models() -> None:
+def test_bs4_affected_relative_without_the_variant_under_every_x_model() -> None:
     frame = pd.DataFrame(
         {
             "chrom": ["chrX"] * 4,
@@ -445,18 +445,75 @@ def test_bs4_uses_only_sex_compatible_explicit_x_models() -> None:
             }
         )
 
-    assert family_criteria.BS4_criteria(frame, pedigree("1"), "F1").tolist() == [
-        3,
-        3,
-        0,
-        3,
-    ]
-    assert family_criteria.BS4_criteria(frame, pedigree("3"), "F1").tolist() == [
-        0,
-        0,
-        0,
-        0,
-    ]
+    # Both members are affected: the one without the variant contradicts
+    # every model, whatever the sex (user decision, 29 November 2026).
+    assert family_criteria.BS4_criteria(frame, pedigree("1"), "F1").tolist() == [3] * 4
+    assert family_criteria.BS4_criteria(frame, pedigree("3"), "F1").tolist() == [3] * 4
+
+
+def _two_affected(genotype_a: list, genotype_b: list, **columns) -> pd.DataFrame:
+    rows = len(genotype_a)
+    frame = {
+        "chrom": ["chr1"] * rows,
+        "variant_penetrance": [""] * rows,
+        "variant_effect": ["uncertain"] * rows,
+        "PROBAND": genotype_a,
+        "SIB": genotype_b,
+    }
+    frame.update(columns)
+    return pd.DataFrame(frame)
+
+
+TWO_AFFECTED = pd.DataFrame(
+    {
+        "#FamilyID": ["F1", "F1"],
+        "IndividualID": ["PROBAND", "SIB"],
+        "Phenotype": ["2", "2"],
+        "Sex": ["1", "2"],
+    }
+)
+
+
+def test_bs4_affected_relative_without_the_variant_under_any_inheritance() -> None:
+    frame = _two_affected(
+        ["0/0:20", "0|0", "0/0:20", "./.", "0/0:20"],
+        ["0/1:20", "0|1", "1/1:20", "0/1:20", "0/1:20"],
+        variant_inheritance=["recessive", "dominant", "", "recessive", "dominant;polygenic"],
+        var_plausible_patho_mechs=["recessive", "dominant", "", "recessive", "dominant"],
+    )
+    frame.loc[4, "variant_penetrance"] = "incomplete"
+
+    result = family_criteria.BS4_criteria(frame, TWO_AFFECTED, "F1")
+
+    # A missing call (row 3) is not a genotype; no history gate applies.
+    assert result.tolist() == [3, 3, 3, 0, 3]
+
+
+def test_bs4_affected_relative_without_the_variant_skips_chrm() -> None:
+    frame = _two_affected(
+        ["0/0:20"],
+        ["0/1:20"],
+        variant_inheritance=["mitochondrial"],
+        var_plausible_patho_mechs=["mitochondrial"],
+    )
+    frame.loc[0, "chrom"] = "chrM"
+
+    assert family_criteria.BS4_criteria(frame, TWO_AFFECTED, "F1").tolist() == [0]
+
+
+def test_bs4_recessive_only_homozygous_against_one_copy() -> None:
+    frame = _two_affected(
+        ["1/1:20", "1/1:20", "0/1:20"],
+        ["0/1:20", "0/1:20", "0/1:20"],
+        variant_inheritance=["recessive", "recessive;dominant", "recessive"],
+        var_plausible_patho_mechs=["recessive", "recessive;dominant", "recessive"],
+    )
+
+    result = family_criteria.BS4_criteria(frame, TWO_AFFECTED, "F1")
+
+    # One copy against two is full BS4 for a recessive-only gene; a gene with
+    # a dominant disease, or one copy in both, gives nothing.
+    assert result.tolist() == [3, 0, 0]
 
 
 def test_bp5_uses_selected_categories_without_rescanning_vcf() -> None:

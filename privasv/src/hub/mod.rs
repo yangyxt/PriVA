@@ -8,7 +8,7 @@
 //!
 //! For each SV x transcript row, in order:
 //!   1. the consequence (the criteria table's judgement columns);
-//!   2. the effect, LoF, GoF or unknown (`sv_effect`, PriVA-SV's own module in
+//!   2. the effect, LoF, in-frame lengthening or unknown (`sv_effect`, PriVA-SV's own module in
 //!      the place of PriVA's `infer_query_variant_effect`);
 //!   3. the gene's conditions whose mechanism the effect allows, and from them
 //!      the row's inheritance and penetrance, with the gene's ClinGen and LOEUF
@@ -248,20 +248,21 @@ mod tests {
         let (symbol, lof, known, _) = hub.row("OLDGAIN", "chr1", SvEffect::Lof);
         assert_eq!((symbol.as_str(), known), ("GAIN", true));
         assert_eq!((lof.inheritance.as_str(), lof.inheritance_basis), ("recessive", "unresolved_condition_history"));
-        // a gain reaches the dominant one and the unresolved recessive one
-        let (_, gof, _, _) = hub.row("GAIN", "chr1", SvEffect::Gof);
+        // an in-frame lengthening (PriVA's "uncertain", user 30 November 2026): every condition, none applicable
+        let (_, gof, _, _) = hub.row("GAIN", "chr1", SvEffect::InFrameLengthening);
         assert_eq!(gof.inheritance, "dominant;recessive");
         assert_eq!(gof.penetrance, "complete");
-        assert_eq!(gof.applicable, "dominant_GOF");
+        assert_eq!((gof.applicable.as_str(), gof.uncertain.as_str()), ("", "dominant_GOF;recessive"));
         // unknown: the gene's inheritance for every mechanism
         let (_, unknown, _, _) = hub.row("GAIN", "chr1", SvEffect::Unknown);
         assert_eq!(unknown.inheritance, "dominant;recessive");
         // a loss in a gene whose only condition is a gain of function: the gene's constraint decides (ClinGen 3)
         let (_, hi, _, _) = hub.row("HI", "chr1", SvEffect::Lof);
         assert_eq!((hi.inheritance.as_str(), hi.inheritance_basis), ("dominant", "gene_constraint"));
-        // a gain in a gene without a gain-of-function condition: no inheritance
-        let (_, none, known, _) = hub.row("NOTAGENE", "chr1", SvEffect::Gof);
-        assert_eq!((none.inheritance.as_str(), none.inheritance_basis, known), ("", "mechanism_mismatch", false));
+        // an in-frame lengthening in a gene without any condition: LoF stays possible, so the gene's constraint
+        // decides, as for PriVA's "uncertain" (LOF score 1)
+        let (_, none, known, _) = hub.row("NOTAGENE", "chr1", SvEffect::InFrameLengthening);
+        assert_eq!((none.inheritance.as_str(), none.inheritance_basis, known), ("recessive", "gene_constraint", false));
         // a loss without any condition, on chrX: the constraint's X rule
         let (_, x, _, _) = hub.row("NOTAGENE", "chrX", SvEffect::Lof);
         assert_eq!((x.inheritance.as_str(), x.x_linked), ("x_linked_unspecified", true));

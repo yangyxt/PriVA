@@ -36,7 +36,7 @@
 //!                              PriVA counts allele 1 in each patient's
 //!                              genotype); the row is a loss (PriVA's
 //!                              is_predicted_lof and not is_exact_gof, on the
-//!                              hub's effect of the row: LoF, GoF or unknown,
+//!                              hub's effect of the row: LoF, in-frame lengthening or unknown,
 //!                              see hub/sv_effect.rs); and one copy is not
 //!                              enough: the hub's inheritance of the row
 //!                              (variant_inheritance: the conditions the
@@ -436,7 +436,7 @@ mod tests {
         assert!((pext_index(Some(0.0), 0.1, 0.8, 0.5) - 0.8).abs() < 1e-12);
         assert!((pext_index(Some(0.025), 0.1, 0.8, 0.5) - 0.9).abs() < 1e-12);
         // the hub's effects: only LoF is a loss
-        assert!(is_loss("LoF") && !is_loss("GoF") && !is_loss("unknown") && !is_loss("."));
+        assert!(is_loss("LoF") && !is_loss("in_frame_lengthening") && !is_loss("unknown") && !is_loss("."));
     }
 
     #[test]
@@ -457,7 +457,7 @@ mod tests {
             R\tF1\tT1\tREC\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\tLoF\trecessive\t\t0\tno\tyes\n\
             S\tF1\tT2\tXR\t0.9500\tLikely pathogenic\thom_or_hemi\t1\tX\tLoF\tx_linked_recessive\t\t0\tyes\tno\n\
             T\tF1\tT2\tXR\t0.9500\tLikely pathogenic\treference\t1\tX\tLoF\tx_linked_recessive\t\t0\tno\tyes\n\
-            U\tF1\tT1\tREC\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\tGoF\trecessive\t\t0\tno\tyes\n\
+            U\tF1\tT1\tREC\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\tin_frame_lengthening\trecessive\t\t0\tno\tyes\n\
             V\tF1\tT1\tREC\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\tunknown\trecessive\t\t0\tno\tyes\n\
             W\tF1\tT3\tDOM\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\tLoF\tdominant\t\t0\tno\tyes\n\
             Z\tF1\tT4\tHI\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\tLoF\tdominant\t\t0\tno\tyes\n", head)).unwrap();

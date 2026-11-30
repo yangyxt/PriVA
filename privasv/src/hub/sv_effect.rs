@@ -10,29 +10,44 @@
 //! put unknown. Which means we will adopt the gene's inheritance for whatever
 //! pathogenic mechanism it bundled with."
 //!
+//! The user's correction (30 November 2026): "GoF, is only a possible effect
+//! for these inframe indel SVs, LoF is also possible. Without explicit protein
+//! level effect match, you cant simply predict GOF. NOBODY can predict GOF
+//! without experiments." From 29 November to then, privasv 0.17.0 to 0.21.0
+//! (eb3c72a) called such a row a known gain of function (PriVA's
+//! exact_known_GOF), which shut out every loss-of-function condition: my
+//! misreading of "considered possbility for GoF".
+//!
 //! Read from the judgement columns of one SV x transcript row of the criteria
 //! table:
-//!   unknown  the consequence could not be judged: message_state not_assessed
-//!            (all breakends, a row nmd_projector could not project, a lost
-//!            start codon without a search) or not_recognised, or no row
-//!   GoF      a protein-level in-frame elongation: a changed message in frame
-//!            (tree_frame in_frame) whose protein is longer (tree_length
-//!            elongation) or whose stop codon is read through or lost (the
-//!            protein extended, its length not always known)
-//!   LoF      every other row (the default), a frameshift that runs past the
-//!            stop codon included
-//! Dominant negative is never given.
+//!   unknown               the consequence could not be judged: message_state
+//!                         not_assessed (all breakends, a row nmd_projector
+//!                         could not project, a lost start codon without a
+//!                         search) or not_recognised, or no row
+//!   in_frame_lengthening  a changed message in frame (tree_frame in_frame)
+//!                         whose protein is longer (tree_length elongation) or
+//!                         whose stop codon is read through or lost: loss and
+//!                         gain of function both possible, neither known
+//!   LoF                   every other row (the default), a frameshift that
+//!                         runs past the stop codon included
+//! No SV row is ever a known gain of function or a known dominant negative:
+//! PriVA gives those only on an explicit protein-level match (its curated
+//! allele lists), which SV rows do not have.
 //!
-//! In PriVA's terms (so that the hub's copied selection runs unchanged):
-//!   LoF      exact_known_LOF, scores LOF 2, GOF 0, DN 0, exclusive, exact LOF
-//!   GoF      exact_known_GOF, scores 0, 2, 0, exclusive, exact GOF
-//!   unknown  uncertain, scores 1, 1, 1 (every mechanism allowed)
+//! In PriVA's terms (so that the hub's copied selection runs unchanged). PriVA's
+//! infer_query_variant_effect calls a variant "uncertain" when there is no
+//! decay-predicted truncation, no curated allele match and no other
+//! loss-of-function evidence; the user chose that label for in-frame
+//! lengthening on 30 November 2026:
+//!   LoF                   exact_known_LOF, scores LOF 2, GOF 0, DN 0, exclusive
+//!   in_frame_lengthening  uncertain, scores 1, 1, 1 (every mechanism possible)
+//!   unknown               uncertain, scores 1, 1, 1 (every mechanism possible)
 use super::annotation::Effect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SvEffect {
     Lof,
-    Gof,
+    InFrameLengthening,
     Unknown,
 }
 
@@ -40,7 +55,7 @@ impl SvEffect {
     pub fn word(self) -> &'static str {
         match self {
             SvEffect::Lof => "LoF",
-            SvEffect::Gof => "GoF",
+            SvEffect::InFrameLengthening => "in_frame_lengthening",
             SvEffect::Unknown => "unknown",
         }
     }
@@ -50,7 +65,7 @@ impl SvEffect {
     pub fn from_word(word: &str) -> Option<SvEffect> {
         match word {
             "LoF" => Some(SvEffect::Lof),
-            "GoF" => Some(SvEffect::Gof),
+            "in_frame_lengthening" => Some(SvEffect::InFrameLengthening),
             "unknown" => Some(SvEffect::Unknown),
             _ => None,
         }
@@ -61,10 +76,8 @@ impl SvEffect {
         match self {
             SvEffect::Lof => Effect { variant_effect: "exact_known_LOF".into(), scores: [2, 0, 0], exclusive: true,
                 exact: "LOF".into() },
-            SvEffect::Gof => Effect { variant_effect: "exact_known_GOF".into(), scores: [0, 2, 0], exclusive: true,
-                exact: "GOF".into() },
-            SvEffect::Unknown => Effect { variant_effect: "uncertain".into(), scores: [1, 1, 1], exclusive: false,
-                exact: String::new() },
+            SvEffect::InFrameLengthening | SvEffect::Unknown => Effect { variant_effect: "uncertain".into(),
+                scores: [1, 1, 1], exclusive: false, exact: String::new() },
         }
     }
 }
@@ -76,7 +89,7 @@ pub fn sv_effect(message_state: &str, tree_frame: &str, tree_length: &str, stop_
         "not_assessed" | "not_recognised" | "" | "." => SvEffect::Unknown,
         "changed" if tree_frame == "in_frame"
             && (tree_length == "elongation" || matches!(stop_codon_state, "read_through" | "none_in_frame")) => {
-            SvEffect::Gof
+            SvEffect::InFrameLengthening
         }
         _ => SvEffect::Lof,
     }
@@ -92,10 +105,11 @@ mod tests {
         assert_eq!(sv_effect("not_assessed", "none", "none", ""), SvEffect::Unknown);
         assert_eq!(sv_effect("not_recognised", "", "", ""), SvEffect::Unknown);
         assert_eq!(sv_effect(".", ".", ".", "."), SvEffect::Unknown);
-        // a protein-level in-frame elongation, or the stop codon read through or lost in frame: GoF
-        assert_eq!(sv_effect("changed", "in_frame", "elongation", "kept"), SvEffect::Gof);
-        assert_eq!(sv_effect("changed", "in_frame", "none", "read_through"), SvEffect::Gof);
-        assert_eq!(sv_effect("changed", "in_frame", "none", "none_in_frame"), SvEffect::Gof);
+        // a protein-level in-frame lengthening, or the stop codon read through or lost in frame: loss and gain of
+        // function both possible (user, 30 November 2026), PriVA's "uncertain"
+        assert_eq!(sv_effect("changed", "in_frame", "elongation", "kept"), SvEffect::InFrameLengthening);
+        assert_eq!(sv_effect("changed", "in_frame", "none", "read_through"), SvEffect::InFrameLengthening);
+        assert_eq!(sv_effect("changed", "in_frame", "none", "none_in_frame"), SvEffect::InFrameLengthening);
         // every other row is LoF: shorter or same length in frame, frameshift (also one running past the stop
         // codon), no protein, the whole transcript deleted, no normal message, unchanged
         for (m, f, l, s) in [("changed", "in_frame", "truncation", "kept"), ("changed", "in_frame", "substitution", "kept"),
@@ -104,7 +118,11 @@ mod tests {
             ("unchanged", "none", "none", "kept")] {
             assert_eq!(sv_effect(m, f, l, s), SvEffect::Lof, "{} {} {} {}", m, f, l, s);
         }
-        assert_eq!(SvEffect::Gof.as_effect().variant_effect, "exact_known_GOF");
+        // no SV row is a known gain of function: in-frame lengthening is PriVA's "uncertain", as unknown is
+        let e = SvEffect::InFrameLengthening.as_effect();
+        assert_eq!((e.variant_effect.as_str(), e.scores, e.exclusive), ("uncertain", [1, 1, 1], false));
         assert_eq!(SvEffect::Unknown.as_effect().scores, [1, 1, 1]);
+        assert_eq!(SvEffect::from_word("in_frame_lengthening"), Some(SvEffect::InFrameLengthening));
+        assert_eq!(SvEffect::from_word("GoF"), None);
     }
 }

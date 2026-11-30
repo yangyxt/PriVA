@@ -270,8 +270,11 @@ pub struct Freq { pub status: String, pub af: Option<f64>, pub an: Option<f64>, 
 
 fn num(s: &str) -> Option<f64> { if s.is_empty() || s == "." { None } else { s.parse().ok() } }
 
-/// PriVA's is_exact_gof on the hub's effect of a row (sv_effect: LoF, GoF or
-/// unknown): PriVA's pvs1_criteria sets PVS1 to 0 on such a row.
+/// PriVA's is_exact_gof on the hub's effect of a row: PriVA's pvs1_criteria
+/// sets PVS1 to 0 on such a row. Since 30 November 2026 no SV effect is a
+/// known gain of function (sv_effect: LoF, in_frame_lengthening or unknown;
+/// a known gain needs an explicit protein-level match), so for SV rows this
+/// is always false; the rule is kept as PriVA's.
 pub fn is_exact_gof_effect(sv_effect: &str) -> bool {
     crate::hub::sv_effect::SvEffect::from_word(sv_effect).is_some_and(|e| {
         let e = e.as_effect();
@@ -686,9 +689,10 @@ mod ps1_tests {
 mod tests {
     #[test]
     fn pvs1_cleared_only_on_gain_of_function() {
-        // PriVA: PVS1 is set to 0 on an exact gain of function; LoF and unknown keep it
-        assert!(super::is_exact_gof_effect("GoF"));
-        assert!(!super::is_exact_gof_effect("LoF") && !super::is_exact_gof_effect("unknown") && !super::is_exact_gof_effect("."));
+        // PriVA sets PVS1 to 0 on an exact gain of function; no SV effect is one, so every SV row keeps its PVS1
+        for w in ["LoF", "in_frame_lengthening", "unknown", ".", "GoF"] {
+            assert!(!super::is_exact_gof_effect(w), "{}", w);
+        }
     }
 
     use super::*;

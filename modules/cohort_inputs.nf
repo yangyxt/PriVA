@@ -61,8 +61,9 @@ process MECHANISM_HUB {
     script:
     // PriVA's gene-condition hub copied into privasv (src/hub; user, 29
     // November 2026): for every SV x transcript row of the criteria tables
-    // the effect (LoF by default, GoF for a protein-level in-frame
-    // elongation, unknown where the consequence could not be judged), the
+    // the effect (LoF by default; in-frame lengthening, where loss and gain
+    // of function are both possible, read as PriVA's "uncertain"; unknown
+    // where the consequence could not be judged), the
     // gene's conditions that effect reaches, and the row's inheritance and
     // penetrance, which every inheritance-based criterion reads. PriVA's own
     // files: the condition cache, the HGNC table, the hg19 ClinGen dosage

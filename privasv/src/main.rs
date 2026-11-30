@@ -81,8 +81,9 @@ enum Cmd {
     PrivaClinvarTranscripts(priva_cache::TranscriptArgs),
     /// Gene gate of PVS1, one row per transcript
     GeneGate(gate::Args),
-    /// PriVA's gene-condition hub per SV and transcript: the effect (LoF, GoF,
-    /// unknown), the conditions it reaches, the inheritance and penetrance
+    /// PriVA's gene-condition hub per SV and transcript: the effect (LoF,
+    /// in-frame lengthening, unknown), the conditions it reaches, the
+    /// inheritance and penetrance
     MechanismHub(hub::Args),
     /// STRchive's loci as a table
     StrchiveTable(tables::Args),

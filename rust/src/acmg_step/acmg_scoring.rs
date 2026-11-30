@@ -685,8 +685,9 @@ fn sex_text(cell: Option<Cell<'_>>) -> String {
 /// Per-row copy flags of the affected relatives (pedigree phenotype 2) that have a
 /// genotype column; copies are the `1`s of the GT before the first `:`.
 struct PatientCopies {
-    /// No patient has two copies and at least one has one copy.
-    single_copy: Vec<bool>,
+    /// No patient has two copies (false when no patient genotype was read). The
+    /// pedigree filter upstream keeps only records that a patient carries.
+    no_two_copies: Vec<bool>,
     /// A male patient has one copy.
     male_one_copy: Vec<bool>,
     /// A female patient has one copy.
@@ -703,7 +704,7 @@ fn pedigree_context(
 ) -> Result<(Option<String>, PatientCopies)> {
     let rows = table.rows;
     let mut copies = PatientCopies {
-        single_copy: vec![false; rows],
+        no_two_copies: vec![false; rows],
         male_one_copy: vec![false; rows],
         female_one_copy: vec![false; rows],
     };
@@ -740,7 +741,7 @@ fn pedigree_context(
         )
     };
     let mut no_patient_two_copies = vec![true; rows];
-    let mut some_patient_one_copy = vec![false; rows];
+    let mut patients_read = 0usize;
     for row in patients {
         let patient = id_of(row)?;
         if !table.has_column(&patient) {
@@ -770,10 +771,10 @@ fn pedigree_context(
             }
             _ => return Err(not_text()),
         };
+        patients_read += 1;
         for (index, count) in counts.into_iter().enumerate() {
             let one = count == 1;
             no_patient_two_copies[index] &= count <= 1;
-            some_patient_one_copy[index] |= one;
             if male {
                 copies.male_one_copy[index] |= one;
             }
@@ -782,8 +783,8 @@ fn pedigree_context(
             }
         }
     }
-    for index in 0..rows {
-        copies.single_copy[index] = no_patient_two_copies[index] && some_patient_one_copy[index];
+    if patients_read > 0 {
+        copies.no_two_copies = no_patient_two_copies;
     }
     Ok((Some(proband), copies))
 }
@@ -1159,7 +1160,7 @@ pub(crate) fn sort_and_rank_variants(
             || (x_locus[row] && copies.female_one_copy[row] && (xd_lof[row] || xd_unresolved[row]));
         let incompatible = predicted_lof[row] && !exact_gof[row] && !compatible;
         high_acmg_lof[row] = quant_values[row] > 0.89;
-        penalty_rows[row] = high_acmg_lof[row] && copies.single_copy[row] && incompatible;
+        penalty_rows[row] = high_acmg_lof[row] && copies.no_two_copies[row] && incompatible;
     }
     let compatibility: Vec<f64> = penalty_rows
         .iter()
@@ -1667,13 +1668,22 @@ mod tests {
                 ("Phenotype", texts(&["2", "2"])),
                 ("Sex", texts(&["2", sibling_sex])),
             ]);
-            let ranked = sort_and_rank_variants(input, Some(&ped), Some("F1"), &options).unwrap();
+            let ranked =
+                sort_and_rank_variants(input.clone(), Some(&ped), Some("F1"), &options).unwrap();
             assert_eq!(
                 ranked
                     .column("zygosity_inheritance_mechanism_compatibility")
                     .unwrap(),
                 &Column::Float(vec![expected]),
                 "{chrom} {proband} {sibling}"
+            );
+            // Without a pedigree the penalty stays off.
+            let plain = sort_and_rank_variants(input, None, None, &options).unwrap();
+            assert_eq!(
+                plain
+                    .column("zygosity_inheritance_mechanism_compatibility")
+                    .unwrap(),
+                &Column::Float(vec![1.0])
             );
         }
     }

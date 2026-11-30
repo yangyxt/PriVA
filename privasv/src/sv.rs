@@ -338,15 +338,22 @@ pub fn de_novo(ct: &str, proband_sex: &str, proband_zyg: &str, father: &str, mot
     (0, 0)
 }
 
-pub fn bs4(inh: &Inh, ct: &str, proband_zyg: &str, affected_noncarriers: u64, unaffected_carriers: u64) -> u8 {
+/// BS4 from the family evidence (PriVA's BS4_criteria). Affected against
+/// affected (user decision, 29 November 2026): an affected member with a
+/// genotype and no copy, while another affected member carries the record,
+/// gives BS4 under any inheritance and on every chromosome; in a
+/// recessive-only gene, an affected member homozygous (or hemizygous) while
+/// another has one copy gives BS4 on autosomes. Affected against unaffected:
+/// an unaffected carrier in a gene with a dominant model and no recessive one
+/// gives BS4_Supporting on autosomes.
+pub fn bs4(inh: &Inh, ct: &str, affected_carriers: u64, affected_hom: u64, affected_noncarriers: u64,
+    unaffected_carriers: u64) -> u8 {
+    if affected_carriers > 0 && affected_noncarriers > 0 { return 3; }
     if !inh.g() || ct != "AUTOSOMAL" { return 0; }
-    let rec_like = inh.recessive || inh.xlr;
-    let dom_aa = inh.dominant_like() && !rec_like;
+    let hom_hemi_only = (inh.recessive || inh.xlr) && !(inh.dominant || inh.xld);
+    if hom_hemi_only && affected_hom > 0 && affected_carriers > affected_hom { return 3; }
     let dom_au = inh.dominant_like() && !inh.recessive;
-    let mut v = 0;
-    if affected_noncarriers > 0 && (proband_zyg == "hom_or_hemi" || dom_aa) { v = 3; }
-    if v == 0 && unaffected_carriers > 0 && dom_au { v = 1; }
-    v
+    if unaffected_carriers > 0 && dom_au { 1 } else { 0 }
 }
 
 /// PriVA's bp2_pm3_criteria_with: BP2 (1) and PM3 (2) from the number of
@@ -509,6 +516,10 @@ pub fn run(a: Args) -> Res<()> {
     let mut e = Tsv::open(&a.evidence)?;
     let ec: Vec<usize> = ["variant_id", "family", "chrom_type", "proband_sex", "proband_zygosity", "father_status",
         "mother_status", "affected_noncarriers", "unaffected_carriers", "source"].iter().map(|n| e.col(n)).collect::<Res<Vec<_>>>()?;
+    // Evidence files written before 29 November 2026 lack the homozygous count;
+    // there the recessive-only comparison of affected members stays off.
+    let (affected_carriers_col, affected_hom_col) =
+        (e.col("affected_carriers")?, e.col("affected_hom_or_hemi_carriers").ok());
     let mut out = create(&a.out)?;
     put_str(&mut out, &["variant_id", "family", "transcript_id", "gene_name", "inheritance", "source", "PVS1", "PM4",
         "BP3", "PM2", "BA1", "BS1", "BS2", "PS2", "PM6", "BS4", "criteria", "posterior", "class", "notes", "PS3", "BS3",
@@ -538,7 +549,9 @@ pub fn run(a: Args) -> Res<()> {
                 Some(f) => frequency_criteria(f, inh, ct, controls.get(&id).copied()),
                 None => (0, 0, 0, 0, "record not in the frequency table".to_string()),
             };
-            let b4 = bs4(inh, ct, field(&r, ec[4]), field(&r, ec[7]).parse().unwrap_or(0), field(&r, ec[8]).parse().unwrap_or(0));
+            let affected_hom = affected_hom_col.map_or(0, |c| field(&r, c).parse().unwrap_or(0));
+            let b4 = bs4(inh, ct, field(&r, affected_carriers_col).parse().unwrap_or(0), affected_hom,
+                field(&r, ec[7]).parse().unwrap_or(0), field(&r, ec[8]).parse().unwrap_or(0));
             let [ps3, bs3, pp5, bp6] = clinvar.get(&id).copied().unwrap_or([0; 4]);
             let b5 = other_cause.get(&id).map_or(0, |(het, hom)| bp5(inh, *het, *hom));
             let pp1 = segregation.get(&id).map_or(0, |c| crate::pp1::pp1_strength(c, inh, ct));
@@ -632,6 +645,25 @@ mod tests {
         assert_eq!(label("PM2", 1), "PM2_Supporting");
         assert_eq!(label("PM2", 2), "PM2");
         assert_eq!(label("BS4", 1), "BS4_Supporting");
+    }
+
+    #[test]
+    fn bs4_compares_affected_members_as_the_user_decided() {
+        let recessive = Inh { recessive: true, mendelian: true, ..Default::default() };
+        let both = Inh { recessive: true, dominant: true, mendelian: true, ..Default::default() };
+        let none = Inh::default();
+        // An affected member without a copy: any inheritance, any chromosome.
+        assert_eq!(bs4(&none, "X", 1, 0, 1, 0), 3);
+        assert_eq!(bs4(&recessive, "AUTOSOMAL", 1, 0, 1, 0), 3);
+        // Homozygous against one copy: recessive-only genes, autosomes.
+        assert_eq!(bs4(&recessive, "AUTOSOMAL", 2, 1, 0, 0), 3);
+        assert_eq!(bs4(&both, "AUTOSOMAL", 2, 1, 0, 0), 0);
+        assert_eq!(bs4(&recessive, "X", 2, 1, 0, 0), 0);
+        // One copy in both affected members gives nothing.
+        assert_eq!(bs4(&recessive, "AUTOSOMAL", 2, 0, 0, 0), 0);
+        // An unaffected carrier of a dominant-only gene: supporting.
+        let dominant = Inh { dominant: true, mendelian: true, ..Default::default() };
+        assert_eq!(bs4(&dominant, "AUTOSOMAL", 1, 0, 0, 1), 1);
     }
     #[test]
     fn binomial_tails() {

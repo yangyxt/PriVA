@@ -400,6 +400,7 @@ process SV_RANK {
     def ex = expression_tables ? '--expression expression/*' : ''
     """
     privasv sv-rank --class class/* ${ex} ${ph} ${dis} ${rel} ${con} \\
+        --control-an-too-small ${params.rank_control_an_too_small} \\
         --pext-tissues "${params.rank_pext_tissues}" \\
         --pext-low-expression-cutoff ${params.rank_pext_low_expression_cutoff} \\
         --pext-penalty-floor ${params.rank_pext_penalty_floor} \\

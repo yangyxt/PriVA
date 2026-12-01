@@ -19,7 +19,12 @@
 //!                              control_AF above 1%); the index is then 1
 //!                              minus the 1st percentile of Beta(AC + 1,
 //!                              AN - AC + 1), held between 0.01 and 0.5;
-//!                              else 1
+//!                              else 1. A record whose control_AN is at
+//!                              most --control-an-too-small (10) is never
+//!                              common: too few control alleles (user, 30
+//!                              November 2026: "if AN <= 10 then we do not
+//!                              need to tag common. Sample size too small.";
+//!                              not in PriVA)
 //!     x dispensable_gene_index 0.9 for a gene of --dispensable-genes
 //!     x gene bonus             the larger of 1.2 for a gene of
 //!                              --relevant-genes and the phenotype index
@@ -75,6 +80,10 @@ pub struct Args {
     /// Tables of cohort-controls: the cohort's own unaffected people per record
     #[arg(long, num_args = 1..)]
     pub controls: Vec<String>,
+    /// A record whose control_AN is at most this is never common in the
+    /// controls: too few control alleles (user, 30 November 2026)
+    #[arg(long, default_value_t = 10.0)]
+    pub control_an_too_small: f64,
     /// Tables of expression-lookup: variant_id, transcript_id, pext_mean_max
     /// and pext_<tissue>_max
     #[arg(long, num_args = 1..)]
@@ -144,15 +153,16 @@ pub fn frequency_lower_bound(ac: u64, an: u64) -> f64 {
 }
 
 /// PriVA's compute_control_common for one row (acmg_scoring.rs): common in
-/// the controls, and the index. Without a positive control_AN nothing is
-/// common; a homozygous or hemizygous proband is tested on control_nhomalt
+/// the controls, and the index. Without a control_AN above `too_small`
+/// nothing is common (PriVA: above 0; the user's rule for SV records: above
+/// 10); a homozygous or hemizygous proband is tested on control_nhomalt
 /// among half of control_AN, else control_AC among control_AN, and where
 /// control_AC is missing control_AF above 1% decides.
-pub fn control_common(ac: Option<f64>, an: Option<f64>, af: Option<f64>, nhomalt: Option<f64>, proband_hom: bool)
-    -> (bool, f64) {
+pub fn control_common(ac: Option<f64>, an: Option<f64>, af: Option<f64>, nhomalt: Option<f64>, proband_hom: bool,
+    too_small: f64) -> (bool, f64) {
     const CUTOFF: f64 = 0.01;
     const CONF_LEVEL: f64 = 0.999;
-    let Some(an) = an.filter(|n| *n > 0.0) else { return (false, 1.0) };
+    let Some(an) = an.filter(|n| *n > too_small.max(0.0)) else { return (false, 1.0) };
     let common = match (proband_hom, nhomalt, ac, af) {
         (true, Some(h), _, _) => {
             let n = (an / 2.0).round_ties_even().max(1.0).trunc() as u64;
@@ -331,7 +341,10 @@ pub fn run(a: Args) -> Res<()> {
         let compatibility = if high && no_two_copies && loss && !one_copy_enough { 0.9 } else { 1.0 };
         // common in the cohort's own unaffected people, PriVA's R3
         let (ac, an, af, nhom) = cohort_controls.get(id).copied().unwrap_or((None, None, None, None));
-        let (common, common_index) = control_common(ac, an, af, nhom, proband_hom);
+        let (common, common_index) = control_common(ac, an, af, nhom, proband_hom, a.control_an_too_small);
+        // rows PriVA's rule alone would call common, left out because control_AN is too small
+        let common_by_priva_alone = control_common(ac, an, af, nhom, proband_hom, 0.0).0;
+        counts.add("rows_not_common_because_control_AN_is_too_small", (common_by_priva_alone && !common) as u64);
         let dispensable_index: f64 = if dispensable.contains(gene) { 0.9 } else { 1.0 };
         let relevant_index: f64 = if relevant.contains(gene) { 1.2 } else { 1.0 };
         let (ph_index, ph_place) = match phenotype.get(family) {
@@ -397,6 +410,7 @@ pub fn run(a: Args) -> Res<()> {
     }
     out.flush().map_err(|e| e.to_string())?;
     let mut items = vec![("records_with_cohort_control_counts".to_string(), cohort_controls.len().to_string()),
+        ("control_AN_too_small".to_string(), format!("{}", a.control_an_too_small)),
         ("pext_column".to_string(), pext_column.clone().unwrap_or_else(|| ".".to_string())),
         ("transcript_rows_with_an_expression_value".to_string(), pext.len().to_string())];
     items.extend(counts.rows());
@@ -410,22 +424,29 @@ mod tests {
     #[test]
     fn controls_pext_and_phenotype_index() {
         // 3,000 of 100,000 alleles: common at 1%, bound near 2.9%, index capped at 0.5
-        let (common, index) = control_common(Some(3000.0), Some(100000.0), Some(0.03), Some(40.0), false);
+        let (common, index) = control_common(Some(3000.0), Some(100000.0), Some(0.03), Some(40.0), false, 0.0);
         assert!(common && index == 0.5, "{}", index);
         let bound = frequency_lower_bound(3000, 100000);
         assert!(bound > 0.0285 && bound < 0.03, "{}", bound);
         // 60% of alleles: the index is 1 minus the lower bound
-        let (common, index) = control_common(Some(6000.0), Some(10000.0), Some(0.6), None, false);
+        let (common, index) = control_common(Some(6000.0), Some(10000.0), Some(0.6), None, false, 0.0);
         assert!(common && index > 0.39 && index < 0.42, "{}", index);
         // rare, or no allele number: no penalty, whatever the frequency
-        assert_eq!(control_common(Some(100.0), Some(100000.0), Some(0.001), Some(0.0), false), (false, 1.0));
-        assert_eq!(control_common(None, None, Some(0.5), None, false), (false, 1.0));
+        assert_eq!(control_common(Some(100.0), Some(100000.0), Some(0.001), Some(0.0), false, 0.0), (false, 1.0));
+        assert_eq!(control_common(None, None, Some(0.5), None, false, 0.0), (false, 1.0));
         // without control_AC, control_AF above 1% decides (PriVA's last test)
-        assert_eq!(control_common(None, Some(150.0), Some(0.02), None, false), (true, 0.5));
-        assert!(!control_common(None, Some(150.0), Some(0.005), None, false).0);
+        assert_eq!(control_common(None, Some(150.0), Some(0.02), None, false, 0.0), (true, 0.5));
+        assert!(!control_common(None, Some(150.0), Some(0.005), None, false, 0.0).0);
         // a homozygous proband: homozygotes among half the alleles
-        assert!(control_common(Some(20000.0), Some(100000.0), Some(0.2), Some(4000.0), true).0);
-        assert!(!control_common(Some(20000.0), Some(100000.0), Some(0.2), Some(10.0), true).0);
+        assert!(control_common(Some(20000.0), Some(100000.0), Some(0.2), Some(4000.0), true, 0.0).0);
+        assert!(!control_common(Some(20000.0), Some(100000.0), Some(0.2), Some(10.0), true, 0.0).0);
+        // the user's rule: at most 10 control alleles are too few to call a record common
+        assert!(control_common(Some(1.0), Some(2.0), Some(0.5), Some(0.0), false, 0.0).0);
+        assert_eq!(control_common(Some(1.0), Some(2.0), Some(0.5), Some(0.0), false, 10.0), (false, 1.0));
+        assert_eq!(control_common(Some(5.0), Some(10.0), Some(0.5), Some(1.0), false, 10.0), (false, 1.0));
+        assert_eq!(control_common(None, Some(8.0), Some(0.5), None, false, 10.0), (false, 1.0));
+        assert_eq!(control_common(Some(1.0), Some(4.0), Some(0.25), Some(1.0), true, 10.0), (false, 1.0));
+        assert!(control_common(Some(6.0), Some(12.0), Some(0.5), Some(1.0), false, 10.0).0);
         // the top gene gets 1.2, a gene at a hundredth of the top score 1.0
         assert!((phenotype_index(5.0, 5.0) - 1.2).abs() < 1e-12);
         assert!((phenotype_index(0.5, 5.0) - 1.1).abs() < 1e-12);
@@ -461,7 +482,7 @@ mod tests {
             V\tF1\tT1\tREC\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\tunknown\trecessive\t\t0\tno\tyes\n\
             W\tF1\tT3\tDOM\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\tLoF\tdominant\t\t0\tno\tyes\n\
             Z\tF1\tT4\tHI\t0.9500\tLikely pathogenic\thet\t2\tAUTOSOMAL\tLoF\tdominant\t\t0\tno\tyes\n", head)).unwrap();
-        run(Args { class: vec![f("class.tsv")], controls: vec![], expression: vec![], pext_tissues: String::new(),
+        run(Args { class: vec![f("class.tsv")], controls: vec![], control_an_too_small: 10.0, expression: vec![], pext_tissues: String::new(),
             pext_low_expression_cutoff: 0.1, pext_penalty_floor: 0.8, pext_penalty_shape: 0.5,
             phenotype_genes_dir: None, dispensable_genes: None, relevant_genes: None,
             out: f("ranked.tsv"), per_family_dir: None, counts: f("counts.tsv") }).unwrap();
@@ -498,7 +519,7 @@ mod tests {
         std::fs::write(f("expression.tsv"), "record\tvariant_id\ttranscript_id\tpext_mean_max\tpext_Spleen_max\n\
             1\tA\tTA\t0.9\t0.025\n2\tG\tTG\t0.9\t.\n").unwrap();
         let args = |controls: Vec<String>, out: &str, per_family: Option<String>, counts: &str| Args {
-            class: vec![f("class.tsv")], controls, expression: vec![f("expression.tsv")],
+            class: vec![f("class.tsv")], controls, control_an_too_small: 10.0, expression: vec![f("expression.tsv")],
             pext_tissues: "Spleen,WholeBlood".to_string(), pext_low_expression_cutoff: 0.1, pext_penalty_floor: 0.8,
             pext_penalty_shape: 0.5, phenotype_genes_dir: Some(f("ph")), dispensable_genes: None, relevant_genes: None,
             out: f(out), per_family_dir: per_family, counts: f(counts) };
@@ -532,16 +553,20 @@ mod tests {
             "rows_with_the_pext_penalty\t1", "rows_with_the_compatibility_penalty\t1", "per_family_tables\t2"] {
             assert!(c.lines().any(|l| l == line), "{} not in\n{}", line, c);
         }
-        // the cohort's own unaffected people: A is carried on 30 of 150 control alleles, far above 1%
+        // the cohort's own unaffected people: A is carried on 30 of 150 control alleles, far above 1%;
+        // C (a homozygous proband) on 2 of 4 control alleles, one homozygote: common by PriVA's rule
+        // alone, but 4 alleles are too few (the user's rule: control_AN at most 10)
         std::fs::write(f("controls.tsv"), "variant_id\tcontrol_AC\tcontrol_AN\tcontrol_AF\tcontrol_nhomalt\n\
-            A\t30\t150\t0.200000\t4\nB\t1\t150\t0.006667\t0\n").unwrap();
+            A\t30\t150\t0.200000\t4\nB\t1\t150\t0.006667\t0\nC\t2\t4\t0.500000\t1\n").unwrap();
         run(args(vec![f("controls.tsv")], "ranked2.tsv", None, "counts2.tsv")).unwrap();
         let text = std::fs::read_to_string(f("ranked2.tsv")).unwrap();
         let row = |id: &str| text.lines().find(|l| l.split('\t').nth(1) == Some(id)).unwrap().to_string();
         assert!(row("A").contains("\tyes\t0.5000\t1.0\t"), "{}", row("A"));
         assert!(row("B").contains("\tno\t1.0000\t0.9\t"), "{}", row("B"));
+        assert!(row("C").contains("\tno\t1.0000\t1.0\t"), "{}", row("C"));
         let c = std::fs::read_to_string(f("counts2.tsv")).unwrap();
-        for line in ["rows_common_in_cohort_controls\t1", "records_with_cohort_control_counts\t2"] {
+        for line in ["rows_common_in_cohort_controls\t1", "records_with_cohort_control_counts\t3",
+            "rows_not_common_because_control_AN_is_too_small\t1", "control_AN_too_small\t10"] {
             assert!(c.lines().any(|l| l == line), "{} not in\n{}", line, c);
         }
         std::fs::remove_dir_all(&dir).ok();

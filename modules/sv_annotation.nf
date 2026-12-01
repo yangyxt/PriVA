@@ -338,7 +338,10 @@ process PP1_SEGREGATION {
 // Cis or trans with a pathogenic variant of the same gene, for BP2 and PM3:
 // the classed SV records of all cohort files against each other and, with
 // --small_variant_tables, against the pathogenic small variants of the
-// same people (PriVA's family tables).
+// same people (PriVA's family tables), or, with --priva_partner_tables,
+// against PriVA's partner tables (paired by shared transcript). The task
+// also writes the pathogenic SV rows as a partner table for PriVA's BP2 and
+// PM3 (user, 1 December 2026), before sv-class gives BP2 and PM3.
 process SV_PHASE {
     publishDir params.outdir, mode: 'copy'
     memory params.judge_memory
@@ -349,18 +352,23 @@ process SV_PHASE {
     path vcfs, stageAs: 'vcf/*'
     path ped
     path small_variants, stageAs: 'small/*'
+    path partner_tables, stageAs: 'partners/*'
     val name
 
     output:
     path "${name}_SV_Phase.tsv", emit: table
     path "${name}_SV_Phase_Counts.tsv", emit: counts
+    path "${name}_SV_Partners.tsv", emit: partners
 
     script:
-    def small = small_variants
-        ? "--small-variants small/* --small-variant-gene-column \"${params.small_variant_gene_column}\"" : ''
+    def small = partner_tables
+        ? "--partner-tables partners/*"
+        : (small_variants
+            ? "--small-variants small/* --small-variant-gene-column \"${params.small_variant_gene_column}\"" : '')
     """
     privasv sv-phase --class class/* --vcf vcf/* --ped "${ped}" ${small} \\
         --partner-min-strength ${params.phase_partner_min_strength} \\
+        --partner-table-out "${name}_SV_Partners.tsv" \\
         --out "${name}_SV_Phase.tsv" \\
         --counts "${name}_SV_Phase_Counts.tsv"
     """

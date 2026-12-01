@@ -42,6 +42,26 @@
 //!   - a carrier call that failed its filter is read as missing, as in the
 //!     family step; a genotype PriVA would stop on (one allele on an
 //!     autosome) is read as missing.
+//!
+//! Partner tables (user, 1 December 2026: "I approve this architecture";
+//! PriVA's rust/src/acmg_step/partner_table.rs has the same format and rules):
+//!   - --partner-table-out writes the pathogenic SV rows (the partner rule
+//!     above), one row per record, family and transcript, with every
+//!     person's genotype, for PriVA's BP2 and PM3; written here, before
+//!     sv-class gives BP2 and PM3, so that neither pipeline waits for the
+//!     other's score;
+//!   - --partner-tables reads PriVA's partner tables (its pathogenic small
+//!     variants, PVS1, PS1 or PS3 strong or above, or a ClinGen row of a
+//!     pathogenic or likely pathogenic verdict) in place of
+//!     --small-variants. A small variant pairs with an SV record that is
+//!     not pathogenic when the two share a transcript (Ensembl ID without
+//!     version), on the record's rows of that transcript's gene. Phase, in
+//!     this order: a variant inside a deletion the patient carries on one
+//!     copy (0/1) lies on the other copy (trans); both on a single-copy
+//!     chromosome: cis; two phased genotypes only within one phase set
+//!     (SV genotypes carry none, so never across the two callsets);
+//!     otherwise the parents. These pairs join the record's own: in cis
+//!     with one partner and in trans with another is "both".
 use crate::controls::calls;
 use crate::io::{create, field, put_str, write_counts, Res, Tsv};
 use crate::ped::{Ped, Person};
@@ -67,6 +87,13 @@ pub struct Args {
     /// Their column with the gene name the class tables use
     #[arg(long, default_value = "SYMBOL")]
     pub small_variant_gene_column: String,
+    /// PriVA's partner tables (its pathogenic small variants, one row per
+    /// variant and transcript), in place of --small-variants
+    #[arg(long, num_args = 1..)]
+    pub partner_tables: Vec<String>,
+    /// Write the pathogenic SV rows as a partner table for PriVA's BP2 and PM3
+    #[arg(long)]
+    pub partner_table_out: Option<String>,
     /// Read carrier calls that failed their filter as called
     #[arg(long)]
     pub keep_failed_calls: bool,
@@ -199,11 +226,132 @@ impl Variant {
     }
 }
 
-/// A record of a VCF: its chromosome and every sample's genotype text.
+/// A record of a VCF: its chromosome, span and every sample's genotype text.
 struct Record {
     chrom: String,
     file: usize,
     gts: Vec<String>,
+    span: Span,
+}
+
+/// The reference bases a variant changes and its kind, as PriVA's partner
+/// tables write them: a deletion's deleted bases (without the base before
+/// them), an insertion's base it follows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+    pub kind: String,
+}
+
+/// The span of an SV record from its type, POS and END (POS is the base
+/// before the event for symbolic and sequence-resolved deletions alike).
+pub fn record_span(sv_type: &str, pos: u64, end: u64) -> Span {
+    let (start, end, kind) = match sv_type {
+        "DEL" => (pos + 1, end.max(pos + 1), "deletion"),
+        "INS" => (pos, pos, "insertion"),
+        "DUP" => (pos + 1, end.max(pos + 1), "duplication"),
+        "INV" => (pos + 1, end.max(pos + 1), "inversion"),
+        "BND" => (pos, pos, "breakend"),
+        _ => (pos, end.max(pos), "other"),
+    };
+    Span { start, end, kind: kind.to_string() }
+}
+
+/// One variant of one of PriVA's partner tables.
+struct SmallPartner {
+    id: String,
+    chrom: String,
+    span: Span,
+    transcripts: HashSet<String>,
+    gts: HashMap<String, String>,
+}
+
+/// The columns every partner table starts with (PriVA's PARTNER_COLUMNS).
+pub const PARTNER_COLUMNS: [&str; 11] = ["callset", "family", "variant_id", "chrom", "start", "end", "variant_type",
+    "gene_id", "gene_symbol", "transcript_id", "pathogenic_basis"];
+
+/// An Ensembl ID without its version.
+fn bare(id: &str) -> &str {
+    id.split('.').next().unwrap_or(id)
+}
+
+/// One copy of a deletion: one '1' and one '0', not on a single-copy chromosome.
+fn one_copy(g: &Genotype) -> bool {
+    !g.hemizygous && matches!((g.allele1.as_deref(), g.allele2.as_deref()), (Some("0"), Some("1")) | (Some("1"), Some("0")))
+}
+
+/// The phase of an SV record and a small variant of the same patient (PriVA's
+/// partner_table::pair_phase): the inside-deletion rule, then a single-copy
+/// chromosome, then the parents (phased genotypes of the two callers carry no
+/// common phase set).
+pub fn cross_phase(own: &Variant, own_span: &Span, other: &Variant, other_span: &Span) -> &'static str {
+    if own.chromosome != other.chromosome || !own.patient.has_alt() || !other.patient.has_alt() {
+        return "unknown";
+    }
+    for (deletion, deletion_gt, inner) in [(other_span, &other.patient, own_span), (own_span, &own.patient, other_span)] {
+        if deletion.kind == "deletion" && deletion.start <= inner.start && inner.end <= deletion.end {
+            return if one_copy(deletion_gt) { "trans" } else { "unknown" };
+        }
+    }
+    if own.patient.hemizygous && other.patient.hemizygous {
+        return "cis";
+    }
+    own.with_parents(other)
+}
+
+/// Two phase calls of one variant joined: cis with one partner and trans with
+/// another is "both".
+pub fn join_phases(first: Option<&'static str>, second: &'static str) -> &'static str {
+    let flags = |p: &str| (matches!(p, "cis" | "both"), matches!(p, "trans" | "both"));
+    let (a_cis, a_trans) = first.map(flags).unwrap_or((false, false));
+    let (b_cis, b_trans) = flags(second);
+    match (a_cis || b_cis, a_trans || b_trans) {
+        (true, true) => "both",
+        (true, false) => "cis",
+        (false, true) => "trans",
+        (false, false) => first.unwrap_or(second),
+    }
+}
+
+/// PriVA's partner tables: family -> its pathogenic small variants.
+fn read_partner_tables(paths: &[String], counts: &mut Tally) -> Res<HashMap<String, Vec<SmallPartner>>> {
+    let mut out: HashMap<String, Vec<SmallPartner>> = HashMap::new();
+    let mut at: HashMap<(String, String), usize> = HashMap::new();
+    for path in paths {
+        let mut t = Tsv::open(path)?;
+        let c: Vec<usize> = PARTNER_COLUMNS.iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
+        let samples: Vec<(String, usize)> = t.header.iter().enumerate()
+            .filter_map(|(i, n)| n.strip_suffix("_GT").map(|s| (s.to_string(), i))).collect();
+        while let Some(r) = t.row()? {
+            let family = field(&r, c[1]).to_string();
+            let id = field(&r, c[2]).to_string();
+            let number = |i: usize| -> Res<u64> {
+                field(&r, c[i]).parse::<u64>().map_err(|_| format!("{}: {} is not a position", path, PARTNER_COLUMNS[i]).into())
+            };
+            let list = out.entry(family.clone()).or_default();
+            let index = match at.get(&(family.clone(), id.clone())) {
+                Some(i) => *i,
+                None => {
+                    list.push(SmallPartner {
+                        id: id.clone(),
+                        chrom: field(&r, c[3]).to_string(),
+                        span: Span { start: number(4)?, end: number(5)?, kind: field(&r, c[6]).to_string() },
+                        transcripts: HashSet::new(),
+                        gts: samples.iter().map(|(s, i)| (s.clone(), field(&r, *i).to_string())).collect(),
+                    });
+                    counts.add("small_variants_pathogenic", 1);
+                    at.insert((family, id), list.len() - 1);
+                    list.len() - 1
+                }
+            };
+            let tx = bare(field(&r, c[9]));
+            if !tx.is_empty() && tx != "." {
+                list[index].transcripts.insert(tx.to_string());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A pathogenic small variant of one family table (PVS1, PS1 or PS3 at
@@ -269,13 +417,33 @@ pub fn run(a: Args) -> Res<()> {
     let mut rows: Vec<(String, String, String, bool)> = Vec::new();
     let mut row_of: HashMap<(String, String, String), usize> = HashMap::new();
     let mut wanted: HashSet<String> = HashSet::new();
+    if !a.partner_tables.is_empty() && !a.small_variants.is_empty() {
+        return Err("give PriVA's partner tables (--partner-tables) or its family tables (--small-variants), not both".into());
+    }
+    // (record, family, gene) -> the record's transcripts of that gene; and the pathogenic class rows, for the
+    // partner table written for PriVA
+    let mut transcripts_of: HashMap<(String, String, String), HashSet<String>> = HashMap::new();
+    let mut partner_rows: Vec<[String; 5]> = Vec::new();
     for path in &a.class {
         let mut t = Tsv::open(path)?;
         let c: Vec<usize> = ["variant_id", "family", "gene_name", "PVS1", "PS1", "PS3"].iter().map(|n| t.col(n))
             .collect::<Res<Vec<_>>>()?;
+        let (ct, cgid) = (t.col("transcript_id").ok(), t.col("gene_id").ok());
         while let Some(r) = t.row()? {
             let number = |i: usize| field(&r, c[i]).parse::<u8>().unwrap_or(0);
             let pathogenic = [3, 4, 5].iter().any(|i| number(*i) >= min);
+            let transcript = ct.map(|i| bare(field(&r, i)).to_string()).unwrap_or_default();
+            if !transcript.is_empty() && transcript != "." {
+                transcripts_of.entry((field(&r, c[0]).to_string(), field(&r, c[1]).to_string(), field(&r, c[2]).to_string()))
+                    .or_default().insert(transcript.clone());
+            }
+            if pathogenic {
+                let basis: Vec<String> = [("PVS1", 3), ("PS1", 4), ("PS3", 5)].iter().filter(|(_, i)| number(*i) >= min)
+                    .map(|(n, i)| format!("{}={}", n, number(*i))).collect();
+                partner_rows.push([field(&r, c[0]).to_string(), field(&r, c[1]).to_string(),
+                    cgid.map(|i| bare(field(&r, i)).to_string()).unwrap_or_else(|| ".".to_string()),
+                    field(&r, c[2]).to_string(), format!("{}\t{}", transcript, basis.join(";"))]);
+            }
             counts.add("class_rows_below_partner_strength",
                 ([3, 4, 5].iter().any(|i| number(*i) != 0) && !pathogenic) as u64);
             let (id, family, gene) = (field(&r, c[0]).to_string(), field(&r, c[1]).to_string(), field(&r, c[2]));
@@ -312,11 +480,41 @@ pub fn run(a: Args) -> Res<()> {
                 continue;
             }
             let gts = calls(&r, vcf.samples.len(), a.keep_failed_calls).into_iter().map(String::from).collect();
-            records.insert(id, Record { chrom: r.chrom().to_string(), file, gts });
+            let span = record_span(&r.sv_type(), r.pos(), r.end());
+            records.insert(id, Record { chrom: r.chrom().to_string(), file, gts, span });
         }
     }
     counts.add("classed_records_found_in_a_vcf", records.len() as u64);
     counts.add("classed_records_not_in_a_vcf", wanted.iter().filter(|id| !records.contains_key(*id)).count() as u64);
+    // the partner table for PriVA: the pathogenic SV rows with every person's genotype (one file for the cohort)
+    if let Some(path) = &a.partner_table_out {
+        let people: Vec<&Person> = ped.persons.iter().filter(|p| columns.iter().any(|c| c.contains_key(&p.id))).collect();
+        let mut out = create(path)?;
+        let mut header: Vec<String> = PARTNER_COLUMNS.iter().map(|n| n.to_string()).collect();
+        for p in &people {
+            header.push(format!("{}_GT", p.id));
+            header.push(format!("{}_PS", p.id));
+        }
+        writeln!(out, "{}", header.join("\t")).map_err(|e| e.to_string())?;
+        let mut written = 0u64;
+        for [id, family, gene_id, gene, rest] in &partner_rows {
+            let Some(rec) = records.get(id) else { continue };
+            let (transcript, basis) = rest.split_once('\t').unwrap_or(("", ""));
+            let mut f = vec!["structural_variant".to_string(), family.clone(), id.clone(), rec.chrom.clone(),
+                rec.span.start.to_string(), rec.span.end.to_string(), rec.span.kind.clone(), gene_id.clone(), gene.clone(),
+                if transcript.is_empty() { ".".to_string() } else { transcript.to_string() }, basis.to_string()];
+            for p in &people {
+                f.push(columns[rec.file].get(&p.id).map(|i| rec.gts[*i].clone()).unwrap_or_else(|| ".".to_string()));
+                f.push(".".to_string());
+            }
+            writeln!(out, "{}", f.join("\t")).map_err(|e| e.to_string())?;
+            written += 1;
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        counts.add("partner_table_rows_written", written);
+    }
+    let partners = read_partner_tables(&a.partner_tables, &mut counts)?;
+    counts.add("partner_tables", a.partner_tables.len() as u64);
     // small variants: family -> gene -> the pathogenic ones (PVS1, PS1 or PS3 at the partner strength, from
     // ACMG_criteria), BP2's and PM3's partners. PriVA's is_pathogenic is only counted against it, when present
     let mut small: HashMap<String, HashMap<String, Vec<Small>>> = HashMap::new();
@@ -369,9 +567,12 @@ pub fn run(a: Args) -> Res<()> {
         let with_parent = patients.iter().any(|p| named(&p.father).is_some() || named(&p.mother).is_some());
         let written_phased = || genes.values().flatten().take(50).filter_map(|(id, _)| records.get(id))
             .any(|rec| patients.iter().any(|p| text(&p.id, rec).is_some_and(|g| g.contains('|'))));
+        let family_partners = partners.get(family);
         if !(with_parent || written_phased()) {
             counts.add("families_without_parents_or_phased_genotypes", 1);
-            continue;
+            if family_partners.is_none() {
+                continue;
+            }
         }
         counts.add("families_assessed", 1);
         for (gene, list) in genes {
@@ -409,23 +610,57 @@ pub fn run(a: Args) -> Res<()> {
                 variants.sort_by(|x, y| x.0.id.cmp(&y.0.id));
                 variants.dedup_by(|x, y| x.0.id == y.0.id);
                 let mut decided: HashMap<&str, (&'static str, &str, &'static str)> = HashMap::new();
-                for (partner, pathogenic, kind) in &variants {
-                    if !pathogenic {
+                if with_parent || written_phased() {
+                    for (partner, pathogenic, kind) in &variants {
+                        if !pathogenic {
+                            continue;
+                        }
+                        for (own, own_pathogenic, own_kind) in &variants {
+                            if *own_pathogenic || *own_kind != "sv" {
+                                continue;
+                            }
+                            decided.insert(&own.id, (own.phase_with(partner), &partner.id, kind));
+                        }
+                    }
+                }
+                // record -> (phase, what decided)
+                let mut joined: BTreeMap<String, (&'static str, Vec<String>)> = BTreeMap::new();
+                for (id, (phase, partner, kind)) in decided {
+                    joined.insert(id.to_string(), (phase, vec![format!("{}:{}:{}", phase, kind, partner)]));
+                    counts.add(format!("patient_pairs:{}:{}_partner", phase, kind), 1);
+                }
+                // PriVA's partners sharing a transcript of this gene with a record that is not pathogenic
+                for small in family_partners.into_iter().flatten() {
+                    let Some(g) = small.gts.get(&p.id) else { continue };
+                    let patient = Genotype::parse(g, male, &small.chrom);
+                    if !patient.has_alt() {
                         continue;
                     }
+                    let get = |who: &str| small.gts.get(who).cloned();
+                    let other = Variant { id: small.id.clone(), chromosome: small.chrom.clone(), patient,
+                        father: parent(&p.father, true, &small.chrom, &get), mother: parent(&p.mother, false, &small.chrom, &get) };
                     for (own, own_pathogenic, own_kind) in &variants {
                         if *own_pathogenic || *own_kind != "sv" {
                             continue;
                         }
-                        decided.insert(&own.id, (own.phase_with(partner), &partner.id, kind));
+                        let shares = transcripts_of.get(&(own.id.clone(), family.clone(), gene.clone()))
+                            .is_some_and(|t| !t.is_disjoint(&small.transcripts));
+                        let Some(rec) = records.get(&own.id) else { continue };
+                        if !shares || rec.chrom != small.chrom {
+                            continue;
+                        }
+                        let phase = cross_phase(own, &rec.span, &other, &small.span);
+                        let e = joined.entry(own.id.clone()).or_insert((phase, Vec::new()));
+                        e.0 = join_phases(if e.1.is_empty() { None } else { Some(e.0) }, phase);
+                        e.1.push(format!("{}:small:{}", phase, small.id));
+                        counts.add(format!("patient_pairs:{}:small_partner_table", phase), 1);
                     }
                 }
-                for (id, (phase, partner, kind)) in decided {
-                    let e = found.entry((id.to_string(), family.clone(), gene.clone())).or_default();
+                for (id, (phase, what)) in joined {
+                    let e = found.entry((id, family.clone(), gene.clone())).or_default();
                     e.0 += matches!(phase, "cis" | "both") as u64;
                     e.1 += matches!(phase, "trans" | "both") as u64;
-                    e.2.push(format!("{}:{}:{}", phase, kind, partner));
-                    counts.add(format!("patient_pairs:{}:{}_partner", phase, kind), 1);
+                    e.2.extend(what);
                 }
             }
         }
@@ -516,6 +751,7 @@ mod tests {
             chr2:970:G-A\tchr2\tG2\tPM2_Supporting\tFalse\t0/1:30\t0/1:40\t0/0:35\n").unwrap();
         let args = |min: u8, out: &str, counts: &str| Args { class: vec![f("class.tsv")], vcf: vec![f("in.vcf")], ped: f("ped"),
             small_variants: vec![f("small.tsv")], small_variant_gene_column: "SYMBOL".into(),
+            partner_tables: vec![], partner_table_out: None,
             keep_failed_calls: false, partner_min_strength: min, out: f(out), counts: f(counts) };
         assert!(run(args(0, "bad.tsv", "bad_counts.tsv")).is_err());
         run(args(3, "out.tsv", "counts.tsv")).unwrap();
@@ -553,6 +789,55 @@ mod tests {
         assert_eq!(criterion_strength("PS1", "PM2_Supporting").unwrap(), 0);
         assert_eq!(criterion_strength("PS1", "").unwrap(), 0);
         assert!(criterion_strength("PS3", "PS3_Odd").is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn partner_tables_pair_by_transcript_and_the_inside_deletion_rule() {
+        let dir = std::env::temp_dir().join(format!("privasv_partner_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        // F1 has parents; F2 has none, where only the inside-deletion rule can decide
+        fs::write(f("ped"), "F1 child father mother 2 2\nF1 father 0 0 1 1\nF1 mother 0 0 2 1\nF2 solo 0 0 1 2\n").unwrap();
+        fs::write(f("class.tsv"), "variant_id\tfamily\ttranscript_id\tgene_name\tgene_id\tPVS1\tPS1\tPS3\n\
+            DEL1\tF1\tENST1.3\tG1\tENSG1.2\t0\t0\t0\n\
+            DEL2\tF2\tENST1.3\tG1\tENSG1.2\t0\t0\t0\n\
+            LOF\tF1\tENST2.1\tG2\tENSG2.1\t4\t0\t3\n\
+            OTHER\tF1\tENST9.1\tG1\tENSG1.2\t0\t0\t0\n").unwrap();
+        fs::write(f("in.vcf"), "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tchild\tfather\tmother\tsolo\n\
+            chr1\t100\tDEL1\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=200\tGT\t0/1\t0/1\t0/0\t0/0\n\
+            chr1\t100\tDEL2\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=200\tGT\t0/0\t0/0\t0/0\t0/1\n\
+            chr2\t500\tLOF\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=600\tGT\t0/1\t0/1\t0/0\t0/0\n\
+            chr1\t5000\tOTHER\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=5100\tGT\t0/1\t0/1\t0/0\t0/0\n").unwrap();
+        // PriVA's partners: F1's from the mother outside DEL1 (trans by the parents), F2's inside DEL2 (trans by
+        // position); OTHER shares no transcript with them
+        let head = PARTNER_COLUMNS.join("\t");
+        fs::write(f("small_partners.tsv"), format!("{head}\tchild_GT\tchild_PS\tfather_GT\tfather_PS\tmother_GT\tmother_PS\tsolo_GT\tsolo_PS\n\
+            small_variant\tF1\tchr1:300:C-T\tchr1\t300\t300\tSNV\tENSG1\tG1\tENST1\tPVS1=4\t0/1\t.\t0/0\t.\t0/1\t.\t.\t.\n\
+            small_variant\tF2\tchr1:150:A-G\tchr1\t150\t150\tSNV\tENSG1\tG1\tENST1\tClinGen=Pathogenic\t.\t.\t.\t.\t.\t.\t1/1\t.\n")).unwrap();
+        let args = Args { class: vec![f("class.tsv")], vcf: vec![f("in.vcf")], ped: f("ped"), small_variants: vec![],
+            small_variant_gene_column: "SYMBOL".into(), partner_tables: vec![f("small_partners.tsv")],
+            partner_table_out: Some(f("sv_partners.tsv")), keep_failed_calls: false, partner_min_strength: 3,
+            out: f("out.tsv"), counts: f("counts.tsv") };
+        run(args).unwrap();
+        let out = fs::read_to_string(f("out.tsv")).unwrap();
+        let row = |id: &str, fam: &str| out.lines().find(|l| l.starts_with(&format!("{}\t{}\t", id, fam))).unwrap().to_string();
+        assert_eq!(row("DEL1", "F1"), "DEL1\tF1\tG1\tno\t0\t1\ttrans:small:chr1:300:C-T");
+        assert_eq!(row("DEL2", "F2"), "DEL2\tF2\tG1\tno\t0\t1\ttrans:small:chr1:150:A-G");
+        assert_eq!(row("OTHER", "F1"), "OTHER\tF1\tG1\tno\t0\t0\t.");
+        // the SV partner table: LOF only, its deleted bases, every person's genotype
+        let partners = fs::read_to_string(f("sv_partners.tsv")).unwrap();
+        let lines: Vec<&str> = partners.lines().collect();
+        assert_eq!(lines.len(), 2, "{}", partners);
+        assert_eq!(lines[1], "structural_variant\tF1\tLOF\tchr2\t501\t600\tdeletion\tENSG2\tG2\tENST2\tPVS1=4;PS3=3\t\
+            0/1\t.\t0/1\t.\t0/0\t.\t0/0\t.");
+        // the same two calls, with both arguments refused together
+        let both = Args { class: vec![f("class.tsv")], vcf: vec![f("in.vcf")], ped: f("ped"), small_variants: vec![f("x")],
+            small_variant_gene_column: "SYMBOL".into(), partner_tables: vec![f("small_partners.tsv")], partner_table_out: None,
+            keep_failed_calls: false, partner_min_strength: 3, out: f("o2.tsv"), counts: f("c2.tsv") };
+        assert!(run(both).is_err());
+        assert_eq!(record_span("DEL", 100, 200), Span { start: 101, end: 200, kind: "deletion".into() });
+        assert_eq!(join_phases(Some("cis"), "trans"), "both");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

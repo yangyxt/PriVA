@@ -478,6 +478,14 @@ workflow {
         small = params.small_variant_tables
             ? channel.fromPath(params.small_variant_tables,
                 checkIfExists: true).collect() : []
+        // PriVA's partner tables (its pathogenic small variants), in place
+        // of its family tables (user, 1 December 2026)
+        if( params.small_variant_tables && params.priva_partner_tables ) {
+            error "give --priva_partner_tables or --small_variant_tables, not both"
+        }
+        smallPartners = params.priva_partner_tables
+            ? channel.fromPath(params.priva_partner_tables,
+                checkIfExists: true).collect() : []
         classed = false
         // the expression tables of PRIVA_CACHE_ANNOTATION, for the ranking's pext
         expression = []
@@ -591,7 +599,7 @@ workflow {
                 [], 'Before_Phase')
             ph = SV_PHASE(draft.table.map { _s, f -> f }.collect(),
                 genotypes.map { _s, v, _i -> v }.collect(), ped, small,
-                params.workflow_name ?: 'SV')
+                smallPartners, params.workflow_name ?: 'SV')
             cls = SV_CLASSIFY(classInput, criteria, hubTable, bp5, ph.table, '')
             counts = counts.mix(ph.counts, cls.counts)
         }

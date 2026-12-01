@@ -595,6 +595,11 @@ const IN_SCOPE_CONSEQUENCES: [&str; 14] = [
     "initiator_codon_variant",
 ];
 
+/// Consequences that put a listed non-coding gene's row in scope: the variant is in an
+/// exon of the gene (a small RNA's only exon, a mature miRNA).
+const LISTED_NON_CODING_IN_SCOPE: [&str; 2] =
+    ["non_coding_transcript_exon_variant", "mature_miRNA_variant"];
+
 /// A boolean flag column read leniently (absent, missing or non-boolean: false).
 fn flag_values(table: &Table, name: &str) -> Vec<bool> {
     match table.column(name) {
@@ -1045,6 +1050,9 @@ fn kept_rows(table: &Table, options: &RankingOptions<'_>) -> Result<Vec<bool>> {
         .map(|row| biotype.cell(row) == Cell::Text("protein_coding"))
         .collect();
     let mut keep = coding.clone();
+    // Rows the listed-gene rule adds (rows of an HPO-ranked or relevant gene that is not
+    // protein-coding); the scope check accepts those that hit the gene itself.
+    let mut listed_added = vec![false; table.rows];
     if options.keep_listed_genes {
         let mut genes: HashSet<String> = HashSet::new();
         if let Some(path) = options.phenotype_gene_ranking {
@@ -1088,6 +1096,7 @@ fn kept_rows(table: &Table, options: &RankingOptions<'_>) -> Result<Vec<bool>> {
                 for row in overlapping {
                     if !has_coding[&variant_and_gene(row)] {
                         keep[row] = true;
+                        listed_added[row] = true;
                         added += 1;
                     }
                 }
@@ -1134,8 +1143,15 @@ fn kept_rows(table: &Table, options: &RankingOptions<'_>) -> Result<Vec<bool>> {
         let variants = VariantKeys::of(table)?;
         let mut in_scope: HashMap<Vec<String>, bool> = HashMap::new();
         for row in (0..table.rows).filter(|row| keep[*row]) {
+            // A row the listed-gene rule kept is in scope when the variant hits the
+            // gene itself: an exon of a non-coding gene (user decision, 1 December 2026:
+            // genes kept because of the family's HPO terms stay).
             let effect = match consequence.cell(row) {
-                Cell::Text(text) => IN_SCOPE_CONSEQUENCES.iter().any(|term| text.contains(term)),
+                Cell::Text(text) => {
+                    IN_SCOPE_CONSEQUENCES.iter().any(|term| text.contains(term))
+                        || (listed_added[row]
+                            && LISTED_NON_CODING_IN_SCOPE.iter().any(|term| text.contains(term)))
+                }
                 _ => false,
             } || splicing[row]
                 || utr5[row]
@@ -1837,6 +1853,66 @@ mod tests {
             ..options.clone()
         };
         assert_eq!(kept_rows(&input, &all).unwrap(), vec![true; 6]);
+    }
+
+    #[test]
+    fn listed_non_coding_genes_stay_in_scope_when_the_exon_is_hit() {
+        // Variant 1: in the only exon of a listed small RNA gene and upstream of a
+        // protein-coding gene; 2: intronic in a listed long non-coding RNA gene and
+        // upstream of a protein-coding gene; 3: as 1, but the small RNA gene is not listed.
+        let input = table(vec![
+            ("chrom", texts(&["chr12"; 6])),
+            ("pos", Column::Int(vec![10, 10, 20, 20, 30, 30])),
+            ("ref", texts(&["A"; 6])),
+            ("alt", texts(&["AT"; 6])),
+            (
+                "BIOTYPE",
+                texts(&[
+                    "snRNA",
+                    "protein_coding",
+                    "lncRNA",
+                    "protein_coding",
+                    "snRNA",
+                    "protein_coding",
+                ]),
+            ),
+            (
+                "SYMBOL",
+                texts(&["RNU4-2", "SIRT4", "LINC1", "SIRT4", "RNU4-1", "SIRT4"]),
+            ),
+            (
+                "Consequence",
+                texts(&[
+                    "non_coding_transcript_exon_variant",
+                    "upstream_gene_variant",
+                    "intron_variant&non_coding_transcript_variant",
+                    "upstream_gene_variant",
+                    "non_coding_transcript_exon_variant",
+                    "upstream_gene_variant",
+                ]),
+            ),
+        ]);
+        let folder = std::env::temp_dir().join(format!("priva_listed_scope_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let list = folder.join("relevant_genes.txt");
+        std::fs::write(&list, "RNU4-2\nLINC1\n").unwrap();
+        let list_text = list.display().to_string();
+        let options = RankingOptions {
+            pext_tissues: "",
+            pext_low_expression_cutoff: 0.1,
+            pext_penalty_floor: 0.8,
+            pext_penalty_shape: 0.5,
+            relevant_gene_list: Some(&list_text),
+            dispensable_gene_list: None,
+            phenotype_gene_ranking: None,
+            keep_listed_genes: true,
+            spliceai_keep_score: Some(SPLICEAI2_KEEP_SCORE),
+            ignore_patient_copies: false,
+            in_scope_only: true,
+        };
+        let keep = kept_rows(&input, &options).unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(keep, vec![true, true, false, false, false, false]);
     }
 
     #[test]

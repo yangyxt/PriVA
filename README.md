@@ -330,7 +330,9 @@ read (the proband's, and each parent's that is called) has FORMAT GQ of at least
 and DP of at least 6; the family table carries each person's `{sample}_GQ` and
 `{sample}_DP` for this. The ranking keeps only variants in PriVA's scope: a protein
 change, a splice or 5′ UTR effect, or a SpliceAI score of at least the step's keep
-cutoff (0.3 for SpliceAI2).
+cutoff (0.3 for SpliceAI2). A row kept because its gene is in the family's HPO
+gene ranking or the relevant gene list, though not protein-coding, stays in scope
+when the variant hits an exon of that non-coding gene.
 
 **Review workbook.** After the ACMG step, every family gets `*.filtered.review.xlsx`
 (task `PRIORITIZE_WORKBOOK`): one Excel sheet with all transcript rows of its top-ranked

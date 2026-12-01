@@ -708,7 +708,13 @@ def check_cnv(out):
     assert rows["CNV4"]["class"] == "Pathogenic", rows["CNV4"]
     b = counts(os.path.join(out, "TruPath_127_CNV_Cohort_Filter_B_Counts.tsv"))
     assert b["dropped_unaffected_hom_or_hemi"] == "1", b
-    print("cnv_workflow: expected section 5 points and classes")
+    # one prioritized table per family (privasv 0.26.0): every class row once, pathogenic rows first
+    fam_dir = os.path.join(out, "TruPath_127_CNV_Cohort_CNV_Prioritized_Per_Family")
+    fam_rows = [r for x in sorted(os.listdir(fam_dir)) for r in table(os.path.join(fam_dir, x))]
+    assert sorted(r["variant_id"] + r["family"] for r in fam_rows) == \
+        sorted(r["variant_id"] + r["family"] for r in table(os.path.join(out, "TruPath_127_CNV_Cohort_CNV_Class.tsv")))
+    assert all(r["family_rank"] for r in fam_rows), fam_rows
+    print("cnv_workflow: expected section 5 points, classes and per-family tables")
 
 
 def check_cnv_stix_sets(out):
@@ -729,7 +735,14 @@ def check_tr(out):
     assert rows[("HTT", "FAM3")]["class"] == "Uncertain significance", rows
     assert rows[("FMR1", "FAM2")]["proband_allele_status"] == "between_ranges", rows
     assert len(rows) == 3, rows.keys()
-    print("tr_workflow: expected STRchive classes")
+    # one prioritized table per family (privasv 0.26.0): family_rank first, the family's rows by class
+    fam_dir = os.path.join(out, "Made_Up_TR_Cohort_TR_Prioritized_Per_Family")
+    files = sorted(os.listdir(fam_dir))
+    assert files == ["FAM1_TR_Prioritized.tsv", "FAM2_TR_Prioritized.tsv", "FAM3_TR_Prioritized.tsv"], files
+    fam1 = table(os.path.join(fam_dir, "FAM1_TR_Prioritized.tsv"))
+    assert fam1[0]["family_rank"] == "1" and fam1[0]["class"] == "Pathogenic" and fam1[0]["gene"] == "HTT", fam1
+    assert sum(len(table(os.path.join(fam_dir, x))) for x in files) == len(rows)
+    print("tr_workflow: expected STRchive classes and per-family tables")
 
 
 def main():

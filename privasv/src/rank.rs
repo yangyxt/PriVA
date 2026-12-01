@@ -127,9 +127,48 @@ fn num(s: &str) -> Option<f64> {
 /// with any character other than a letter, a digit, '.', '_' or '-' in the
 /// family name written as '_'.
 pub fn per_family_path(dir: &str, family: &str) -> String {
+    family_file(dir, family, "SV")
+}
+
+/// <family>_<kind>_Prioritized.tsv in `dir` (kind SV, CNV or TR), with the
+/// family name made safe as in per_family_path.
+pub fn family_file(dir: &str, family: &str, kind: &str) -> String {
     let safe: String = family.chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
-    format!("{}/{}_SV_Prioritized.tsv", dir.trim_end_matches('/'), if safe.is_empty() { "_" } else { &safe })
+    format!("{}/{}_{}_Prioritized.tsv", dir.trim_end_matches('/'), if safe.is_empty() { "_" } else { &safe }, kind)
+}
+
+/// Order of the ACMG classes in a prioritized table: pathogenic first.
+pub fn class_order(class: &str) -> u8 {
+    match class {
+        "Pathogenic" => 0,
+        "Likely pathogenic" => 1,
+        "Uncertain significance" => 2,
+        "Likely benign" => 3,
+        "Benign" => 4,
+        _ => 5,
+    }
+}
+
+/// Writes one table per family into `dir`: the header with family_rank in
+/// front, then the family's rows in the order given, ranked from 1. Returns
+/// the number of tables written.
+pub fn write_family_tables(dir: &str, kind: &str, header: &[&str],
+    by_family: &std::collections::BTreeMap<String, Vec<Vec<String>>>) -> Res<u64> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir, e))?;
+    let mut names: Vec<&str> = vec!["family_rank"];
+    names.extend(header.iter().copied());
+    let mut n = 0;
+    for (family, rows) in by_family {
+        let mut w = create(&family_file(dir, family, kind))?;
+        put_str(&mut w, &names)?;
+        for (i, row) in rows.iter().enumerate() {
+            writeln!(w, "{}\t{}", i + 1, row.join("\t")).map_err(|e| e.to_string())?;
+        }
+        w.flush().map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 fn gene_list(path: &Option<String>) -> Res<HashSet<String>> {

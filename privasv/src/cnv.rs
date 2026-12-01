@@ -41,6 +41,12 @@ pub struct Args {
     pub gene_gate: Option<String>,
     #[arg(long)]
     pub out: String,
+    /// Folder for one prioritized table per family (user, 1 December 2026:
+    /// "Yes, build them"): <family>_CNV_Prioritized.tsv, the family's rows
+    /// sorted by class (pathogenic first), then total points (highest
+    /// first), then record; no new scoring
+    #[arg(long)]
+    pub per_family_dir: Option<String>,
     #[arg(long)]
     pub counts: String,
 }
@@ -197,9 +203,12 @@ pub fn run(a: Args) -> Res<()> {
     let (evi, efi) = (e.col("variant_id")?, e.col("family")?);
     let (sri, tai, oai, ani) = (e.col("source")?, e.col("transmitting_parent_affected")?, e.col("other_affected_carriers")?, e.col("affected_noncarriers")?);
     let mut out = create(&a.out)?;
-    put_str(&mut out, &["variant_id", "family", "sv_type", "annotsv_class", "annotsv_score", "annotsv_section5_taken_out",
+    let header = ["variant_id", "family", "sv_type", "annotsv_class", "annotsv_score", "annotsv_section5_taken_out",
         "annotsv_points_withdrawn", "withdrawn_categories", "sections_1_to_4_points", "section5_categories",
-        "section5_points", "total_points", "class", "section5_basis"])?;
+        "section5_points", "total_points", "class", "section5_basis"];
+    put_str(&mut out, &header)?;
+    // family -> (class order, total points, record, cells), for the per-family tables
+    let mut by_family: std::collections::BTreeMap<String, Vec<(u8, f64, String, Vec<String>)>> = Default::default();
     let mut tally: HashMap<String, u64> = HashMap::new();
     let mut no_annotsv = 0u64;
     while let Some(row) = e.row()? {
@@ -224,11 +233,25 @@ pub fn run(a: Args) -> Res<()> {
         let c = class(total);
         *tally.entry(format!("class:{}", c)).or_default() += 1;
         *tally.entry(format!("section5:{}", cats)).or_default() += 1;
-        put(&mut out, &[id, field(&row, efi).to_string(), stype.clone(), aclass.clone(), score.clone(),
+        let family = field(&row, efi).to_string();
+        let cells = vec![id.clone(), family.clone(), stype.clone(), aclass.clone(), score.clone(),
             format!("{:.2}", s5), format!("{:.2}", wd), if wcats.is_empty() { ".".into() } else { wcats.join(",") },
-            format!("{:.2}", base), cats, format!("{:.2}", p5), format!("{:.2}", total), c.to_string(), why])?;
+            format!("{:.2}", base), cats, format!("{:.2}", p5), format!("{:.2}", total), c.to_string(), why];
+        put(&mut out, &cells)?;
+        if a.per_family_dir.is_some() {
+            by_family.entry(family).or_default().push((crate::rank::class_order(c), total, id, cells));
+        }
     }
     out.flush().map_err(|e| e.to_string())?;
+    if let Some(dir) = &a.per_family_dir {
+        let sorted: std::collections::BTreeMap<String, Vec<Vec<String>>> = by_family.into_iter().map(|(f, mut rows)| {
+            rows.sort_by(|x, y| x.0.cmp(&y.0).then(y.1.partial_cmp(&x.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then(x.2.cmp(&y.2)));
+            (f, rows.into_iter().map(|r| r.3).collect())
+        }).collect();
+        let n = crate::rank::write_family_tables(dir, "CNV", &header, &sorted)?;
+        tally.insert("per_family_tables".to_string(), n);
+    }
     let mut v: Vec<_> = tally.into_iter().map(|(k, n)| (k, n.to_string())).collect();
     v.sort();
     v.insert(0, ("evidence_rows_without_annotsv".to_string(), no_annotsv.to_string()));
@@ -258,5 +281,35 @@ mod tests {
         assert_eq!(withdrawn(c, "clingen_curated;omim_disease_gene", true).0, 0.0);
         let (w, cats) = withdrawn(c, "omim_disease_gene", false);
         assert!((w - 1.90).abs() < 1e-9 && cats.len() == 2);
+    }
+
+    #[test]
+    fn per_family_tables_sorted_by_class_then_points() {
+        let dir = std::env::temp_dir().join(format!("privasv_cnv_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        // A: 2A ClinGen-curated, 1.00 -> likely pathogenic (+0.00 family) · B: 0.50 uncertain · C: 1.20 pathogenic ·
+        // D: -1.00 benign · E (family F2): 0.30 uncertain
+        std::fs::write(f("annotsv.tsv"), "variant_id\tannotsv_ranking_score\tannotsv_ranking_criteria\tannotsv_2a_basis\tannotsv_genes\n\
+            A\t0.90\t1A (+0.00);2A (HI3, +0.90);5F (+0.00)\tclingen_curated\tG1\n\
+            B\t0.50\t1A (+0.00);2H (+0.50);5F (+0.00)\t.\tG2\n\
+            C\t1.20\t1A (+0.00);2A (HI3, +1.20);5F (+0.00)\tclingen_curated\tG3\n\
+            D\t-1.00\t1A (+0.00);2F (-1.00);5F (+0.00)\t.\tG4\n\
+            E\t0.30\t1A (+0.00);2H (+0.30);5F (+0.00)\t.\tG5\n").unwrap();
+        std::fs::write(f("evidence.tsv"), "variant_id\tfamily\tsource\ttransmitting_parent_affected\tother_affected_carriers\taffected_noncarriers\n\
+            D\tF1\tUNKNOWN\t.\t0\t0\nB\tF1\tUNKNOWN\t.\t0\t0\nA\tF1\tUNKNOWN\t.\t0\t0\nC\tF1\tUNKNOWN\t.\t0\t0\n\
+            E\tF2\tUNKNOWN\t.\t0\t0\n").unwrap();
+        run(Args { annotsv: f("annotsv.tsv"), evidence: f("evidence.tsv"), keep_ids: None, gene_gate: None,
+            out: f("out.tsv"), per_family_dir: Some(f("fam")), counts: f("counts.tsv") }).unwrap();
+        let t = std::fs::read_to_string(crate::rank::family_file(&f("fam"), "F1", "CNV")).unwrap();
+        let order: Vec<(String, String)> = t.lines().skip(1).map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            (c[0].to_string(), c[1].to_string())
+        }).collect();
+        assert_eq!(order, [("1", "C"), ("2", "A"), ("3", "B"), ("4", "D")].map(|(a, b)| (a.to_string(), b.to_string())), "{}", t);
+        assert!(t.starts_with("family_rank\tvariant_id\tfamily\t"));
+        assert_eq!(std::fs::read_dir(f("fam")).unwrap().count(), 2);
+        assert!(std::fs::read_to_string(f("counts.tsv")).unwrap().lines().any(|l| l == "per_family_tables\t2"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

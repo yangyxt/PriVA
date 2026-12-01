@@ -48,6 +48,11 @@ pub struct Args {
     /// is called uncertain (likely a range or counting mismatch)
     #[arg(long, default_value_t = 2)]
     pub max_cohort_families: usize,
+    /// Folder for one prioritized table per family (user, 1 December 2026:
+    /// "Yes, build them"): <family>_TR_Prioritized.tsv, the family's rows
+    /// sorted by class (pathogenic first), then locus; no new scoring
+    #[arg(long)]
+    pub per_family_dir: Option<String>,
     #[arg(long)]
     pub counts: String,
 }
@@ -208,9 +213,12 @@ pub fn run(a: Args) -> Res<()> {
     let mut vcf = Vcf::open(&a.vcf)?;
     let col: HashMap<String, usize> = vcf.samples.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect();
     let mut out = create(&a.out)?;
-    put_str(&mut out, &["locus_id", "repid", "strchive_id", "gene", "inheritance", "family", "proband", "proband_sex",
+    let header = ["locus_id", "repid", "strchive_id", "gene", "inheritance", "family", "proband", "proband_sex",
         "proband_repeat_counts", "proband_allele_status", "proband_genotype_status", "affected_with_pathogenic_genotype",
-        "unaffected_with_pathogenic_genotype", "affected_members", "class", "basis"])?;
+        "unaffected_with_pathogenic_genotype", "affected_members", "class", "basis"];
+    put_str(&mut out, &header)?;
+    // family -> (class order, locus, cells), for the per-family tables
+    let mut by_family: std::collections::BTreeMap<String, Vec<(u8, String, Vec<String>)>> = Default::default();
     let mut lo = create(&a.out_loci)?;
     put_str(&mut lo, &["locus_id", "repid", "chrom", "pos", "end", "repeat_unit", "strchive_id", "gene", "inheritance",
         "benign_max", "intermediate_min", "intermediate_max", "pathogenic_min", "people_pathogenic_genotype",
@@ -307,14 +315,26 @@ pub fn run(a: Args) -> Res<()> {
                 _ => ("Uncertain significance", "repeat size not classified by STRchive ranges"),
             };
             *tally.entry(format!("class:{}", cls)).or_default() += 1;
-            put(&mut out, &[lid.clone(), repid.clone(), l.id.clone(), l.gene.clone(), l.inheritance.clone(), fam.clone(),
+            let cells = vec![lid.clone(), repid.clone(), l.id.clone(), l.gene.clone(), l.inheritance.clone(), fam.clone(),
                 pb.id.clone(), pb.sex.clone(), pc.iter().map(|n| n.to_string()).collect::<Vec<_>>().join("/"),
                 ps.join("/"), pg.into(), aff_path.to_string(), unaff_path.to_string(), affected.len().to_string(),
-                cls.into(), why.into()])?;
+                cls.into(), why.into()];
+            put(&mut out, &cells)?;
+            if a.per_family_dir.is_some() {
+                by_family.entry(fam.clone()).or_default().push((crate::rank::class_order(cls), lid.clone(), cells));
+            }
         }
     }
     out.flush().map_err(|e| e.to_string())?;
     lo.flush().map_err(|e| e.to_string())?;
+    if let Some(dir) = &a.per_family_dir {
+        let sorted: std::collections::BTreeMap<String, Vec<Vec<String>>> = by_family.into_iter().map(|(f, mut rows)| {
+            rows.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)));
+            (f, rows.into_iter().map(|r| r.2).collect())
+        }).collect();
+        let n = crate::rank::write_family_tables(dir, "TR", &header, &sorted)?;
+        tally.insert("per_family_tables".to_string(), n);
+    }
     let mut v: Vec<_> = tally.into_iter().map(|(k, n)| (k, n.to_string())).collect();
     v.sort();
     v.insert(0, ("loci_read".into(), read.to_string()));

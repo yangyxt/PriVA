@@ -302,6 +302,9 @@ process CNV_CLASSIFY {
 
     output:
     tuple val(stem), path("${stem}_CNV_Class.tsv"), emit: table
+    // one prioritized table per family (privasv 0.26.0; user, 1 December
+    // 2026: "Yes, build them"): class, then total points, then record
+    path "${stem}_CNV_Prioritized_Per_Family", emit: per_family
     path "${stem}_CNV_Class_Counts.tsv", emit: counts
 
     script:
@@ -309,7 +312,8 @@ process CNV_CLASSIFY {
     """
     privasv cnv-class --annotsv "${annotsv}" --evidence "${evidence}" \\
         --keep-ids "${ids}" ${gate} \\
-        --out "${stem}_CNV_Class.tsv" --counts "${stem}_CNV_Class_Counts.tsv"
+        --out "${stem}_CNV_Class.tsv" --per-family-dir "${stem}_CNV_Prioritized_Per_Family" \\
+        --counts "${stem}_CNV_Class_Counts.tsv"
     """
 }
 
@@ -325,6 +329,9 @@ process TR_CLASSIFY {
     output:
     tuple val(stem), path("${stem}_TR_Class.tsv"), emit: table
     path "${stem}_TR_Loci.tsv", emit: loci
+    // one prioritized table per family (privasv 0.26.0; user, 1 December
+    // 2026: "Yes, build them"): class, then locus
+    path "${stem}_TR_Prioritized_Per_Family", emit: per_family
     path "${stem}_TR_Class_Counts.tsv", emit: counts
 
     script:
@@ -332,6 +339,7 @@ process TR_CLASSIFY {
     privasv tr-class --vcf "${vcf}" --ped "${ped}" --strchive "${strchive}" \\
         --max-cohort-families ${params.max_cohort_families} \\
         --out "${stem}_TR_Class.tsv" --out-loci "${stem}_TR_Loci.tsv" \\
+        --per-family-dir "${stem}_TR_Prioritized_Per_Family" \\
         --counts "${stem}_TR_Class_Counts.tsv"
     """
 }

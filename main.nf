@@ -359,17 +359,22 @@ outputs and scientific-profile requirements.'''
         }
         // Both callsets of a family use the family's gene ranking.
         def callsetRankings = rankings.flatMap { family, ranking -> [[[family, ''], ranking], [[family, 'mosaic'], ranking]] }
+        // Other callsets' partner tables for BP2 and PM3 (PriVA-SV's), for each
+        // family's own callset, and ClinGen's transcripts and verdicts (user,
+        // 1 December 2026).
+        def partnerFiles = params.partner_tables ? files(params.partner_tables, checkIfExists: true) : []
+        def clingenFile = params.clingen_targets ? file(params.clingen_targets, checkIfExists: true) : []
         def toAcmg = PRIORITIZE_JOIN.out.table.map(bundleLast)
             .map { run, family, table, bundle -> [[family, run.callset ?: ''], run, family, table, bundle] }
             .join(callsetRankings, remainder: true)
             .filter { item -> item[1] != null }
-            .map { key, run, family, table, bundle, ranking -> [run, family, table, ranking ?: [], bundle] }
+            .map { key, run, family, table, bundle, ranking -> [run, family, table, ranking ?: [], run.callset ? [] : partnerFiles, clingenFile, bundle] }
         PRIORITIZE_ACMG(toAcmg)
         // Every family's review workbook, from its ranked table and, where it
         // has one, its gene ranking.
         def toWorkbook = PRIORITIZE_ACMG.out.tables
             .map { run, family, table, criteria -> [[family, run.callset ?: ''], table] }
-            .join(toAcmg.map { run, family, table, ranking, bundle -> [[family, run.callset ?: ''], run, family, ranking, bundle] })
+            .join(toAcmg.map { run, family, table, ranking, partners, clingen, bundle -> [[family, run.callset ?: ''], run, family, ranking, bundle] })
             .map { key, table, run, family, ranking, bundle -> [run, family, table, ranking, bundle] }
         PRIORITIZE_WORKBOOK(toWorkbook)
     }

@@ -278,6 +278,8 @@ fn parse_task(args: &[String]) -> std::result::Result<(String, Options), String>
                     "phenotype-gene-ranking",
                     "annotation-hub",
                     "callset",
+                    "partner-tables",
+                    "clingen-targets",
                 ],
                 &["stub"],
             )?;

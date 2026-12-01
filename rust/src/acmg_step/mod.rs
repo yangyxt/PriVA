@@ -53,4 +53,5 @@ pub(crate) mod mavedb_interpreter;
 pub(crate) mod acmg_pp1_bs4_bp2_pm3_family;
 pub(crate) mod acmg_ps2_pm6_denovo;
 pub(crate) mod determine_phase;
+pub(crate) mod partner_table;
 pub(crate) mod find_cosegregation_vars;

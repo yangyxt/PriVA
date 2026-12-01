@@ -551,7 +551,15 @@ def BP2_PM3_criteria(df: pd.DataFrame,
     # also covers low/moderate penetrance and late onset; other onset terms,
     # age-dependent penetrance and variable expressivity are non-blocking; high
     # penetrance has already normalized to complete.
-    pathogenic = df["vep_consq_lof"] | df["splicing_lof"] | df["5UTR_lof"] | (ps1_criteria & ps3_criteria) | pvs1_criteria
+    # A pathogenic partner: PVS1, PS1 or PS3 at strong (3) or above (owner's decision 2026-12-01:
+    # "PS3 >= 3 | PS1 >= 3 | PVS1 >= 3, I guess this logic is fine to define pathogenic used for
+    # BP2 and PM3."). It replaces the mask of May 2025, written when the three criteria were yes or
+    # no: vep_consq_lof | splicing_lof | 5UTR_lof | (PS1 & PS3) | PVS1, which took PVS1 at any
+    # strength and combined PS1 and PS3 bit by bit once they were graded 0 to 4 (June 2025).
+    partner_min_strength = 3
+    pathogenic = ((np.asarray(pvs1_criteria) >= partner_min_strength)
+                  | (np.asarray(ps1_criteria) >= partner_min_strength)
+                  | (np.asarray(ps3_criteria) >= partner_min_strength))
 
     in_cis_pathogenic, in_trans_pathogenic, df = determine_cis_trans_relationships( df,
                                                                                     pathogenic,

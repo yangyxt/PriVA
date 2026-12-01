@@ -34,7 +34,10 @@ use super::acmg_ps2_pm6_denovo::{
     ped_to_numeric, python_str,
 };
 use super::acmg_variant_mechanism::variant_condition_masks;
-use super::determine_phase::{determine_cis_trans_relationships, json_mask, written_columns};
+use super::determine_phase::{
+    determine_cis_trans_relationships_with, json_mask, written_columns,
+};
+use super::partner_table::Partner;
 use super::find_cosegregation_vars::find_cosegregating_variants;
 use super::frame_file::read_frame;
 use super::types::{AcmgError, HarnessCall, NamedMasks, StepOutput};
@@ -413,20 +416,9 @@ fn integers(column: &Column, name: &str) -> Result<Vec<i64>> {
     }
 }
 
-/// A LOF flag column for `|`: booleans, or an object column of booleans without missing values.
-fn lof_flags(table: &Table, name: &str) -> Result<Vec<bool>> {
-    match table.column(name)? {
-        _ if table.rows == 0 => Ok(Vec::new()),
-        Column::Bool(values) => Ok(values.clone()),
-        Column::BoolOrMissing(values) if values.iter().all(Option::is_some) => {
-            Ok(values.iter().map(|flag| flag.unwrap_or(false)).collect())
-        }
-        other => Err(refused(format!(
-            "{name} of type {} with missing or non-boolean values (pandas' | treats them by side)",
-            other.dtype_name()
-        ))),
-    }
-}
+/// The lowest strength of PVS1, PS1 or PS3 (1 supporting, 2 moderate, 3 strong, 4 very strong)
+/// that makes a variant a pathogenic partner for BP2 and PM3 (owner's decision 2026-12-01).
+pub(crate) const PARTNER_MIN_STRENGTH: i64 = 3;
 
 /// `BP2_PM3_criteria(df, ped_df, pm2, pvs1, ps1, ps3)` with the step's masks.
 pub(crate) fn bp2_pm3_criteria(
@@ -450,10 +442,28 @@ pub(crate) fn bp2_pm3_criteria_with(
     ps3: &Column,
     masks: MaskSource<'_>,
 ) -> Result<StepOutput> {
+    bp2_pm3_criteria_across(table, ped, pm2, pvs1, ps1, ps3, masks, None, &[])
+}
+
+/// Rust only (`partner_table`, user, 1 December 2026): BP2 and PM3 with the partner mask
+/// the step made (`partner_mask`: PVS1, PS1 or PS3 strong or above, and a ClinGen row by
+/// ClinGen's verdict) and the variants of other callsets' partner tables.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bp2_pm3_criteria_across(
+    table: &Table,
+    ped: &Table,
+    pm2: &Column,
+    pvs1: &Column,
+    ps1: &Column,
+    ps3: &Column,
+    masks: MaskSource<'_>,
+    partner_mask: Option<&[bool]>,
+    partners: &[Partner],
+) -> Result<StepOutput> {
     let rows = table.rows;
-    let vep = lof_flags(table, "vep_consq_lof")?;
-    let splicing = lof_flags(table, "splicing_lof")?;
-    let utr5 = lof_flags(table, "5UTR_lof")?;
+    if partner_mask.is_some_and(|mask| mask.len() != rows) {
+        return Err(invalid("the partner mask does not cover every row"));
+    }
     let (ps1, ps3, pvs1, pm2) = (
         integers(ps1, "PS1")?,
         integers(ps3, "PS3")?,
@@ -465,12 +475,22 @@ pub(crate) fn bp2_pm3_criteria_with(
             return Err(invalid("a criterion array does not cover every row"));
         }
     }
-    let pathogenic: Vec<bool> = (0..rows)
-        .map(|row| {
-            vep[row] || splicing[row] || utr5[row] || ps1[row] & ps3[row] != 0 || pvs1[row] != 0
-        })
-        .collect();
-    let phase = determine_cis_trans_relationships(table, &pathogenic, ped)?;
+    // A pathogenic partner: PVS1, PS1 or PS3 at strong or above (owner's decision 2026-12-01:
+    // "PS3 >= 3 | PS1 >= 3 | PVS1 >= 3, I guess this logic is fine to define pathogenic used for
+    // BP2 and PM3."). It replaces the mask of May 2025, `vep_consq_lof | splicing_lof | 5UTR_lof |
+    // (PS1 & PS3) | PVS1`, written when the three criteria were yes or no; once they were graded
+    // 0 to 4 (June 2025) it took PVS1 at any strength and combined PS1 and PS3 bit by bit.
+    let pathogenic: Vec<bool> = match partner_mask {
+        Some(mask) => mask.to_vec(),
+        None => (0..rows)
+            .map(|row| {
+                pvs1[row] >= PARTNER_MIN_STRENGTH
+                    || ps1[row] >= PARTNER_MIN_STRENGTH
+                    || ps3[row] >= PARTNER_MIN_STRENGTH
+            })
+            .collect(),
+    };
+    let phase = determine_cis_trans_relationships_with(table, &pathogenic, ped, partners)?;
     let mut written = table.clone();
     for (name, column) in &phase.columns {
         written.set_column(name, column.clone());
@@ -844,11 +864,12 @@ mod tests {
             ("variant_penetrance", texts(&["", ""])),
         ]);
         let zeros = Column::Int(vec![0, 0]);
+        // v2 is a partner by PVS1 very strong (4): v1, from the other parent, is in trans
         let output = bp2_pm3_criteria_with(
             &variants,
             &pedigree(),
             &Column::Int(vec![2, 0]),
-            &zeros,
+            &Column::Int(vec![0, 4]),
             &zeros,
             &zeros,
             &token_masks,
@@ -858,6 +879,29 @@ mod tests {
         assert_eq!(output.criterion("BP2"), Some(&Column::Int(vec![0, 0])));
         assert_eq!(output.columns[0].0, "is_pathogenic");
         assert_eq!(output.columns[1].0, "kid_phase_patho");
+        // the owner's rule (2026-12-01): a loss-of-function flag alone, PVS1 moderate, or PS1
+        // moderate with PS3 supporting make no partner; PS1 strong or PS3 strong do
+        for (pvs1, ps1, ps3, partner) in [
+            (0, 0, 0, false),
+            (2, 0, 0, false),
+            (0, 2, 1, false),
+            (3, 0, 0, true),
+            (0, 3, 0, true),
+            (0, 0, 3, true),
+        ] {
+            let output = bp2_pm3_criteria_with(
+                &variants,
+                &pedigree(),
+                &Column::Int(vec![2, 0]),
+                &Column::Int(vec![0, pvs1]),
+                &Column::Int(vec![0, ps1]),
+                &Column::Int(vec![0, ps3]),
+                &token_masks,
+            )
+            .unwrap();
+            let pm3 = if partner { vec![2, 0] } else { vec![0, 0] };
+            assert_eq!(output.criterion("PM3"), Some(&Column::Int(pm3)), "{pvs1} {ps1} {ps3}");
+        }
     }
 
     #[test]

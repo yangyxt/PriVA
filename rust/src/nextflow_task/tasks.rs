@@ -731,6 +731,16 @@ pub(crate) fn launch(options: &Options) -> Result<()> {
     Ok(())
 }
 
+/// The cross-callset inputs of one ACMG task (Rust only; user, 1 December 2026): other
+/// callsets' partner tables, ClinGen's transcripts and verdicts, and where the step writes
+/// its own partner table.
+#[derive(Debug, Default)]
+pub(crate) struct CrossInputs {
+    pub(crate) partner_tables: Vec<PathBuf>,
+    pub(crate) clingen_targets: Option<PathBuf>,
+    pub(crate) partner_table_out: Option<PathBuf>,
+}
+
 fn private_config(
     bundle: &Path,
     record: &Json,
@@ -738,6 +748,7 @@ fn private_config(
     cpus: i64,
     step_threads: Option<i64>,
     phenotype_gene_ranking: Option<&Path>,
+    cross: &CrossInputs,
 ) -> Result<(PathBuf, PathBuf)> {
     let config = read_config(&bundle.join("legacy.yaml"))?;
     let mode = record
@@ -843,6 +854,30 @@ fn private_config(
         )?;
         updates.push(("phenotype_gene_ranking".into(), text(display(&destination))));
     }
+    // The cross-callset inputs of the ACMG step (user, 1 December 2026).
+    if !cross.partner_tables.is_empty() {
+        let mut staged = Vec::new();
+        for (index, source) in cross.partner_tables.iter().enumerate() {
+            let name = format!("{index}_{}", contract::file_name(&display(source)));
+            let destination = copy_writable(
+                source,
+                &result.join("private_inputs").join("partner_tables").join(&name),
+            )?;
+            staged.push(display(&destination));
+        }
+        updates.push(("partner_tables".into(), text(staged.join(","))));
+    }
+    if let Some(source) = &cross.clingen_targets {
+        let name = contract::file_name(&display(source));
+        let destination = copy_writable(
+            source,
+            &result.join("private_inputs").join("clingen_targets").join(&name),
+        )?;
+        updates.push(("clingen_targets".into(), text(display(&destination))));
+    }
+    if let Some(out) = &cross.partner_table_out {
+        updates.push(("partner_table_out".into(), text(display(out))));
+    }
     let path = PathBuf::from(crate::python_path::absolute(Path::new("task.yaml"))?);
     fs::write(&path, render_config(&config, &updates)?)?;
     Ok((path, temp))
@@ -855,7 +890,8 @@ pub(crate) fn private_config_for_test(
     phase: &str,
     cpus: i64,
 ) -> Result<PathBuf> {
-    private_config(bundle, record, phase, cpus, None, None).map(|(path, _)| path)
+    private_config(bundle, record, phase, cpus, None, None, &CrossInputs::default())
+        .map(|(path, _)| path)
 }
 
 const STUB_CADD: &str =
@@ -952,6 +988,32 @@ pub(crate) fn run(options: &Options) -> Result<()> {
                 "--phenotype-gene-ranking: {} is not a file",
                 display(path)
             ));
+        }
+    }
+    // Rust only (user, 1 December 2026): other callsets' partner tables for BP2 and PM3,
+    // and ClinGen's transcripts and verdicts; the ACMG step writes its own partner table.
+    let partner_tables: Vec<PathBuf> = options
+        .get("partner-tables")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    let clingen_targets = options
+        .get("clingen-targets")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if (!partner_tables.is_empty() || clingen_targets.is_some()) && phase != "prioritization-acmg"
+    {
+        return refuse("--partner-tables and --clingen-targets belong to the prioritization-acmg phase");
+    }
+    if !partner_tables.is_empty() && mosaic_callset {
+        return refuse("--partner-tables: the mosaic callset has no BP2 and PM3");
+    }
+    for path in partner_tables.iter().chain(clingen_targets.iter()) {
+        if !path.is_file() {
+            return refuse(format!("{} is not a file", display(path)));
         }
     }
     // The annotation hub, for the scores of the SpliceAI2 step only: the
@@ -1129,6 +1191,15 @@ pub(crate) fn run(options: &Options) -> Result<()> {
             cpus,
             step_threads,
             phenotype_gene_ranking.as_deref(),
+            &CrossInputs {
+                partner_tables: partner_tables.clone(),
+                clingen_targets: clingen_targets.clone(),
+                // A family's own callset writes its partners before BP2 and PM3.
+                partner_table_out: (phase == "prioritization-acmg"
+                    && family.is_some()
+                    && !mosaic_callset)
+                    .then(|| result.join(format!("{family_base}.partner.tsv"))),
+            },
         )?;
         let paths = &verified.as_ref().unwrap().1;
         let binary = paths
@@ -1335,6 +1406,24 @@ pub(crate) fn run(options: &Options) -> Result<()> {
                 ("sha256", text(sha256(path)?)),
             ]),
         );
+    }
+    let named = |path: &Path| -> Result<Json> {
+        Ok(object(vec![
+            (
+                "name",
+                text(path.file_name().unwrap().to_string_lossy().into_owned()),
+            ),
+            ("sha256", text(sha256(path)?)),
+        ]))
+    };
+    if !partner_tables.is_empty() {
+        provenance.set(
+            "partner_tables",
+            Json::Array(partner_tables.iter().map(|path| named(path)).collect::<Result<_>>()?),
+        );
+    }
+    if let Some(path) = &clingen_targets {
+        provenance.set("clingen_targets", named(path)?);
     }
     if let Some(summary) = &spliceai2 {
         let count = |value: usize| Json::Int(value as i128);

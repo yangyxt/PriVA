@@ -26,6 +26,7 @@
 //! ambiguous truth value of a Series), genotype cells that are not text, and
 //! the columns the grouping and parsing need with types the step never has.
 use super::acmg_ps2_pm6_denovo::{harness_ped, python_str};
+use super::partner_table::{Partner, cross_callset_phases, join_phases};
 use super::types::{AcmgError, HarnessCall};
 use crate::cli::{Result, invalid};
 use crate::json_text::Json;
@@ -216,7 +217,7 @@ impl Variant {
         Ok(self.phase_with_parents(other))
     }
 
-    fn phase_from_haplotypes(&self, other: &Variant) -> Result<&'static str> {
+    pub(crate) fn phase_from_haplotypes(&self, other: &Variant) -> Result<&'static str> {
         let homozygous = |gt: &Genotype| {
             gt.allele1.as_deref() == Some("1") && gt.allele2.as_deref() == Some("1")
         };
@@ -237,7 +238,7 @@ impl Variant {
         }
     }
 
-    fn phase_with_parents(&self, other: &Variant) -> &'static str {
+    pub(crate) fn phase_with_parents(&self, other: &Variant) -> &'static str {
         let (Some(self_father), Some(self_mother), Some(other_father), Some(other_mother)) = (
             &self.father_gt,
             &self.mother_gt,
@@ -517,6 +518,18 @@ pub(crate) fn determine_cis_trans_relationships(
     pathogenic: &[bool],
     ped: &Table,
 ) -> Result<PhaseResult> {
+    determine_cis_trans_relationships_with(table, pathogenic, ped, &[])
+}
+
+/// `determine_cis_trans_relationships` with the partners of another callset (Rust only;
+/// `partner_table`): their pairs are joined to the table's own pairs, and the column
+/// `cross_callset_partners` lists them. Without partners the result is the script's.
+pub(crate) fn determine_cis_trans_relationships_with(
+    table: &Table,
+    pathogenic: &[bool],
+    ped: &Table,
+    partners: &[Partner],
+) -> Result<PhaseResult> {
     let mut table = table.clone();
     table.set_column("is_pathogenic", Column::Bool(pathogenic.to_vec()));
     let mut columns = vec![(
@@ -525,7 +538,8 @@ pub(crate) fn determine_cis_trans_relationships(
     )];
     let patients = build_patient_info(ped, &table)?;
     let rows = table.rows;
-    if !can_resolve_phase(&table, &patients)? {
+    let resolvable = can_resolve_phase(&table, &patients)?;
+    if !resolvable && partners.is_empty() {
         return Ok(PhaseResult {
             in_cis_pathogenic: vec![0; rows],
             in_trans_pathogenic: vec![0; rows],
@@ -536,7 +550,12 @@ pub(crate) fn determine_cis_trans_relationships(
         return Err(refused("an object Gene column mixing kinds of values"));
     }
     let mut phases: Vec<HashMap<String, &'static str>> = vec![HashMap::new(); patients.len()];
-    for gene_rows in first_appearance_groups(&table, &["Gene"], true)? {
+    let own_groups = if resolvable {
+        first_appearance_groups(&table, &["Gene"], true)?
+    } else {
+        Vec::new()
+    };
+    for gene_rows in own_groups {
         let variants = create_variants(&table, &gene_rows, pathogenic, &patients)?;
         for (index, found) in variants.iter().enumerate() {
             let mut gene_phase: HashMap<&str, &'static str> = HashMap::new();
@@ -548,6 +567,14 @@ pub(crate) fn determine_cis_trans_relationships(
             for (variant_id, phase) in gene_phase {
                 phases[index].insert(variant_id.to_owned(), phase);
             }
+        }
+    }
+    // The pairs with another callset's partners join the table's own pairs.
+    let (cross, cross_pairs) = cross_callset_phases(&table, pathogenic, &patients, partners)?;
+    for (index, found) in cross.into_iter().enumerate() {
+        for (variant_id, phase) in found {
+            let own = phases[index].get(&variant_id).copied();
+            phases[index].insert(variant_id, join_phases(own, phase));
         }
     }
     let ids = table.column("variant_id")?;
@@ -579,6 +606,12 @@ pub(crate) fn determine_cis_trans_relationships(
             )
         };
         columns.push((format!("{}_phase_patho", info.patient_id), column));
+    }
+    if !partners.is_empty() {
+        columns.push((
+            "cross_callset_partners".to_owned(),
+            Column::Text(cross_pairs.into_iter().collect()),
+        ));
     }
     Ok(PhaseResult {
         in_cis_pathogenic: in_cis,

@@ -20,6 +20,7 @@ use std::time::Instant;
 const ID: &str = "ClinVar Variation Id";
 const CODE: &str = "Applied Evidence Codes (Met)";
 const USAGE: &str = "usage: priva clingen-map build --clinvar-vcf VCF --clingen-tab TSV --output RKYV\n\
+       priva clingen-map targets --clinvar-vcf VCF --clingen-tab TSV --output TSV\n\
 Build a schema-10 ClinGen map directly from the same inputs as prepare_clingen_map.py.\n\
 The VCF may be plain text or BGZF. Code types are preserved; typed scalars select version 2.\n\
 duplicate ClinVar IDs and duplicate final variants keep their last source value.";
@@ -608,11 +609,98 @@ pub(crate) fn build(clinvar: &Path, table: &Path, output: &Path) -> Result<Strin
     ))
 }
 
-fn arguments(args: &[String]) -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
+/// Rust only (user, 1 December 2026): ClinGen's transcript, c. change and verdict of each
+/// curated variant, for the ClinGen override of one transcript row in the ACMG step. The
+/// variant IDs come from the ClinVar VCF exactly as for the ClinGen map, and a variant
+/// listed twice keeps its last row, as the map does. Columns: variant_id, gene,
+/// transcript, hgvsc, assertion, codes.
+pub(crate) fn targets(clinvar: &Path, table: &Path, output: &Path) -> Result<String> {
+    let start = Instant::now();
+    ensure_distinct_paths(clinvar, output)?;
+    ensure_distinct_paths(table, output)?;
+    let text = pandas_table::read_table_text(table)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let wanted_columns = [ID, "Variation", "HGNC Gene Symbol", "Assertion", CODE];
+    let mut picked: Option<Vec<usize>> = None;
+    let mut named = 0;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    pandas_table::tokenize(text, None, |record| {
+        let Some(columns) = &picked else {
+            let header = pandas_table::column_names(record);
+            named = header.len();
+            picked = Some(
+                wanted_columns
+                    .iter()
+                    .map(|name| {
+                        header
+                            .iter()
+                            .position(|column| column == name)
+                            .ok_or_else(|| invalid(format!("KeyError: '{name}'")))
+                    })
+                    .collect::<Result<_>>()?,
+            );
+            return Ok(());
+        };
+        let leading = record.len().saturating_sub(named);
+        rows.push(
+            columns
+                .iter()
+                .map(|at| {
+                    record
+                        .get(leading + at)
+                        .map(|value| value.replace(['\t', '\n', '\r'], " ").trim().to_owned())
+                        .unwrap_or_default()
+                })
+                .collect(),
+        );
+        Ok(())
+    })?;
+    let id_of = |text: &str| -> Option<String> {
+        let text = text.trim();
+        let text = text.strip_suffix(".0").unwrap_or(text);
+        (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())).then(|| text.to_owned())
+    };
+    let wanted: HashSet<String> = rows.iter().filter_map(|row| id_of(&row[0])).collect();
+    check_vcf_compression(clinvar)?;
+    let mut reader = crate::vcf_text::open_reader(clinvar)?;
+    let (mapping, records) = clinvar_map(reader.as_mut(), &wanted)?;
+    let mut entries: HashMap<String, Vec<String>> = HashMap::new();
+    for row in &rows {
+        let Some(variant) = id_of(&row[0]).and_then(|id| mapping.get(&id)) else {
+            continue;
+        };
+        let (transcript, named_gene, change) =
+            crate::acmg_step::partner_table::parse_variation(&row[1]);
+        let gene = if row[2].is_empty() { named_gene } else { row[2].clone() };
+        entries.insert(
+            variant.clone(),
+            vec![variant.clone(), gene, transcript, change, row[3].clone(), row[4].clone()],
+        );
+    }
+    let mut keys: Vec<&String> = entries.keys().collect();
+    keys.sort();
+    let mut out = String::from("variant_id\tgene\ttranscript\thgvsc\tassertion\tcodes\n");
+    let mut with_change = 0;
+    for key in keys {
+        let entry = &entries[key];
+        with_change += usize::from(!entry[3].is_empty());
+        out.push_str(&entry.join("\t"));
+        out.push('\n');
+    }
+    std::fs::write(output, out)?;
+    Ok(format!(
+        "{{\"cache\":\"clingen_targets\",\"table_rows\":{},\"vcf_records\":{records},\"variants\":{},\"with_transcript_change\":{with_change},\"elapsed_s\":{:.3}}}",
+        rows.len(),
+        entries.len(),
+        start.elapsed().as_secs_f64()
+    ))
+}
+
+fn arguments(args: &[String]) -> Result<Option<(String, PathBuf, PathBuf, PathBuf)>> {
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
         return Ok(None);
     }
-    if args[0] != "build" {
+    if args[0] != "build" && args[0] != "targets" {
         return Err(invalid(format!("unknown ClinGen procedure {}", args[0])));
     }
     match parse_long_options(&args[1..], &["clinvar-vcf", "clingen-tab", "output"])
@@ -627,6 +715,7 @@ fn arguments(args: &[String]) -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
                     .ok_or_else(|| invalid(format!("the following argument is required: --{name}")))
             };
             Ok(Some((
+                args[0].clone(),
                 required("clinvar-vcf")?,
                 required("clingen-tab")?,
                 required("output")?,
@@ -637,11 +726,16 @@ fn arguments(args: &[String]) -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
 
 pub(crate) fn dispatch(args: &[String]) -> Result<()> {
     let parsed = arguments(args)?;
-    let Some((vcf, table, output)) = parsed else {
+    let Some((procedure, vcf, table, output)) = parsed else {
         println!("{USAGE}");
         return Ok(());
     };
-    match build(&vcf, &table, &output) {
+    let made = if procedure == "targets" {
+        targets(&vcf, &table, &output)
+    } else {
+        build(&vcf, &table, &output)
+    };
+    match made {
         Ok(summary) => {
             println!("{summary}");
             Ok(())
@@ -901,10 +995,41 @@ mod tests {
         .map(str::to_owned);
         assert_eq!(
             arguments(&args).unwrap(),
-            Some(("v.vcf".into(), "c.tsv".into(), "c.rkyv".into()))
+            Some(("build".into(), "v.vcf".into(), "c.tsv".into(), "c.rkyv".into()))
         );
         assert!(arguments(&["build".into()]).is_err());
         assert!(arguments(&["unknown".into()]).is_err());
         assert_eq!(arguments(&["build".into(), "--help".into()]).unwrap(), None);
+    }
+
+    #[test]
+    fn targets_keep_transcript_change_and_verdict() {
+        let dir = std::env::temp_dir().join(format!("priva_clingen_targets_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let table = dir.join("erepo.tsv");
+        std::fs::write(
+            &table,
+            format!(
+                "Variation\t{ID}\tHGNC Gene Symbol\tAssertion\t{CODE}\n\
+                 NM_000277.2(PAH):c.1A>G (p.Met1Val)\t586\tPAH\tPathogenic\tPVS1,PM2_Supporting\n\
+                 NC_000019.10:g.11089334A>G\t587\tLDLR\tUncertain Significance\tPM2\n\
+                 NM_1.1(X):c.2C>T\t999\tX\tBenign\tBA1\n"
+            ),
+        )
+        .unwrap();
+        let vcf = dir.join("clinvar.vcf");
+        std::fs::write(&vcf, format!("{HEADER}chr1\t10\t586\tA\tG\t.\t.\t.\nchr19\t20\t587\tA\tG\t.\t.\t.\n"))
+            .unwrap();
+        let output = dir.join("targets.tsv");
+        let summary = targets(&vcf, &table, &output).unwrap();
+        assert!(summary.contains("\"variants\":2"), "{summary}");
+        let written = std::fs::read_to_string(&output).unwrap();
+        assert_eq!(
+            written,
+            "variant_id\tgene\ttranscript\thgvsc\tassertion\tcodes\n\
+             chr19:20:A-G\tLDLR\t\t\tUncertain Significance\tPM2\n\
+             chr1:10:A-G\tPAH\tNM_000277.2\tc.1A>G\tPathogenic\tPVS1,PM2_Supporting\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

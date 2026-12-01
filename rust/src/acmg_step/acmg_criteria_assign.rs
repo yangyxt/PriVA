@@ -33,7 +33,7 @@ use super::acmg_pm1_pp2_bp1_missense::{PValues, pm1_criteria, pp2_bp1_criteria};
 use super::acmg_pm2_bs1_ba1_frequency::{ba1_criteria, bs1_criteria, pm2_criteria};
 use super::acmg_pm4_bp3_protein_length::pm4_bp3_criteria;
 use super::acmg_pm5_residue_rules::{CuratedGainOfFunction, Pm5Index};
-use super::acmg_pp1_bs4_bp2_pm3_family::{bp2_pm3_criteria, bs4_criteria, pp1_criteria};
+use super::acmg_pp1_bs4_bp2_pm3_family::{bp2_pm3_criteria_across, bs4_criteria, pp1_criteria};
 use super::acmg_pp3_bp4_bp7_insilico::pandas_masks::python_str;
 use super::acmg_pp3_bp4_bp7_insilico::{bp7_criteria, pp3_bp4_criteria};
 use super::acmg_ps1_pm5_known_variant::{
@@ -49,7 +49,13 @@ use super::acmg_scoring::{
     RankingOptions, SPLICEAI2_KEEP_SCORE, posterior_columns, sort_and_rank_variants,
     summarize_acmg_criteria,
 };
-use super::acmg_variant_mechanism::annotate_exact_nonlof_variants;
+use super::acmg_variant_mechanism::{annotate_exact_nonlof_variants, variant_condition_masks};
+use super::partner_table::{
+    ClingenRow, ClingenTarget, clingen_rows, partner_basis, read_clingen_targets,
+    read_partner_tables, strengths, with_clingen, write_partner_table,
+};
+use crate::acmg_scoring::create_criteria_summary::create_criteria_summary;
+use crate::cache_convert::clingen_map::ClingenCache;
 use super::gene_mechanism_annotation::annotate_gene_mechanism_categories;
 use super::gene_mechanism_common::clean;
 use super::gene_mechanism_resources::{GeneMechanismHub, HubPaths};
@@ -708,6 +714,149 @@ fn phenotype_gene_ranking(config: Option<&str>) -> Result<Option<String>> {
     Ok(Some(path.to_owned()))
 }
 
+/// Rust only: the cross-callset settings a task writes into the step's configuration
+/// (user, 1 December 2026): `clingen_targets` (the table of `priva clingen-map targets`:
+/// ClinGen's transcript, change and verdict per curated variant), `partner_tables` (other
+/// callsets' partner tables, joined by commas), `partner_table_out` (where the step writes
+/// its own partners before BP2 and PM3) and `partner_only` (stop after writing them).
+#[derive(Debug, Default)]
+struct CrossCallset {
+    clingen_targets: Option<String>,
+    partner_tables: Vec<String>,
+    partner_table_out: Option<String>,
+    partner_only: bool,
+}
+
+fn cross_callset(config: Option<&str>) -> Result<CrossCallset> {
+    let text = config
+        .filter(|path| !path.is_empty())
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let Some(text) = text else {
+        return Ok(CrossCallset::default());
+    };
+    let Ok(Parsed::Mapping(document)) = parse_config(&text) else {
+        return Ok(CrossCallset::default());
+    };
+    let value = |key: &str| -> Result<Option<String>> {
+        match document.get(key) {
+            None | Some(ConfigValue::Scalar(Scalar::Null)) => Ok(None),
+            Some(ConfigValue::Scalar(Scalar::Str(text))) => {
+                let text = text.trim();
+                Ok((!text.is_empty() && text != "null").then(|| text.to_owned()))
+            }
+            Some(ConfigValue::Scalar(Scalar::Bool(flag))) => Ok(Some(flag.to_string())),
+            Some(_) => Err(invalid(format!("{key}: expected a text value"))),
+        }
+    };
+    let file = |key: &str, path: String| -> Result<String> {
+        if Path::new(&path).is_file() {
+            Ok(path)
+        } else {
+            Err(invalid(format!("{key}: {path} is not a file")))
+        }
+    };
+    let clingen_targets = match value("clingen_targets")? {
+        Some(path) => Some(file("clingen_targets", path)?),
+        None => None,
+    };
+    let partner_tables = match value("partner_tables")? {
+        Some(paths) => paths
+            .split(',')
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(|path| file("partner_tables", path.to_owned()))
+            .collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    let partner_only = matches!(value("partner_only")?.as_deref(), Some("true" | "True"));
+    let partner_table_out = value("partner_table_out")?;
+    if partner_only && partner_table_out.is_none() {
+        return Err(invalid("partner_only needs partner_table_out"));
+    }
+    Ok(CrossCallset {
+        clingen_targets,
+        partner_tables,
+        partner_table_out,
+        partner_only,
+    })
+}
+
+/// The ClinGen rows of the table (user, 1 December 2026): with `clingen_targets`, the row
+/// of ClinGen's transcript; with the ClinGen map alone (codes, no transcript), the gene's
+/// canonical row.
+fn find_clingen_rows(
+    table: &Table,
+    args: &StepArguments,
+    cross: &CrossCallset,
+) -> Result<HashMap<usize, ClingenRow>> {
+    if let Some(path) = &cross.clingen_targets {
+        let targets = read_clingen_targets(Path::new(path))?;
+        let lookup = |id: &str| targets.get(id).cloned();
+        return clingen_rows(table, &lookup);
+    }
+    let path = args
+        .clingen_map_pkl
+        .as_deref()
+        .filter(|path| !path.is_empty() && Path::new(path).exists());
+    let Some(path) = path else {
+        return Err(Box::new(AcmgError::new(
+            "FileNotFoundError",
+            format!(
+                "ClinGen override is enabled but the evidence map is missing: {}. Build it \
+                 with scripts/prepare_clingen_map.py, or pass apply_clingen_override=False to \
+                 benchmark PriVA against ClinGen-curated variants.",
+                match args.clingen_map_pkl.as_deref() {
+                    Some(text) => format!("'{text}'"),
+                    None => "None".to_owned(),
+                }
+            ),
+        )));
+    };
+    let cache = ClingenCache::open(path)?;
+    let lookup = |id: &str| {
+        cache.get(id).flatten().map(|codes| ClingenTarget {
+            codes: codes.to_owned(),
+            ..Default::default()
+        })
+    };
+    clingen_rows(table, &lookup)
+}
+
+/// A family criterion of the ClinGen rows: the stronger of ClinGen's strength and the
+/// family's (user, 1 December 2026: "Take the larger"; never the sum).
+fn stronger_with_clingen(
+    column: Column,
+    name: &str,
+    rows: &HashMap<usize, ClingenRow>,
+) -> Result<Column> {
+    if rows.is_empty() {
+        return Ok(column);
+    }
+    let mut values = strengths(&column, name)?;
+    for (row, clingen) in rows {
+        values[*row] = values[*row].max(clingen.strength(name)?);
+    }
+    Ok(Column::Int(values))
+}
+
+/// The criteria text of a ClinGen row: ClinGen's codes, with BP2 or PM3 written at the
+/// family's strength where the family's is the stronger.
+fn clingen_summary(clingen: &ClingenRow, family: &[(&str, i64)]) -> Result<String> {
+    let mut entries: Vec<String> = clingen.summary.split(';').map(str::to_owned).collect();
+    for &(name, strength) in family {
+        if strength <= clingen.strength(name)? {
+            continue;
+        }
+        entries.retain(|entry| entry.split('_').next() != Some(name));
+        if let Some(label) = create_criteria_summary(&[(name, strength)], None)
+            .map_err(|error| invalid(format!("{}: {}", error.0, error.1)))?
+        {
+            entries.push(label);
+        }
+    }
+    Ok(entries.join(";"))
+}
+
 /// The resolver handed to `annotate_exact_nonlof_variants` when no row has a symbol, where
 /// Python builds no hub and the function returns before matching.
 struct NoSymbols;
@@ -807,6 +956,21 @@ pub(crate) fn run_step(args: &StepArguments, cutoffs: &Cutoffs) -> Result<Table>
         "var_plausible_patho_mechs",
     )?;
     table.column("variant_effect")?;
+
+    // ClinGen first (user, 1 December 2026): the one row of each curated variant whose
+    // criteria ClinGen's replace, found before any criterion is assigned.
+    let cross = cross_callset(args.config.as_deref())?;
+    if cross.partner_table_out.is_some() && args.no_family_segregation {
+        return Err(invalid(
+            "the mosaic callset has no BP2 and PM3, so it writes no partner table",
+        ));
+    }
+    let clingen = if args.ignore_clingen_override {
+        HashMap::new()
+    } else {
+        find_clingen_rows(&table, args, &cross)?
+    };
+    eprintln!("INFO: {} rows take ClinGen's criteria", clingen.len());
 
     let pvs1_output = pvs1_criteria(
         &table,
@@ -953,17 +1117,6 @@ pub(crate) fn run_step(args: &StepArguments, cutoffs: &Cutoffs) -> Result<Table>
     let bp7 = bp7_criteria(&table)?;
     let ps1 = criterion(&ps1_pm5, "PS1")?;
     let ps3 = criterion(&ps3_bs3, "PS3")?;
-    let (bp2, pm3) = match family {
-        Some((ped, _)) => {
-            let output = bp2_pm3_criteria(&table, ped, &pm2, &pvs1, &ps1, &ps3)?;
-            apply_columns(&mut table, &output)?;
-            (criterion(&output, "BP2")?, criterion(&output, "PM3")?)
-        }
-        None => {
-            eprintln!("WARNING: No ped_table provided, skip the BP2 and PM3 criteria");
-            (zeros(table.rows), zeros(table.rows))
-        }
-    };
 
     // The mosaic callset: no criterion read from the family's genotypes (user decision,
     // 30 November 2026). The other criteria and the classification are unchanged.
@@ -980,20 +1133,22 @@ pub(crate) fn run_step(args: &StepArguments, cutoffs: &Cutoffs) -> Result<Table>
             "INFO: --no_family_segregation: PS2, PM6, PP1, PM3, BP2 and BS4 are not given, and the ranking does not read the patients' copies"
         );
     }
-    let criteria: Vec<(&str, Column)> = vec![
+    // Every criterion but BP2 and PM3; the ClinGen rows take ClinGen's strengths.
+    let mut criteria: Vec<(&str, Column)> = vec![
         ("PVS1", pvs1),
         ("PS1", ps1),
         ("PS2", segregation(ps2)),
         ("PS3", ps3),
+        ("PS4", zeros(rows)),
         ("PM1", criterion(&pm1, "PM1")?),
         ("PM2", pm2),
-        ("PM3", segregation(pm3)),
         ("PM4", criterion(&pm4_bp3, "PM4")?),
         ("PM5", criterion(&ps1_pm5, "PM5")?),
         ("PM6", segregation(pm6)),
         ("PP1", segregation(criterion(&pp1, "PP1")?)),
         ("PP2", criterion(&pp2_bp1, "PP2")?),
         ("PP3", criterion(&pp3_bp4, "PP3")?),
+        ("PP4", zeros(rows)),
         ("PP5", criterion(&pp5_bp6, "PP5")?),
         ("BA1", criterion(&ba1, "BA1")?),
         ("BS1", bs1),
@@ -1001,20 +1156,120 @@ pub(crate) fn run_step(args: &StepArguments, cutoffs: &Cutoffs) -> Result<Table>
         ("BS3", criterion(&ps3_bs3, "BS3")?),
         ("BS4", segregation(bs4)),
         ("BP1", criterion(&pp2_bp1, "BP1")?),
-        ("BP2", segregation(bp2)),
         ("BP3", criterion(&pm4_bp3, "BP3")?),
         ("BP4", criterion(&pp3_bp4, "BP4")?),
         ("BP5", bp5),
         ("BP6", criterion(&pp5_bp6, "BP6")?),
         ("BP7", criterion(&bp7, "BP7")?),
     ];
-    let mut matrix = summarize_acmg_criteria(
-        &mut table,
-        &criteria,
-        args.clingen_map_pkl.as_deref(),
-        !args.ignore_clingen_override,
+    for (name, column) in criteria.iter_mut() {
+        let own = std::mem::replace(column, Column::Int(Vec::new()));
+        *column = with_clingen(own, name, &clingen)?;
+    }
+    let assigned = |name: &str| -> Result<Column> {
+        criteria
+            .iter()
+            .find(|(criterion, _)| *criterion == name)
+            .map(|(_, column)| column.clone())
+            .ok_or_else(|| invalid(format!("criterion {name} not assigned")))
+    };
+    let (pvs1, ps1, ps3, pm2) = (
+        assigned("PVS1")?,
+        assigned("PS1")?,
+        assigned("PS3")?,
+        assigned("PM2")?,
+    );
+
+    // The partners of BP2 and PM3 (user, 1 December 2026): PVS1, PS1 or PS3 at strong or
+    // above; a ClinGen row by ClinGen's verdict. Written before BP2 and PM3, so that the
+    // other callset's step can read them.
+    let (partner, basis) = partner_basis(
+        &strengths(&pvs1, "PVS1")?,
+        &strengths(&ps1, "PS1")?,
+        &strengths(&ps3, "PS3")?,
+        &clingen,
     )?;
+    if let Some(path) = &cross.partner_table_out {
+        let written = write_partner_table(
+            Path::new(path),
+            &table,
+            ped.as_ref(),
+            args.fam_name.as_deref(),
+            "small_variant",
+            &partner,
+            &basis,
+        )?;
+        eprintln!("INFO: partner table written to {path}: {written} rows");
+        if cross.partner_only {
+            eprintln!("INFO: partner_only: the step stops before BP2 and PM3");
+            return Ok(table);
+        }
+    }
+    let partners = read_partner_tables(&cross.partner_tables, args.fam_name.as_deref())?;
+    if !cross.partner_tables.is_empty() {
+        eprintln!(
+            "INFO: {} partners of other callsets from {} partner tables",
+            partners.len(),
+            cross.partner_tables.len()
+        );
+    }
+    let (bp2, pm3) = match family {
+        Some((ped, _)) => {
+            let output = bp2_pm3_criteria_across(
+                &table,
+                ped,
+                &pm2,
+                &pvs1,
+                &ps1,
+                &ps3,
+                &variant_condition_masks,
+                Some(&partner),
+                &partners,
+            )?;
+            apply_columns(&mut table, &output)?;
+            (criterion(&output, "BP2")?, criterion(&output, "PM3")?)
+        }
+        None => {
+            eprintln!("WARNING: No ped_table provided, skip the BP2 and PM3 criteria");
+            (zeros(table.rows), zeros(table.rows))
+        }
+    };
+    let bp2 = stronger_with_clingen(segregation(bp2), "BP2", &clingen)?;
+    let pm3 = stronger_with_clingen(segregation(pm3), "PM3", &clingen)?;
+    let family_strengths = (strengths(&bp2, "BP2")?, strengths(&pm3, "PM3")?);
+    criteria.push(("PM3", pm3));
+    criteria.push(("BP2", bp2));
+    // ClinGen's criteria are in the ClinGen rows already: no override here any more.
+    let mut matrix = summarize_acmg_criteria(&mut table, &criteria, None, false)?;
     drop(criteria);
+    let mut verdicts: Vec<Option<String>> = vec![None; rows];
+    if !clingen.is_empty() {
+        let summary = table.column("ACMG_criteria")?;
+        let mut texts: Vec<Option<String>> = (0..rows)
+            .map(|row| match summary.cell(row) {
+                Cell::Text(text) => Some(text.to_owned()),
+                _ => None,
+            })
+            .collect();
+        for (row, curated) in &clingen {
+            texts[*row] = Some(clingen_summary(
+                curated,
+                &[
+                    ("BP2", family_strengths.0[*row]),
+                    ("PM3", family_strengths.1[*row]),
+                ],
+            )?);
+            verdicts[*row] = Some(
+                curated
+                    .assertion
+                    .clone()
+                    .unwrap_or_else(|| "ClinGen codes".to_owned()),
+            );
+        }
+        table.set_column("ACMG_criteria", Column::Text(texts.into()));
+    }
+    // Which rows took ClinGen's criteria, with ClinGen's verdict.
+    table.set_column("clingen_verdict", Column::Text(verdicts.into()));
     for name in MATRIX_AUDIT_COLUMNS {
         let column = table.column(name)?.clone();
         matrix.set_column(name, column);

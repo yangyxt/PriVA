@@ -334,6 +334,36 @@ cutoff (0.3 for SpliceAI2). A row kept because its gene is in the family's HPO
 gene ranking or the relevant gene list, though not protein-coding, stays in scope
 when the variant hits an exon of that non-coding gene.
 
+**ClinGen per transcript, and BP2/PM3 across callsets.** The ClinGen override
+happens before any criterion is assigned, and on one row only: the row of ClinGen's
+own transcript (the row of ClinGen's gene whose HGVSc gives ClinGen's c. change; the
+canonical one when several do), else the gene's canonical row. That row takes
+ClinGen's applied evidence codes. Every other row of the variant keeps PriVA's own
+criteria, and the ranking takes each variant's best row as before. The ClinGen row
+takes part in BP2 and PM3; where the family's strength is the higher, it replaces
+ClinGen's (the two are never added). The table `priva clingen-map targets
+--clinvar-vcf VCF --clingen-tab TSV --output TSV` gives ClinGen's transcript, change
+and verdict per curated variant (Nextflow `--clingen_targets TSV`, configuration key
+`clingen_targets`, or `priva task run --clingen-targets`); without it, the ClinGen map gives the codes and the
+canonical row is used. Column `clingen_verdict` marks the ClinGen rows. A partner of
+BP2 and PM3 is a row with PVS1, PS1 or PS3 at strong or above, or a ClinGen row of a
+pathogenic or likely pathogenic verdict. Before BP2 and PM3, the ACMG step of a
+family's own callset writes its partners to `*.FAMILY.filtered.partner.tsv` (one row
+per variant and transcript, with the family's genotypes and phase sets). PriVA-SV
+writes the same table for its structural variants. Given another callset's partner
+tables (Nextflow `--partner_tables 'GLOB'`, `priva task run --partner-tables A,B`, or
+the key `partner_tables`), BP2 and
+PM3 also pair each variant that is not itself a partner with those partners when the
+two share a transcript (Ensembl ID without version). Phase is decided in this order:
+- a variant inside a deletion the patient carries on one copy is on the other copy;
+- both on a single-copy chromosome is cis;
+- phased genotypes count only within one phase set;
+- otherwise the parents decide.
+
+Those pairs join the table's own pairs, and the column `cross_callset_partners`
+lists them. The partner table is written before BP2 and PM3 on purpose: written
+after the score, each pipeline would wait for the other.
+
 **Review workbook.** After the ACMG step, every family gets `*.filtered.review.xlsx`
 (task `PRIORITIZE_WORKBOOK`): one Excel sheet with all transcript rows of its top-ranked
 variants (`review_workbook_top_variants` in the configuration, 1,000 by default), for
@@ -411,7 +441,7 @@ read `HGNC_ID`.
 | `prioritization/` | Per family and callset: `*.filtered.tsv` ranked transcript rows, `*.filtered.acmg.tsv` evidence matrix and `*.filtered.review.xlsx` review workbook; the mosaic callset's files are named `*.mosaic.filtered.*` |
 | `pipeline_info/` | Input/resource bundle, provenance of each task (family tasks carry the family in the name) and Nextflow execution reports |
 
-`ACMG_criteria` records applied evidence; `ACMG_quant_score` is the posterior under PriVA's ACMG model; `ACMG_class` is its classification. `sort_index` additionally includes control, inheritance, gene-list and expression weighting. Read `variant_rank` with allele/variant identifiers and transcript columns, since several transcript rows can represent one variant. The default `apply_clingen_override: true` uses curated ClinGen criteria in place of PriVA-derived criteria where available. These outputs support evidence review, not a diagnosis by themselves.
+`ACMG_criteria` records applied evidence; `ACMG_quant_score` is the posterior under PriVA's ACMG model; `ACMG_class` is its classification. `sort_index` additionally includes control, inheritance, gene-list and expression weighting. Read `variant_rank` with allele/variant identifiers and transcript columns, since several transcript rows can represent one variant. The default `apply_clingen_override: true` uses curated ClinGen criteria in place of PriVA-derived criteria on the one row of ClinGen's transcript (or the gene's canonical row) where available; column `clingen_verdict` marks that row. These outputs support evidence review, not a diagnosis by themselves.
 
 ## Scientific resources and the PriVA program
 

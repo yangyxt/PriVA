@@ -425,16 +425,24 @@ process PRIORITIZE_ACMG {
     // ranking: the family's gene ranking for its HPO terms (RANK_PHENOTYPE_GENES),
     // or an empty list for a family without HPO terms (or a run without
     // --phenotype_hpo_terms), which ranks as before.
-    tuple val(meta), val(family), path(table, stageAs: 'input.tsv'), path(ranking, stageAs: 'phenotype_gene_ranking/*'), path(bundle, stageAs: 'bundle/*')
+    // partners: other callsets' partner tables for BP2 and PM3 (--partner_tables,
+    // e.g. PriVA-SV's), empty for the mosaic callset; clingen: ClinGen's transcript
+    // and verdict per curated variant (--clingen_targets), or an empty list
+    // (user, 1 December 2026). A family's own callset writes its partner table.
+    tuple val(meta), val(family), path(table, stageAs: 'input.tsv'), path(ranking, stageAs: 'phenotype_gene_ranking/*'), path(partners, stageAs: 'partner_tables/*'), path(clingen, stageAs: 'clingen_targets/*'), path(bundle, stageAs: 'bundle/*')
     output:
     tuple val(meta), val(family), path('result/*.filtered.tsv'), path('result/*.filtered.acmg.tsv'), emit: tables
+    path('result/*.partner.tsv'), optional: true, emit: partners
     path('prioritization-acmg*.provenance.json'), emit: provenance
     script:
     def familyArg = family ? "--family '${family}'" : ''
     def callsetArg = meta.callset ? " --callset '${meta.callset}'" : ''
     def rankingArg = ranking ? " --phenotype-gene-ranking '${ranking}'" : ''
+    def partnerList = partners instanceof List ? partners : [partners]
+    def partnersArg = partners ? " --partner-tables '${partnerList.join(',')}'" : ''
+    def clingenArg = clingen ? " --clingen-targets '${clingen}'" : ''
     """
-    '${meta.priva_binary}' task run --phase prioritization-acmg --bundle bundle ${familyArg}${callsetArg} --table '${table}'${rankingArg} --cpus ${task.cpus}
+    '${meta.priva_binary}' task run --phase prioritization-acmg --bundle bundle ${familyArg}${callsetArg} --table '${table}'${rankingArg}${partnersArg}${clingenArg} --cpus ${task.cpus}
     """
     stub:
     def familyArg = family ? "--family '${family}'" : ''

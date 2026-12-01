@@ -570,15 +570,19 @@ pub(crate) struct RankingOptions<'a> {
     pub(crate) ignore_patient_copies: bool,
     /// Rank only variants in PriVA's scope (user decision, 30 November 2026): a kept row
     /// with a protein change, a splice effect or a 5' UTR effect (VEP consequence,
-    /// `splicing_lof`, `5UTR_lof`), or a SpliceAI score of at least `spliceai_keep_score`
+    /// `splicing_lof`, `5UTR_lof`; a 5' UTR row only with a UTRannotator effect in
+    /// `5UTR_consequence`, user decision of 1 December 2026), or a SpliceAI score of at least `spliceai_keep_score`
     /// (0.5, the SpliceAI authors' recommended cutoff, when that is not set). Intronic,
     /// 3' UTR, synonymous and up- or downstream variants without these go. Python has no
     /// such rule.
     pub(crate) in_scope_only: bool,
 }
 
-/// VEP consequences in PriVA's scope: a protein change, a splice effect, a 5' UTR effect.
-const IN_SCOPE_CONSEQUENCES: [&str; 14] = [
+/// VEP consequences in PriVA's scope: a protein change, a splice effect. A 5' UTR row is in
+/// scope only with a UTRannotator effect (`5UTR_consequence`, such as a uORF start gained or a
+/// uORF frameshift): user, 1 December 2026, "5UTR variants without a predicted effect
+/// shouldnt be the reason to be kept for final ranking".
+const IN_SCOPE_CONSEQUENCES: [&str; 13] = [
     "transcript_ablation",
     "stop_gained",
     "frameshift_variant",
@@ -591,7 +595,6 @@ const IN_SCOPE_CONSEQUENCES: [&str; 14] = [
     "incomplete_terminal_codon_variant",
     "coding_sequence_variant",
     "splice_",
-    "5_prime_UTR",
     "initiator_codon_variant",
 ];
 
@@ -1138,6 +1141,16 @@ fn kept_rows(table: &Table, options: &RankingOptions<'_>) -> Result<Vec<bool>> {
         let consequence = table.column("Consequence")?;
         let splicing = flag_values(table, "splicing_lof");
         let utr5 = flag_values(table, "5UTR_lof");
+        // UTRannotator's effect of a 5' UTR row (empty when it predicts none).
+        let utr_effect: Vec<bool> = match table.column("5UTR_consequence") {
+            Ok(column) => (0..table.rows)
+                .map(|row| match column.cell(row) {
+                    Cell::Text(text) => !matches!(text.trim(), "" | "-" | "." | "nan"),
+                    _ => false,
+                })
+                .collect(),
+            Err(_) => vec![false; table.rows],
+        };
         let scores = spliceai_scores(table)?;
         let cutoff = options.spliceai_keep_score.unwrap_or(0.5);
         let variants = VariantKeys::of(table)?;
@@ -1149,6 +1162,7 @@ fn kept_rows(table: &Table, options: &RankingOptions<'_>) -> Result<Vec<bool>> {
             let effect = match consequence.cell(row) {
                 Cell::Text(text) => {
                     IN_SCOPE_CONSEQUENCES.iter().any(|term| text.contains(term))
+                        || (text.contains("5_prime_UTR") && utr_effect[row])
                         || (listed_added[row]
                             && LISTED_NON_CODING_IN_SCOPE.iter().any(|term| text.contains(term)))
                 }
@@ -1802,14 +1816,15 @@ mod tests {
     #[test]
     fn only_variants_in_scope_are_ranked() {
         // Variant 1: missense; 2: intronic only; 3: intronic with a high SpliceAI score;
-        // 4: 3' UTR with splicing_lof; 5: intronic and 5' UTR on two transcripts.
+        // 4: 3' UTR with splicing_lof; 5: upstream and 5' UTR without a UTRannotator effect;
+        // 6: upstream and 5' UTR with one (a uORF start gained).
         let input = table(vec![
-            ("chrom", texts(&["chr1"; 6])),
-            ("pos", Column::Int(vec![1, 2, 3, 4, 5, 5])),
-            ("ref", texts(&["A"; 6])),
-            ("alt", texts(&["G"; 6])),
-            ("BIOTYPE", texts(&["protein_coding"; 6])),
-            ("SYMBOL", texts(&["G1", "G2", "G3", "G4", "G5", "G5"])),
+            ("chrom", texts(&["chr1"; 8])),
+            ("pos", Column::Int(vec![1, 2, 3, 4, 5, 5, 6, 6])),
+            ("ref", texts(&["A"; 8])),
+            ("alt", texts(&["G"; 8])),
+            ("BIOTYPE", texts(&["protein_coding"; 8])),
+            ("SYMBOL", texts(&["G1", "G2", "G3", "G4", "G5", "G5", "G6", "G6"])),
             (
                 "Consequence",
                 texts(&[
@@ -1817,21 +1832,27 @@ mod tests {
                     "intron_variant",
                     "intron_variant",
                     "3_prime_UTR_variant",
-                    "intron_variant",
+                    "upstream_gene_variant",
+                    "5_prime_UTR_variant",
+                    "upstream_gene_variant",
                     "5_prime_UTR_variant",
                 ]),
             ),
             (
+                "5UTR_consequence",
+                texts(&["", "", "", "", "", "", "", "5_prime_UTR_premature_start_codon_gain_variant"]),
+            ),
+            (
                 "splicing_lof",
-                Column::Bool(vec![false, false, false, true, false, false]),
+                Column::Bool(vec![false, false, false, true, false, false, false, false]),
             ),
             (
                 "SpliceAI_pred_DS_AG",
-                Column::Float(vec![0.0, 0.1, 0.6, 0.0, 0.0, 0.0]),
+                Column::Float(vec![0.0, 0.1, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0]),
             ),
-            ("SpliceAI_pred_DS_AL", Column::Float(vec![0.0; 6])),
-            ("SpliceAI_pred_DS_DG", Column::Float(vec![0.0; 6])),
-            ("SpliceAI_pred_DS_DL", Column::Float(vec![0.0; 6])),
+            ("SpliceAI_pred_DS_AL", Column::Float(vec![0.0; 8])),
+            ("SpliceAI_pred_DS_DG", Column::Float(vec![0.0; 8])),
+            ("SpliceAI_pred_DS_DL", Column::Float(vec![0.0; 8])),
         ]);
         let options = RankingOptions {
             pext_tissues: "",
@@ -1847,12 +1868,12 @@ mod tests {
             in_scope_only: true,
         };
         let keep = kept_rows(&input, &options).unwrap();
-        assert_eq!(keep, vec![true, false, true, true, true, true]);
+        assert_eq!(keep, vec![true, false, true, true, false, false, true, true]);
         let all = RankingOptions {
             in_scope_only: false,
             ..options.clone()
         };
-        assert_eq!(kept_rows(&input, &all).unwrap(), vec![true; 6]);
+        assert_eq!(kept_rows(&input, &all).unwrap(), vec![true; 8]);
     }
 
     #[test]

@@ -207,7 +207,14 @@ pub(crate) fn workbook(
     Ok(())
 }
 
-pub(crate) fn acmg(context: &Context, table: &str, family: Option<&str>) -> Result<()> {
+/// `family_segregation: false` (the family filter's mosaic callset) adds
+/// `--no_family_segregation`: no criterion read from the family's genotypes.
+pub(crate) fn acmg(
+    context: &Context,
+    table: &str,
+    family: Option<&str>,
+    family_segregation: bool,
+) -> Result<()> {
     if !not_empty(table) {
         // ${table%.tsv}.acmg.tsv
         fs::write(
@@ -409,6 +416,9 @@ pub(crate) fn acmg(context: &Context, table: &str, family: Option<&str>) -> Resu
     ] {
         args.extend(extra);
     }
+    if !family_segregation {
+        args.push("--no_family_segregation".to_owned());
+    }
     context.priva("acmg-assign", args)
 }
 
@@ -441,7 +451,7 @@ pub(crate) fn prioritize(
     }
     splicing(context, &table)?;
     utr(context, &table)?;
-    acmg(context, &table, family)
+    acmg(context, &table, family, true)
 }
 
 // ---------------------------------------------------------------------------

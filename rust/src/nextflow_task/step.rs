@@ -92,6 +92,6 @@ pub(super) fn run(options: &Options) -> Result<()> {
         }
         "splicing" => family::splicing(&context, value("table")),
         "utr" => family::utr(&context, value("table")),
-        _ => family::acmg(&context, value("table"), family_id),
+        _ => family::acmg(&context, value("table"), family_id, true),
     }
 }

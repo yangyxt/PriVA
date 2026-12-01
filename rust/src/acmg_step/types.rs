@@ -166,6 +166,11 @@ pub(crate) struct StepArguments {
     /// Rust only (`--clinvar_pm5_index`): the PM5 index of confident pathogenic ClinVar protein
     /// changes that the owner's PM5 rules read (`acmg_pm5_residue_rules`).
     pub(crate) clinvar_pm5_index: Option<String>,
+    /// Rust only (`--no_family_segregation`): for a callset whose genotypes do not show
+    /// segregation, the family filter's mosaic callset (user decision, 30 November 2026):
+    /// PS2, PM6, PP1, PM3, BP2 and BS4 are not given, and the ranking's penalty that reads
+    /// the patients' copies is off.
+    pub(crate) no_family_segregation: bool,
 }
 
 /// The values `infer_query_variant_effect` (gene_mechanism_variants.py, thread

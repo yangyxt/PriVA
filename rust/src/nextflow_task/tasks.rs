@@ -1233,7 +1233,14 @@ pub(crate) fn run(options: &Options) -> Result<()> {
                 )?;
             }
             "prioritization-acmg" => {
-                crate::pipeline_steps::family::acmg(&steps, &input, family.as_deref())?;
+                // The mosaic callset's genotypes do not show segregation (user
+                // decision, 30 November 2026).
+                crate::pipeline_steps::family::acmg(
+                    &steps,
+                    &input,
+                    family.as_deref(),
+                    !mosaic_callset,
+                )?;
             }
             "prioritization-workbook" => {
                 crate::pipeline_steps::family::workbook(

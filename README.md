@@ -316,7 +316,11 @@ with a call DRAGEN tagged as possibly mosaic goes to a second callset,
 person's own DRAGEN FILTER) names `MosaicLowAF` or `MosaicHardQUAL`, or FORMAT
 `MOSAIC` is 1 (the person's own DRAGEN record had INFO `MOSAIC`, "Potential mosaic
 variant"; fill_reference_from_gvcf `--mark-mosaic-calls` writes it). Genotypes stay
-as they are. The mosaic callset goes through the same steps as its own unit, so
+as they are. The mosaic callset goes through the same steps as its own unit, but
+its ACMG step leaves out every criterion read from the family's genotypes (PS2,
+PM6, PP1, PM3, BP2, BS4) and its ranking leaves out the penalty that reads the
+patients' copies (`acmg-assign --no_family_segregation`), since a mosaic call's
+genotype does not show how it segregates. So
 every family gets two ranked tables, `*.FAMILY.filtered.tsv` and
 `*.FAMILY.mosaic.filtered.tsv`, each with its evidence matrix and review workbook.
 Callers that tag no call as mosaic leave the mosaic callset empty.

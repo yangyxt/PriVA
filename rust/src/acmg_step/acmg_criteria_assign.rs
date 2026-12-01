@@ -9,7 +9,10 @@
 //!   `int()` may read, is refused with exit 1. One option is Rust's own: `--clinvar_pm5_index`,
 //!   the index of confident pathogenic ClinVar protein changes the owner's PM5 rules read
 //!   (built by `priva acmg-step acmg_ps1_pm5_known_variant build_pm5_index`); without it the
-//!   step stops at PS1/PM5.
+//!   step stops at PS1/PM5. Another is `--no_family_segregation`, for the family filter's
+//!   mosaic callset: the criteria read from the family's genotypes (PS2, PM6, PP1, PM3, BP2,
+//!   BS4) are not given and the ranking's penalty that reads the patients' copies is off
+//!   (user decision, 30 November 2026).
 //! - `run_step` is `ACMG_criteria_assign` in the script's order: the table read and
 //!   de-duplicated, `vep_consq_interpret`, the AlphaMissense mean scores, the pedigree (with the
 //!   headerless fallback) and its proband, `Gene_avg_AM_score` and `variant_id`, the exact-allele
@@ -83,7 +86,7 @@ enum Kind {
 
 /// The parser's options in the order the script adds them (argparse lists ambiguous
 /// prefixes and missing required options in this order); `true` marks a required one.
-const OPTIONS: [(&str, Kind, bool); 38] = [
+const OPTIONS: [(&str, Kind, bool); 39] = [
     ("anno_table", Kind::Text, true),
     ("am_score_table", Kind::Text, true),
     ("ped_table", Kind::Text, false),
@@ -123,6 +126,8 @@ const OPTIONS: [(&str, Kind, bool); 38] = [
     ("ranking_binary", Kind::Text, false),
     // Rust only: the confident pathogenic ClinVar protein changes PM5's rules read.
     ("clinvar_pm5_index", Kind::Text, false),
+    // Rust only: no criteria from the family's genotypes (the mosaic callset).
+    ("no_family_segregation", Kind::Flag, false),
 ];
 
 /// The argparse usage line under the program name `priva acmg-assign`.
@@ -314,6 +319,7 @@ pub(crate) fn parse_arguments(
         ranking_binary: text("ranking_binary"),
         config: text("config"),
         clinvar_pm5_index: text("clinvar_pm5_index"),
+        no_family_segregation: values.contains_key("no_family_segregation"),
     })
 }
 
@@ -959,18 +965,33 @@ pub(crate) fn run_step(args: &StepArguments, cutoffs: &Cutoffs) -> Result<Table>
         }
     };
 
+    // The mosaic callset: no criterion read from the family's genotypes (user decision,
+    // 30 November 2026). The other criteria and the classification are unchanged.
+    let rows = table.rows;
+    let segregation = |column: Column| {
+        if args.no_family_segregation {
+            zeros(rows)
+        } else {
+            column
+        }
+    };
+    if args.no_family_segregation {
+        eprintln!(
+            "INFO: --no_family_segregation: PS2, PM6, PP1, PM3, BP2 and BS4 are not given, and the ranking does not read the patients' copies"
+        );
+    }
     let criteria: Vec<(&str, Column)> = vec![
         ("PVS1", pvs1),
         ("PS1", ps1),
-        ("PS2", ps2),
+        ("PS2", segregation(ps2)),
         ("PS3", ps3),
         ("PM1", criterion(&pm1, "PM1")?),
         ("PM2", pm2),
-        ("PM3", pm3),
+        ("PM3", segregation(pm3)),
         ("PM4", criterion(&pm4_bp3, "PM4")?),
         ("PM5", criterion(&ps1_pm5, "PM5")?),
-        ("PM6", pm6),
-        ("PP1", criterion(&pp1, "PP1")?),
+        ("PM6", segregation(pm6)),
+        ("PP1", segregation(criterion(&pp1, "PP1")?)),
         ("PP2", criterion(&pp2_bp1, "PP2")?),
         ("PP3", criterion(&pp3_bp4, "PP3")?),
         ("PP5", criterion(&pp5_bp6, "PP5")?),
@@ -978,9 +999,9 @@ pub(crate) fn run_step(args: &StepArguments, cutoffs: &Cutoffs) -> Result<Table>
         ("BS1", bs1),
         ("BS2", criterion(&bs2, "BS2")?),
         ("BS3", criterion(&ps3_bs3, "BS3")?),
-        ("BS4", bs4),
+        ("BS4", segregation(bs4)),
         ("BP1", criterion(&pp2_bp1, "BP1")?),
-        ("BP2", bp2),
+        ("BP2", segregation(bp2)),
         ("BP3", criterion(&pm4_bp3, "BP3")?),
         ("BP4", criterion(&pp3_bp4, "BP4")?),
         ("BP5", bp5),
@@ -1018,6 +1039,7 @@ pub(crate) fn run_step(args: &StepArguments, cutoffs: &Cutoffs) -> Result<Table>
         keep_listed_genes: true,
         // The cutoff is on SpliceAI2's scale; SpliceAI v1 scores keep Python's rows.
         spliceai_keep_score: (*cutoffs == SPLICEAI2).then_some(SPLICEAI2_KEEP_SCORE),
+        ignore_patient_copies: args.no_family_segregation,
     };
     let ranked = sort_and_rank_variants(table, ped.as_ref(), args.fam_name.as_deref(), &options)?;
     write_table(Path::new(&args.anno_table), &ranked)?;
@@ -1202,6 +1224,10 @@ fn parsed_frame(argv: &[String]) -> Result<Table> {
         ("config", text(&parsed.config)),
         ("ranking_binary", text(&parsed.ranking_binary)),
         ("clinvar_pm5_index", text(&parsed.clinvar_pm5_index)),
+        (
+            "no_family_segregation",
+            ObjectValue::Bool(parsed.no_family_segregation),
+        ),
     ];
     let (names, values) = values
         .into_iter()
@@ -1309,6 +1335,7 @@ mod tests {
         assert_eq!(parsed.threads, 10);
         assert_eq!(parsed.gnomad_extreme_rare_threshold, 0.0001);
         assert!(!parsed.ignore_clingen_override);
+        assert!(!parsed.no_family_segregation);
         assert_eq!(parsed.ped_table, None);
         assert_eq!(parsed.pp1_vcf, "");
         let mut args = required_args();
@@ -1323,8 +1350,10 @@ mod tests {
             "fam.ped",
             "--ranking_binary",
             "priva",
+            "--no_family_segregation",
         ]));
         let parsed = parse_arguments(&args).unwrap();
+        assert!(parsed.no_family_segregation);
         assert!(parsed.ignore_clingen_override);
         assert_eq!(parsed.threads, 4);
         assert_eq!(parsed.expected_incidence, 1e-5);

@@ -133,6 +133,7 @@ pub(crate) fn run_harness(function: &str, call: &HarnessCall) -> Result<Table> {
                     call.options.get("keep_listed_genes"),
                     Some(Json::Bool(true))
                 ),
+                ignore_patient_copies: false,
                 spliceai_keep_score: match call.options.get("spliceai_keep_score") {
                     Some(Json::Float(value)) => Some(*value),
                     _ => None,
@@ -562,6 +563,10 @@ pub(crate) struct RankingOptions<'a> {
     /// Keep a variant without a protein-coding row when a row's SpliceAI score is at least
     /// this (see `kept_rows`; `None`: never). Python has no such rule.
     pub(crate) spliceai_keep_score: Option<f64>,
+    /// The ranking does not read the patients' copies: the zygosity, inheritance and
+    /// mechanism compatibility penalty stays off (`--no_family_segregation`, the family
+    /// filter's mosaic callset). Python has no such rule.
+    pub(crate) ignore_patient_copies: bool,
 }
 
 /// The SpliceAI2 score from which a variant without a protein-coding row is kept: between
@@ -1160,7 +1165,10 @@ pub(crate) fn sort_and_rank_variants(
             || (x_locus[row] && copies.female_one_copy[row] && (xd_lof[row] || xd_unresolved[row]));
         let incompatible = predicted_lof[row] && !exact_gof[row] && !compatible;
         high_acmg_lof[row] = quant_values[row] > 0.89;
-        penalty_rows[row] = high_acmg_lof[row] && copies.no_two_copies[row] && incompatible;
+        penalty_rows[row] = !options.ignore_patient_copies
+            && high_acmg_lof[row]
+            && copies.no_two_copies[row]
+            && incompatible;
     }
     let compatibility: Vec<f64> = penalty_rows
         .iter()
@@ -1602,6 +1610,7 @@ mod tests {
             dispensable_gene_list: None,
             phenotype_gene_ranking: None,
             keep_listed_genes: false,
+            ignore_patient_copies: false,
             spliceai_keep_score: None,
         };
         let ranked = sort_and_rank_variants(input.clone(), None, None, &options).unwrap();
@@ -1644,6 +1653,7 @@ mod tests {
             dispensable_gene_list: None,
             phenotype_gene_ranking: None,
             keep_listed_genes: false,
+            ignore_patient_copies: false,
             spliceai_keep_score: None,
         };
         for (chrom, mechanism, proband, sibling, sibling_sex, expected) in cases {
@@ -1677,7 +1687,20 @@ mod tests {
                 &Column::Float(vec![expected]),
                 "{chrom} {proband} {sibling}"
             );
-            // Without a pedigree the penalty stays off.
+            // Without a pedigree, or when the patients' copies are not read (the mosaic
+            // callset), the penalty stays off.
+            let mosaic = RankingOptions {
+                ignore_patient_copies: true,
+                ..options.clone()
+            };
+            let ignored =
+                sort_and_rank_variants(input.clone(), Some(&ped), Some("F1"), &mosaic).unwrap();
+            assert_eq!(
+                ignored
+                    .column("zygosity_inheritance_mechanism_compatibility")
+                    .unwrap(),
+                &Column::Float(vec![1.0])
+            );
             let plain = sort_and_rank_variants(input, None, None, &options).unwrap();
             assert_eq!(
                 plain
@@ -1759,6 +1782,7 @@ mod tests {
             dispensable_gene_list: None,
             phenotype_gene_ranking,
             keep_listed_genes: false,
+            ignore_patient_copies: false,
             spliceai_keep_score: None,
         };
         let rank = |relevant_gene_list, phenotype_gene_ranking| {
@@ -1916,6 +1940,7 @@ mod tests {
                 dispensable_gene_list: None,
                 phenotype_gene_ranking,
                 keep_listed_genes,
+                ignore_patient_copies: false,
                 spliceai_keep_score: score,
             };
             let keep = kept_rows(&input, &options).unwrap();
@@ -1973,6 +1998,7 @@ mod tests {
             dispensable_gene_list: None,
             phenotype_gene_ranking: Some(ranking),
             keep_listed_genes: true,
+            ignore_patient_copies: false,
             spliceai_keep_score: Some(SPLICEAI2_KEEP_SCORE),
         };
         let ranked = sort_and_rank_variants(input.clone(), None, None, &options).unwrap();

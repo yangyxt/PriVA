@@ -381,8 +381,97 @@ fn block_values(o: &Map<String, Value>, end: &str, people: bool, rule: &Rule) ->
     out
 }
 
-fn read_nirvana(path: &str, keep: &HashSet<&str>, rule: &Rule, seen: &mut HashMap<String, Seen>, counts: &mut Tally)
-    -> Res<()> {
+/// gnomAD's own allele of a record, as PriVA reads it for small variants
+/// (gnomAD_joint_AF, _AN, _AF_max, _AN_max and the homozygote count): the
+/// genome and the exome block of the record's own allele added together, as
+/// gnomAD's joint values add its two callsets (privasv 0.27.0, 1 December
+/// 2026; user: STIX first at 50 bases and over, gnomAD's exact-allele value
+/// first below 50, "Yes, as proposed"). The class step reads it for
+/// written-out records under 50 bases.
+///   status    matched (a block whose site passed its filter),
+///             matched_filtered_only (only failed sites; their values, as
+///             gnomAD-SV's own status), no_match (Nirvana has the record
+///             but no block), not_assessed (no Nirvana row; set by run)
+///   af, an    the summed allele count over the summed allele number; a
+///             site in one callset gets that callset's number only (the
+///             other's alleles tested there are not in the JSON)
+///   grpmax    the group of --groups with the highest summed frequency
+///             (gnomAD's grpmax: no founder groups)
+///   hom       allHc summed, when every counted block gives it
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OwnAllele {
+    pub status: &'static str,
+    pub af: Option<f64>,
+    pub an: Option<f64>,
+    pub grpmax_af: Option<f64>,
+    pub grpmax_an: Option<f64>,
+    pub hom: Option<f64>,
+    pub callsets: Vec<&'static str>,
+}
+
+/// The table columns of `OwnAllele`.
+pub const OWN_ALLELE_COLUMNS: [&str; 7] = ["gnomad_allele_status", "gnomad_allele_af", "gnomad_allele_an",
+    "gnomad_allele_grpmax_af", "gnomad_allele_grpmax_an", "gnomad_allele_homozygotes", "gnomad_allele_callsets"];
+
+pub fn own_allele(blocks: &[(&'static str, Map<String, Value>)], groups: &HashSet<String>) -> OwnAllele {
+    if blocks.is_empty() {
+        return OwnAllele { status: "no_match", ..Default::default() };
+    }
+    let failed = |o: &Map<String, Value>| o.get("failedFilter").and_then(Value::as_bool).unwrap_or(false);
+    let passed: Vec<&(&'static str, Map<String, Value>)> = blocks.iter().filter(|(_, o)| !failed(o)).collect();
+    let (status, used) = if passed.is_empty() { ("matched_filtered_only", blocks.iter().collect()) }
+        else { ("matched", passed) };
+    // count and number of one group of one block; a block without the count gets PriVA's
+    let pair = |o: &Map<String, Value>, group: &str| -> Option<(f64, f64)> {
+        let an = at(o, &format!("{}An", group))?;
+        let ac = at(o, &format!("{}Ac", group)).or_else(|| at(o, &format!("{}Af", group)).map(|f| (f * an).round()))?;
+        Some((ac, an))
+    };
+    let summed = |group: &str| -> Option<(f64, f64)> {
+        used.iter().filter_map(|(_, o)| pair(o, group)).fold(None, |s, (c, n)| {
+            let (a, b) = s.unwrap_or((0.0, 0.0));
+            Some((a + c, b + n))
+        })
+    };
+    let all = summed("all");
+    let af = match all {
+        Some((ac, an)) if an > 0.0 => Some(ac / an),
+        _ => used.iter().find_map(|(_, o)| at(o, "allAf")),
+    };
+    let mut names: Vec<&String> = groups.iter().collect();
+    names.sort();
+    let mut best: Option<(f64, f64)> = None;
+    for g in names {
+        if let Some((ac, an)) = summed(g).filter(|(_, n)| *n > 0.0) {
+            if best.is_none_or(|b| ac / an > b.0) {
+                best = Some((ac / an, an));
+            }
+        }
+    }
+    OwnAllele {
+        status,
+        af,
+        an: all.map(|x| x.1),
+        grpmax_af: best.map(|b| b.0),
+        grpmax_an: best.map(|b| b.1),
+        hom: used.iter().map(|(_, o)| at(o, "allHc")).sum::<Option<f64>>(),
+        callsets: used.iter().map(|(n, _)| *n).collect(),
+    }
+}
+
+/// The cells of `OwnAllele` in the order of OWN_ALLELE_COLUMNS; values at
+/// full precision (a count is recovered as frequency times number).
+pub fn own_allele_cells(o: Option<&OwnAllele>) -> Vec<String> {
+    let v = |x: Option<f64>| x.map_or(EMPTY.to_string(), |v| v.to_string());
+    match o {
+        None => std::iter::once("not_assessed".to_string()).chain(std::iter::repeat_n(EMPTY.to_string(), 6)).collect(),
+        Some(o) => vec![o.status.to_string(), v(o.af), v(o.an), v(o.grpmax_af), v(o.grpmax_an), v(o.hom),
+            if o.callsets.is_empty() { EMPTY.to_string() } else { o.callsets.join("+") }],
+    }
+}
+
+fn read_nirvana(path: &str, keep: &HashSet<&str>, rule: &Rule, seen: &mut HashMap<String, Seen>,
+    own: &mut HashMap<String, OwnAllele>, counts: &mut Tally) -> Res<()> {
     let mut t = Tsv::open(path)?;
     let c: Vec<usize> = ["variant_id", "pos", "sv_end", "variant_end", "variant_type"].iter().map(|n| t.col(n))
         .collect::<Res<Vec<_>>>().map_err(|e| format!("{} (write it with --fields {})", e, NIRVANA_FIELDS))?;
@@ -398,14 +487,23 @@ fn read_nirvana(path: &str, keep: &HashSet<&str>, rule: &Rule, seen: &mut HashMa
         }
         counts.add("nirvana_records_read", 1);
         let s = seen.entry(key.to_string()).or_default();
+        let mut gnomad: Vec<(&'static str, Map<String, Value>)> = Vec::new();
         for (source, col, name) in &blocks {
             for o in objects(path, name, optional(&row, *col))? {
                 let failed = o.get("failedFilter").and_then(Value::as_bool).unwrap_or(false);
                 for v in block_values(&o, "Af", false, rule) {
                     s.add(*source, Some(v), failed, rule);
                 }
+                match *source {
+                    2 => gnomad.push(("genome", o)),
+                    3 => gnomad.push(("exome", o)),
+                    _ => {}
+                }
             }
         }
+        let mine = own_allele(&gnomad, &rule.groups);
+        counts.add(format!("gnomad_allele:{}", mine.status), 1);
+        own.insert(key.to_string(), mine);
         let whole = |i: usize| field(&row, c[i]).parse::<i64>().ok();
         let Some(pos) = whole(1) else { continue };
         let end = whole(2).or(whole(3)).unwrap_or(pos);
@@ -480,18 +578,19 @@ pub fn run(a: Args) -> Res<()> {
     }
     let keep: HashSet<&str> = order.iter().map(String::as_str).collect();
     let mut seen: HashMap<String, Seen> = HashMap::new();
+    let mut own: HashMap<String, OwnAllele> = HashMap::new();
     let mut counts = Tally::default();
     if let Some(p) = &a.annotsv {
         read_annotsv(p, &keep, &rule, &mut seen, &mut counts)?;
     }
     if let Some(p) = &a.nirvana_values {
-        read_nirvana(p, &keep, &rule, &mut seen, &mut counts)?;
+        read_nirvana(p, &keep, &rule, &mut seen, &mut own, &mut counts)?;
     }
     let mut out = create(&a.out_table)?;
     let source_columns: Vec<String> = SOURCES.iter().map(|s| format!("paf_{}", s)).collect();
     let header: Vec<&str> = COLUMNS.iter().copied().chain(source_columns.iter().map(String::as_str))
         .chain(["population_failed_filter_max_af", "population_failed_filter_source", "population_test",
-            "population_min_p", "population_min_p_source"]).collect();
+            "population_min_p", "population_min_p_source"]).chain(OWN_ALLELE_COLUMNS).collect();
     put_str(&mut out, &header)?;
     let mut ids = create(&a.out_ids)?;
     let nothing = Seen::default();
@@ -537,6 +636,7 @@ pub fn run(a: Args) -> Res<()> {
         row.extend([four(top_failed.map(|x| x.0)), top_failed.map_or(EMPTY.to_string(), |x| SOURCES[x.1].to_string()),
             a.test.clone(), least_p.map_or(EMPTY.to_string(), |x| format!("{:.4e}", x.0)),
             least_p.map_or(EMPTY.to_string(), |x| SOURCES[x.1].to_string())]);
+        row.extend(own_allele_cells(own.get(id)));
         put(&mut out, &row)?;
     }
     out.flush().map_err(|e| e.to_string())?;
@@ -635,6 +735,34 @@ mod tests {
     }
 
     #[test]
+    fn own_allele_adds_genome_and_exome() {
+        let r = rule();
+        let block = |s: &str| -> Map<String, Value> { serde_json::from_str(s).unwrap() };
+        let genome = block(r#"{"allAf":0.001,"allAn":150000,"allAc":150,"allHc":1,
+            "nfeAf":0.002,"nfeAn":60000,"nfeAc":120,"finAf":0.3,"finAn":10000,"finAc":3000}"#);
+        let exome = block(r#"{"allAf":0.0005,"allAn":1000000,"allAc":500,"allHc":2,
+            "nfeAf":0.0008,"nfeAn":500000,"nfeAc":400,"afrAf":0.004,"afrAn":20000,"afrAc":80}"#);
+        let o = own_allele(&[("genome", genome.clone()), ("exome", exome.clone())], &r.groups);
+        assert_eq!(o.status, "matched");
+        assert_eq!((o.an, o.hom, o.callsets.clone()), (Some(1150000.0), Some(3.0), vec!["genome", "exome"]));
+        assert!((o.af.unwrap() - 650.0 / 1150000.0).abs() < 1e-15);
+        // the highest summed group: afr 80/20000 (the founder group fin does not count)
+        assert_eq!((o.grpmax_af, o.grpmax_an), (Some(0.004), Some(20000.0)));
+        // a failed site counts only when no site passed
+        let mut failed = exome.clone();
+        failed.insert("failedFilter".into(), Value::Bool(true));
+        let o = own_allele(&[("genome", genome.clone()), ("exome", failed.clone())], &r.groups);
+        assert_eq!((o.status, o.an), ("matched", Some(150000.0)));
+        assert_eq!(own_allele(&[("exome", failed)], &r.groups).status, "matched_filtered_only");
+        // a block without the homozygote count: unknown; no block: no_match
+        let mut no_hc = genome;
+        no_hc.remove("allHc");
+        assert_eq!(own_allele(&[("genome", no_hc), ("exome", exome)], &r.groups).hom, None);
+        assert_eq!(own_allele(&[], &r.groups).status, "no_match");
+        assert_eq!(own_allele_cells(None)[0], "not_assessed");
+    }
+
+    #[test]
     fn which_entry_holds_a_record() {
         let mut r = rule();
         // the record's bases are 1001 to 2000
@@ -722,7 +850,13 @@ mod tests {
         assert!(row("I").contains("common_in:nirvana_gnomad_cnv\t0.061917"), "{}", row("I"));
         // above the limit, kept by the test, with the test's chance in the table
         assert!(row("J").contains("\tkept\tassessed_by:nirvana_onekg\t0.052200\tnirvana_onekg\t"), "{}", row("J"));
-        assert!(row("J").ends_with("\tnirvana_onekg") && row("J").contains("\tbinomial\t3."), "{}", row("J"));
+        assert!(row("J").contains("\tnirvana_onekg\tno_match\t.\t.\t.\t.\t.\t.") && row("J").contains("\tbinomial\t3."),
+            "{}", row("J"));
+        // gnomAD's own allele: the genome block alone (no homozygote count given);
+        // F: a failed genome site (its TOPMed site is not gnomAD's); A has no Nirvana row
+        assert!(row("E").ends_with("\tmatched\t0.07\t150000\t0.01\t40000\t.\tgenome"), "{}", row("E"));
+        assert!(row("F").ends_with("\tmatched_filtered_only\t0.3\t150000\t.\t.\t.\tgenome"), "{}", row("F"));
+        assert!(row("A").ends_with("\tnot_assessed\t.\t.\t.\t.\t.\t."), "{}", row("A"));
         assert!(!table.contains("\nZ\t"));
         let c = fs::read_to_string(at("counts.tsv")).unwrap();
         for line in ["records_judged\t10", "kept\t4", "dropped\t6", "above_limit:nirvana_gnomad_sv\t1",

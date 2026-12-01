@@ -437,7 +437,8 @@ workflow {
         // record the population filter kept; only the tests named by
         // --frequency_decide_by (stix) drop a record
         freq = FREQUENCY_FILTER(fb.cohort.join(pf.ids).join(pop).join(st)
-            .join(stSets).join(pf.table), ped, params.frequency_decide_by)
+            .join(stSets).join(pf.table).join(vcfs), ped,
+            params.frequency_decide_by)
         counts = readerCounts.mix(fa.counts, fb.counts, popCounts,
             pf.counts, stSetCounts, freq.counts)
         // the family evidence and the genotypes are those of the cohort
@@ -677,7 +678,7 @@ workflow {
         // this workflow keeps every test: the population filter's
         // verdict again, STIX and the cohort's own families
         freq = FREQUENCY_FILTER(fb.cohort.join(fb.ids).join(collected)
-            .join(st).join(stSets).join(pf.table), ped,
+            .join(st).join(stSets).join(pf.table).join(cat.vcf), ped,
             'stix,gnomad_sv,population_filter,cohort')
         gate = params.gene_gate
             ? file(params.gene_gate, checkIfExists: true) : []

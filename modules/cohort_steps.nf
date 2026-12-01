@@ -216,7 +216,7 @@ process FREQUENCY_FILTER {
     input:
     tuple val(stem), path(cohort), path(ids), path(population), path(stix),
         path(set_vcfs, stageAs: 'sets/*'), val(set_lines),
-        path(population_filter)
+        path(population_filter), path(records_vcf, stageAs: 'records/*')
     path ped
     val decide_by
 
@@ -230,10 +230,13 @@ process FREQUENCY_FILTER {
     def sx = stix ? "--stix \"${stix}\"" : ''
     def ss = set_lines ? '--stix-sets sets.tsv' : ''
     def pf = population_filter ? "--population-filter \"${population_filter}\"" : ''
+    // each record's type, size and notation, for the class step's choice of
+    // frequency source (privasv 0.27.0)
+    def rv = records_vcf ? "--records-vcf \"${records_vcf}\"" : ''
     """
     printf '%s\\n' 'set\trole\tmin_reads\ttypes\tpeople\tvcf' '${set_lines}' > sets.tsv
     privasv frequency --cohort "${cohort}" --keep-ids "${ids}" \\
-        ${pop} ${sx} ${ss} ${pf} --ped "${ped}" \\
+        ${pop} ${sx} ${ss} ${pf} ${rv} --ped "${ped}" \\
         --max-population-af ${params.max_population_af} \\
         --min-group-an ${params.min_group_an} \\
         --max-stix-frequency ${params.max_stix_frequency} \\

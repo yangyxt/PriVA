@@ -1,6 +1,6 @@
 [package]
 name = "privasv"
-version = "0.26.0"
+version = "0.27.0"
 edition = "2021"
 description = "The steps of the TruPath SV, CNV and TR workflows: Nirvana reader, concept tables, filters, criteria and classes"
 

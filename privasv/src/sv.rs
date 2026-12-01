@@ -266,7 +266,81 @@ impl Inh {
 }
 
 // ---- frequency criteria (record level) ----
-pub struct Freq { pub status: String, pub af: Option<f64>, pub an: Option<f64>, pub grp_af: Option<f64>, pub grp_an: Option<f64>, pub hom: Option<f64> }
+/// The values PM2, BA1, BS1 and BS2 read for one record: one source's.
+/// `people`: the source counts people with evidence, not alleles (STIX: af
+/// is the share of people with evidence, an the people assessed); every
+/// limit is then the share of people who carry an allele of that
+/// frequency, 1 - (1 - limit)^2, as in the population and frequency
+/// filters. `hom` and `hom_an`: a homozygote count and the allele number it
+/// came from; STIX gives no genotypes, so with STIX they are gnomAD-SV's.
+pub struct Freq {
+    pub status: String,
+    pub af: Option<f64>,
+    pub an: Option<f64>,
+    pub grp_af: Option<f64>,
+    pub grp_an: Option<f64>,
+    pub hom: Option<f64>,
+    pub hom_an: Option<f64>,
+    pub people: bool,
+    pub source: &'static str,
+}
+
+impl Freq {
+    /// A gnomAD source (gnomAD-SV or gnomAD's own allele): allele counts.
+    pub fn alleles(source: &'static str, status: &str, af: Option<f64>, an: Option<f64>, grp_af: Option<f64>,
+        grp_an: Option<f64>, hom: Option<f64>) -> Freq {
+        Freq { status: status.to_string(), af, an, grp_af, grp_an, hom, hom_an: an, people: false, source }
+    }
+    /// Whether the source has the record: matched, or matched at sites that
+    /// failed their filter.
+    pub fn has_site(&self) -> bool { matches!(self.status.as_str(), "matched" | "matched_filtered_only") }
+    /// PS2 and PM6 ask whether the record is absent from the population:
+    /// no matched site (or a frequency of 0); for STIX, nobody with evidence.
+    pub fn absent_or_unknown(&self) -> bool {
+        if self.people { self.af.is_none_or(|x| x == 0.0) }
+        else { self.status != "matched" || self.af.is_none_or(|x| x == 0.0) }
+    }
+}
+
+/// The source PM2, BA1, BS1 and BS2 read for one record (privasv 0.27.0;
+/// user, 1 December 2026: "STIX frequency should always be prioritized to
+/// be used everywhere possible", then "Yes, as proposed"):
+///   a written-out record under 50 bases: gnomAD's own allele when gnomAD
+///     has it; else STIX when it assessed the record; else gnomAD's own
+///     allele as absent (Nirvana has the record, gnomAD no site); else
+///     gnomAD-SV. STIX counts split and discordant reads, so it misses an
+///     event inside one read (58.5% of gnomAD-common records under 50
+///     bases showed STIX below 0.1%, checked 1 December 2026).
+///   every other record (50 bases or more, symbolic, breakend, size
+///     unknown): STIX when it assessed the record; else gnomAD-SV.
+/// STIX: the pooled sets with role filter (people with evidence among the
+/// people assessed), else the single --stix index. With STIX the
+/// homozygote counts stay gnomAD-SV's.
+pub fn choose_frequency(size: Option<i64>, notation: &str, gnomad_sv: Freq, allele: Option<Freq>,
+    stix: Option<(f64, f64)>) -> Freq {
+    let stix_freq = |people_with: f64, people: f64| Freq {
+        status: "assessed".into(), af: Some(people_with / people), an: Some(people), grp_af: None, grp_an: None,
+        hom: if gnomad_sv.has_site() { gnomad_sv.hom } else { None },
+        hom_an: if gnomad_sv.has_site() { gnomad_sv.an } else { None }, people: true, source: "stix" };
+    let stix = stix.filter(|(_, n)| *n > 0.0);
+    let small = notation == "written_out" && size.is_some_and(|s| s < 50);
+    if small {
+        if let Some(a) = allele.as_ref().filter(|a| a.has_site()) {
+            return Freq::alleles("gnomad_allele", &a.status, a.af, a.an, a.grp_af, a.grp_an, a.hom);
+        }
+        if let Some((k, n)) = stix {
+            return stix_freq(k, n);
+        }
+        if let Some(a) = allele.filter(|a| a.status == "no_match") {
+            return a;
+        }
+        return gnomad_sv;
+    }
+    match stix {
+        Some((k, n)) => stix_freq(k, n),
+        None => gnomad_sv,
+    }
+}
 
 fn num(s: &str) -> Option<f64> { if s.is_empty() || s == "." { None } else { s.parse().ok() } }
 
@@ -285,22 +359,30 @@ pub fn is_exact_gof_effect(sv_effect: &str) -> bool {
 /// A text cell, or "." when empty.
 fn or_dot(s: &str) -> String { if s.is_empty() { ".".to_string() } else { s.to_string() } }
 
-/// PM2, BA1, BS1, BS2 by PriVA's rules on gnomAD-SV (values 0-5) and
-/// a note.
+/// PM2, BA1, BS1, BS2 by PriVA's rules on the record's frequency source
+/// (values 0-5) and a note. With a source that counts people (STIX) every
+/// limit is the share of people that carry an allele of the limit's
+/// frequency, and BA1, with no groups, tests the people of all sets.
 pub fn frequency_criteria(f: &Freq, inh: &Inh, ct: &str, control: Option<(f64, f64)>) -> (u8, u8, u8, u8, String) {
     let t = 1e-4;
     let mut notes = Vec::new();
-    let assessed = matches!(f.status.as_str(), "matched" | "matched_filtered_only" | "no_match");
+    let assessed = matches!(f.status.as_str(), "matched" | "matched_filtered_only" | "no_match" | "assessed");
     if !assessed {
-        notes.push("frequency not assessed: no PM2, BA1, BS1, BS2");
+        notes.push("frequency not assessed: no PM2, BA1, BS1, BS2".to_string());
         return (0, 0, 0, 0, notes.join("; "));
     }
+    notes.push(match (f.people, f.af, f.an) {
+        (true, Some(s), Some(n)) => format!("frequency source: stix ({} of {} people with evidence)",
+            (s * n).round(), n),
+        _ => format!("frequency source: {} ({})", f.source, f.status),
+    });
+    let lim = |x: f64| if f.people { crate::population::people_share_of_allele_frequency(x) } else { x };
     let absent = f.status == "no_match";
     let (af, an, gaf, gan) = if absent { (Some(0.0), None, None, None) } else { (f.af, f.an, f.grp_af, f.grp_an) };
     // PM2
     let a_test = |thr: f64| -> bool {
         if af.is_none() && gaf.is_none() { return true; }
-        let rare = tlow(af, an, thr, 0.01).unwrap_or(false);
+        let rare = tlow(af, an, lim(thr), 0.01).unwrap_or(false);
         let veto = gan.map_or(false, |n| n >= 1.0 / thr) && gaf.map_or(false, |x| x > thr);
         rare && !veto
     };
@@ -309,13 +391,17 @@ pub fn frequency_criteria(f: &Freq, inh: &Inh, ct: &str, control: Option<(f64, f
     let gnomad_absent = af.map_or(true, |x| x <= 1e-7);
     let mut pm2: u8 = if gnomad_absent { 2 } else if supporting { 1 } else { 0 };
     // BA1
-    let ba1 = match tup(gaf, gan, 0.05, 0.01) { Some(b) => b, None => af.map_or(false, |x| x > 0.05) };
+    let ba1 = match tup(gaf, gan, 0.05, 0.01) {
+        Some(b) => b,
+        None if f.people => tup(af, an, lim(0.05), 0.01).unwrap_or(false),
+        None => af.map_or(false, |x| x > 0.05),
+    };
     // BS1, route 1 (disease incidence)
-    let common = match (tup(gaf, gan, t, 0.005), tup(af, an, t, 0.005)) {
-        (None, None) => af.map_or(false, |x| x > t),
+    let common = match (tup(gaf, gan, t, 0.005), tup(af, an, lim(t), 0.005)) {
+        (None, None) => af.map_or(false, |x| x > lim(t)),
         (x, y) => x.unwrap_or(false) || y.unwrap_or(false),
     };
-    let rec_hom = match (an, f.hom) {
+    let rec_hom = match (f.hom_an, f.hom) {
         (Some(an), Some(x)) if an >= 2.0 => {
             let n = (an / 2.0) as u64;
             let x = x.max(0.0) as u64;
@@ -324,7 +410,7 @@ pub fn frequency_criteria(f: &Freq, inh: &Inh, ct: &str, control: Option<(f64, f
         }
         _ => false,
     };
-    let floor = gaf.map_or(false, |x| x > t) || af.map_or(false, |x| x > t);
+    let floor = gaf.map_or(false, |x| x > t) || af.map_or(false, |x| x > lim(t));
     let gs = inh.g_scope();
     let bs1 = match ct {
         "AUTOSOMAL" => (inh.dominant && common && gs && floor) || (inh.recessive && rec_hom && gs && floor),
@@ -333,21 +419,22 @@ pub fn frequency_criteria(f: &Freq, inh: &Inh, ct: &str, control: Option<(f64, f
     };
     if bs1 && pm2 > 0 {
         pm2 = 0;
-        notes.push("PM2 withdrawn by BS1 (disease incidence)");
+        notes.push("PM2 withdrawn by BS1 (disease incidence)".to_string());
     }
     // BS2
     let complete = inh.complete;
     // the cohort's own unaffected people: control_AC > 0, control_nhomalt > 0
     let (control_carrier, control_hom) = control.map_or((false, false), |(ac, hom)| (ac > 0.0, hom > 0.0));
+    // carriers: alleles counted (gnomAD), or people with evidence (STIX)
     let carriers = control_carrier
         || match (af, an) { (Some(af), Some(an)) => af * an > if complete { 3.0 } else { 10.0 }, _ => false };
-    let hom_min = an.map_or(f64::INFINITY, |an| an / 2.0 * if complete { 9e-8 } else { 1e-6 });
+    let hom_min = f.hom_an.map_or(f64::INFINITY, |an| an / 2.0 * if complete { 9e-8 } else { 1e-6 });
     let hom_hemi = control_hom || f.hom.map_or(false, |h| h > hom_min && h > 0.0);
     let single_copy = (ct == "AUTOSOMAL" && inh.dominant && !inh.recessive) || (ct == "Y" && inh.y_linked);
     let bs2 = gs && pm2 == 0 && ((inh.recessive && hom_hemi) || (single_copy && (carriers || hom_hemi)));
     if !inh.known {
         // the reason (no hub row, gene not in the cache, the hub's basis) is the class row's own note
-        notes.push("no inheritance: the inheritance gates of PM2, BS1 and BS2 closed");
+        notes.push("no inheritance: the inheritance gates of PM2, BS1 and BS2 closed".to_string());
     }
     (pm2, if ba1 { 5 } else { 0 }, if bs1 { 3 } else { 0 }, if bs2 { 3 } else { 0 }, notes.join("; "))
 }
@@ -459,9 +546,31 @@ pub fn run(a: Args) -> Res<()> {
     let mut t = Tsv::open(&a.frequency)?;
     let c: Vec<usize> = ["variant_id", "gnomad_sv_status", "gnomad_sv_af", "gnomad_sv_an", "gnomad_sv_grpmax_af",
         "gnomad_sv_grpmax_an", "gnomad_sv_homozygotes"].iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
+    // since privasv 0.27.0: the record's size and notation, gnomAD's own
+    // allele and STIX (pooled sets, else the single index); a table made
+    // before has none of them, and then gnomAD-SV alone is read, as before
+    let opt = |t: &Tsv, names: &[&str]| -> Vec<Option<usize>> { names.iter().map(|n| t.opt_col(n)).collect() };
+    let rc = opt(&t, &["record_size", "record_notation"]);
+    let oc = opt(&t, &crate::population::OWN_ALLELE_COLUMNS);
+    let pc = opt(&t, &["stix_pooled_people", "stix_pooled_people_with_evidence", "stix_samples",
+        "stix_samples_with_evidence"]);
+    let mut sources: HashMap<&'static str, u64> = HashMap::new();
     while let Some(r) = t.row()? {
-        freq.insert(field(&r, c[0]).to_string(), Freq { status: field(&r, c[1]).into(), af: num(field(&r, c[2])),
-            an: num(field(&r, c[3])), grp_af: num(field(&r, c[4])), grp_an: num(field(&r, c[5])), hom: num(field(&r, c[6])) });
+        let at = |i: Option<usize>| i.map_or("", |i| field(&r, i));
+        let n = |i: Option<usize>| num(at(i));
+        let gnomad_sv = Freq::alleles("gnomad_sv", field(&r, c[1]), num(field(&r, c[2])), num(field(&r, c[3])),
+            num(field(&r, c[4])), num(field(&r, c[5])), num(field(&r, c[6])));
+        let allele = oc[0].map(|_| Freq::alleles("gnomad_allele", at(oc[0]), n(oc[1]), n(oc[2]), n(oc[3]), n(oc[4]),
+            n(oc[5])));
+        let stix = match (n(pc[0]), n(pc[1])) {
+            (Some(people), Some(with)) => Some((with, people)),
+            _ => match (n(pc[2]), n(pc[3])) { (Some(people), Some(with)) => Some((with, people)), _ => None },
+        };
+        let size = at(rc[0]).parse::<i64>().ok();
+        let chosen = choose_frequency(size, at(rc[1]), gnomad_sv, allele, stix);
+        let assessed = !matches!(chosen.status.as_str(), "not_assessed" | "" | ".");
+        *sources.entry(if assessed { chosen.source } else { "none" }).or_default() += 1;
+        freq.insert(field(&r, c[0]).to_string(), chosen);
     }
     // criteria rows of the kept records
     let mut crit: HashMap<String, Vec<Crit>> = HashMap::new();
@@ -565,14 +674,15 @@ pub fn run(a: Args) -> Res<()> {
         "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type", "PM1", "PP1", "PM3", "BP2", "PS1", "PM5",
         "PP3", "BP4", "sv_effect", "variant_inheritance", "variant_penetrance", "variant_inheritance_basis",
         "affected_two_copy_carriers", "affected_male_one_copy", "affected_female_one_copy", "variant_condition_ids",
-        "variant_condition_histories"])?;
+        "variant_condition_histories", "frequency_source"])?;
     let mut tally: HashMap<String, u64> = HashMap::new();
     while let Some(r) = e.row()? {
         let id = field(&r, ec[0]).to_string();
         if keep.as_ref().map_or(false, |k| !k.contains(&id)) { continue; }
         let ct = field(&r, ec[2]);
         let f = freq.get(&id);
-        let af_zero = f.map_or(true, |f| f.status != "matched" || f.af.map_or(true, |x| x == 0.0));
+        let af_zero = f.map_or(true, |f| f.absent_or_unknown());
+        let frequency_source = f.map_or("none", |f| if f.status == "not_assessed" { "none" } else { f.source });
         let family = field(&r, ec[1]).to_string();
         let (father, mother) = (field(&r, ec[5]), field(&r, ec[6]));
         let (ps2, pm6) = de_novo(ct, field(&r, ec[3]), field(&r, ec[4]), father, mother, af_zero);
@@ -644,7 +754,8 @@ pub fn run(a: Args) -> Res<()> {
                 field(&r, copy_cols[2]).to_string(),
                 // the conditions that decided the row, for review (user, 30 November 2026)
                 cells.map_or(".".to_string(), |c| or_dot(&c.condition_ids)),
-                cells.map_or(".".to_string(), |c| or_dot(&c.condition_histories))];
+                cells.map_or(".".to_string(), |c| or_dot(&c.condition_histories)),
+                frequency_source.to_string()];
             *tally.entry(format!("class:{}", class(post))).or_default() += 1;
             *tally.entry("rows_with_an_inheritance".into()).or_default() += inh.known as u64;
             *tally.entry("rows_with_pvs1_cleared_as_gain_of_function".into()).or_default() += (exact_gof && cr.pvs1 > 0) as u64;
@@ -666,6 +777,11 @@ pub fn run(a: Args) -> Res<()> {
     v.insert(4, ("controls_table_given".into(), given(&a.controls)));
     v.insert(5, ("pp1_table_given".into(), given(&a.pp1)));
     v.insert(6, ("phase_table_given".into(), given(&a.phase)));
+    let mut by_source: Vec<_> = sources.into_iter().collect();
+    by_source.sort();
+    for (s, n) in by_source {
+        v.push((format!("records_by_frequency_source:{}", s), n.to_string()));
+    }
     write_counts(&a.counts, &v)
 }
 
@@ -772,10 +888,10 @@ mod tests {
         assert_eq!(tlow(Some(0.005), Some(100000.0), 1e-4, 0.01), Some(false));
         assert_eq!(tlow(Some(1e-6), Some(100000.0), 1e-4, 0.01), Some(true));
         let dominant = Inh { dominant: true, mendelian: true, known: true, ..Default::default() };
-        let seen = Freq { status: "matched".into(), af: Some(0.005), an: Some(100000.0), grp_af: Some(0.006), grp_an: Some(50000.0), hom: Some(0.0) };
+        let seen = Freq::alleles("gnomad_sv", "matched", Some(0.005), Some(100000.0), Some(0.006), Some(50000.0), Some(0.0));
         let (pm2, ba1, bs1, bs2, _) = frequency_criteria(&seen, &dominant, "AUTOSOMAL", None);
         assert_eq!((pm2, ba1, bs1, bs2), (0, 0, 3, 3));
-        let rare = Freq { status: "matched".into(), af: Some(1e-5), an: Some(100000.0), grp_af: Some(2e-5), grp_an: Some(50000.0), hom: Some(0.0) };
+        let rare = Freq::alleles("gnomad_sv", "matched", Some(1e-5), Some(100000.0), Some(2e-5), Some(50000.0), Some(0.0));
         let (pm2, ba1, bs1, _, _) = frequency_criteria(&rare, &dominant, "AUTOSOMAL", None);
         assert_eq!((pm2, ba1, bs1), (1, 0, 0));
     }
@@ -792,7 +908,7 @@ mod tests {
     fn controls_phase_rules() {
         // a record gnomAD-SV holds at a frequency that is not rare, in a dominant gene: one control carrier gives BS2
         let dominant = Inh { dominant: true, mendelian: true, known: true, ..Default::default() };
-        let seen = Freq { status: "matched".into(), af: Some(0.00002), an: Some(100000.0), grp_af: Some(0.0006), grp_an: Some(50000.0), hom: Some(0.0) };
+        let seen = Freq::alleles("gnomad_sv", "matched", Some(0.00002), Some(100000.0), Some(0.0006), Some(50000.0), Some(0.0));
         let (pm2, _, _, bs2, _) = frequency_criteria(&seen, &dominant, "AUTOSOMAL", None);
         assert_eq!((pm2, bs2), (0, 0));
         assert_eq!(frequency_criteria(&seen, &dominant, "AUTOSOMAL", Some((1.0, 0.0))).3, 3);
@@ -801,7 +917,7 @@ mod tests {
         assert_eq!(frequency_criteria(&seen, &recessive, "AUTOSOMAL", Some((3.0, 0.0))).3, 0);
         assert_eq!(frequency_criteria(&seen, &recessive, "AUTOSOMAL", Some((3.0, 2.0))).3, 3);
         // PM2 met (absent from gnomAD-SV): no BS2, whatever the controls
-        let absent = Freq { status: "no_match".into(), af: None, an: None, grp_af: None, grp_an: None, hom: None };
+        let absent = Freq::alleles("gnomad_sv", "no_match", None, None, None, None, None);
         assert_eq!(frequency_criteria(&absent, &dominant, "AUTOSOMAL", Some((5.0, 2.0))).3, 0);
         // BP2 and PM3
         assert_eq!(bp2_pm3(&recessive, false, true, 2), (0, 2));
@@ -814,12 +930,59 @@ mod tests {
     #[test]
     fn frequency_rules() {
         let inh = Inh { dominant: true, mendelian: true, known: true, ..Default::default() };
-        let absent = Freq { status: "no_match".into(), af: None, an: None, grp_af: None, grp_an: None, hom: None };
+        let absent = Freq::alleles("gnomad_sv", "no_match", None, None, None, None, None);
         assert_eq!(frequency_criteria(&absent, &inh, "AUTOSOMAL", None).0, 2);
-        let common = Freq { status: "matched".into(), af: Some(0.08), an: Some(100000.0), grp_af: Some(0.1), grp_an: Some(20000.0), hom: Some(400.0) };
+        let common = Freq::alleles("gnomad_sv", "matched", Some(0.08), Some(100000.0), Some(0.1), Some(20000.0), Some(400.0));
         let (pm2, ba1, bs1, _, _) = frequency_criteria(&common, &inh, "AUTOSOMAL", None);
         assert_eq!((pm2, ba1, bs1), (0, 5, 3));
-        let na = Freq { status: "not_assessed".into(), af: None, an: None, grp_af: None, grp_an: None, hom: None };
+        let na = Freq::alleles("gnomad_sv", "not_assessed", None, None, None, None, None);
         assert_eq!(frequency_criteria(&na, &inh, "AUTOSOMAL", None).0, 0);
+    }
+    #[test]
+    fn frequency_source_by_size_and_notation() {
+        let sv = || Freq::alleles("gnomad_sv", "matched", Some(0.02), Some(100000.0), None, None, Some(30.0));
+        let own = |status: &str| Some(Freq::alleles("gnomad_allele", status, Some(0.03), Some(150000.0), None, None,
+            Some(5.0)));
+        let stix = Some((40.0, 3600.0));
+        // 50 bases and over, symbolic, breakend, unknown size: STIX first, then gnomAD-SV
+        for (size, notation) in [(Some(50), "written_out"), (Some(20), "symbolic"), (None, "breakend"),
+            (None, "written_out")] {
+            let f = choose_frequency(size, notation, sv(), own("matched"), stix);
+            assert!(f.people && f.source == "stix" && f.an == Some(3600.0), "{:?} {}", size, notation);
+            // with STIX, the homozygote count stays gnomAD-SV's
+            assert_eq!((f.hom, f.hom_an), (Some(30.0), Some(100000.0)));
+            assert_eq!(choose_frequency(size, notation, sv(), own("matched"), None).source, "gnomad_sv");
+        }
+        // under 50 bases: gnomAD's own allele first, STIX where gnomAD has no site
+        assert_eq!(choose_frequency(Some(49), "written_out", sv(), own("matched"), stix).source, "gnomad_allele");
+        assert_eq!(choose_frequency(Some(49), "written_out", sv(), own("matched_filtered_only"), stix).source,
+            "gnomad_allele");
+        assert_eq!(choose_frequency(Some(30), "written_out", sv(), own("no_match"), stix).source, "stix");
+        let absent = choose_frequency(Some(30), "written_out", sv(), own("no_match"), None);
+        assert_eq!((absent.source, absent.status.as_str()), ("gnomad_allele", "no_match"));
+        assert_eq!(choose_frequency(Some(30), "written_out", sv(), own("not_assessed"), None).source, "gnomad_sv");
+        // STIX with nobody assessed does not count
+        assert_eq!(choose_frequency(Some(500), "written_out", sv(), None, Some((0.0, 0.0))).source, "gnomad_sv");
+    }
+    #[test]
+    fn stix_people_tests() {
+        let dominant = Inh { dominant: true, mendelian: true, known: true, ..Default::default() };
+        let sv = || Freq::alleles("gnomad_sv", "not_assessed", None, None, None, None, None);
+        let stix = |k: f64| choose_frequency(Some(500), "symbolic", sv(), None, Some((k, 3612.0)));
+        // nobody with evidence: absent, PM2 at moderate; and absent for PS2 and PM6
+        assert_eq!(frequency_criteria(&stix(0.0), &dominant, "AUTOSOMAL", None).0, 2);
+        assert!(stix(0.0).absent_or_unknown() && !stix(1.0).absent_or_unknown());
+        // one person of 3,612 cannot show a share below 0.02% (expected 0.72): no PM2
+        assert_eq!(frequency_criteria(&stix(1.0), &dominant, "AUTOSOMAL", None).0, 0);
+        // BA1: tested against 9.75% of people; 9% of people is 4.6% of alleles
+        assert_eq!(frequency_criteria(&stix(325.0), &dominant, "AUTOSOMAL", None).1, 0);
+        assert_eq!(frequency_criteria(&stix(500.0), &dominant, "AUTOSOMAL", None).1, 5);
+        // BS1 on 0.02% of people: 3 people is within chance, 10 is not
+        assert_eq!(frequency_criteria(&stix(3.0), &dominant, "AUTOSOMAL", None).2, 0);
+        assert_eq!(frequency_criteria(&stix(10.0), &dominant, "AUTOSOMAL", None).2, 3);
+        // BS2 on people with evidence: more than 10 (penetrance not complete)
+        let y = Inh { y_linked: true, mendelian: true, known: true, ..Default::default() };
+        let bs2 = |k: f64| frequency_criteria(&stix(k), &y, "Y", None).3;
+        assert_eq!((bs2(10.0), bs2(11.0)), (0, 3));
     }
 }

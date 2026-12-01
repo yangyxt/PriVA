@@ -47,9 +47,22 @@
 //!                 are added (a person may be counted in one of them only;
 //!                 mark the others 'no' in the people tables), so the long
 //!                 reads and the short reads of other people judge together
+//! Since privasv 0.27.0 (1 December 2026; user: "STIX frequency should
+//! always be prioritized to be used everywhere possible", then "Yes, as
+//! proposed": STIX first at 50 bases and over, gnomAD's exact-allele value
+//! first below 50) the table also carries what the class step needs to
+//! choose its frequency source per record:
+//!   record_type, record_size, record_notation  from --records-vcf (the
+//!                 cohort VCF), read as CADD-SV's input reads them; notation
+//!                 written_out, symbolic or breakend; size '.' when the
+//!                 record gives none (a breakend, an insertion of unknown
+//!                 size)
+//!   gnomad_allele_*  gnomAD's own allele (genome and exome added) from the
+//!                 population filter's table; not_assessed without it
 use crate::io::{create, field, put, put_str, read_ids, write_counts, Res, Tsv};
 use crate::ped::Ped;
-use crate::population::{allele_frequency_of_people_share, people_share_of_allele_frequency};
+use crate::population::{allele_frequency_of_people_share, own_allele_cells, people_share_of_allele_frequency,
+    OWN_ALLELE_COLUMNS};
 use crate::sv::upper;
 use crate::vcf::{Rec, Vcf};
 use clap::Args as ClapArgs;
@@ -80,6 +93,10 @@ pub struct Args {
     /// denominator
     #[arg(long)]
     pub ped: String,
+    /// The records' VCF (the cohort VCF): each record's type, size and
+    /// notation for the class step's choice of frequency source
+    #[arg(long)]
+    pub records_vcf: Option<String>,
     /// Drop when the gnomAD-SV frequency (or the highest ancestry-group
     /// frequency with enough alleles) is above this
     #[arg(long, default_value_t = 0.01)]
@@ -133,6 +150,23 @@ pub const COLUMNS: [&str; 19] = [
     "cohort_family_share", "frequency_verdict", "frequency_basis",
     "stix_allele_frequency", "population_basis", "population_max_af", "population_max_source",
 ];
+
+/// The record's own facts, for the class step's choice of frequency source.
+pub const RECORD_COLUMNS: [&str; 3] = ["record_type", "record_size", "record_notation"];
+
+/// A record's type, size and notation (written_out, symbolic, breakend),
+/// read as CADD-SV's input reads type and size; size '.' when the record
+/// gives none.
+pub fn record_facts(r: &Rec) -> [String; 3] {
+    let alt = r.alt();
+    let svtype = r.info("SVTYPE");
+    let iv = crate::cadd_sv::interval(r.chrom(), r.pos() as i64, r.reference(), alt, svtype, r.info("SVLEN"),
+        r.info("END"));
+    let breakend = svtype == Some("BND") || alt.contains('[') || alt.contains(']');
+    let notation = if breakend { "breakend" } else if alt.starts_with('<') { "symbolic" } else { "written_out" };
+    let ty = if breakend { "BND".to_string() } else if iv.sv_type.is_empty() { ".".to_string() } else { iv.sv_type };
+    [ty, iv.size.map_or(".".to_string(), |s| s.to_string()), notation.to_string()]
+}
 
 /// Every indexed sample and the read count of each sample with any
 /// evidence, from one STIX-annotated record (None: STIX did not assess
@@ -366,18 +400,38 @@ pub fn run(a: Args) -> Res<()> {
             stix_value(k as f64 / n as f64) > a.max_stix_frequency
         }
     };
-    // the population filter's verdict, basis, highest value and its source
+    // the population filter's verdict, basis, highest value and its source,
+    // and gnomAD's own allele (a table made before privasv 0.27.0 has none)
     let mut filtered: HashMap<String, [String; 4]> = HashMap::new();
+    let mut own: HashMap<String, Vec<String>> = HashMap::new();
     if let Some(p) = &a.population_filter {
         let mut t = Tsv::open(p)?;
         let c: Vec<usize> = ["variant_id", "population_verdict", "population_basis", "population_max_af",
             "population_max_source"].iter().map(|n| t.col(n)).collect::<Res<Vec<_>>>()?;
+        let oc: Vec<Option<usize>> = OWN_ALLELE_COLUMNS.iter().map(|n| t.opt_col(n)).collect();
         while let Some(row) = t.row()? {
             let verdict = field(&row, c[1]);
             if verdict != "kept" && verdict != "dropped" {
                 return Err(format!("{}: population_verdict '{}' is neither kept nor dropped", p, verdict));
             }
             filtered.insert(field(&row, c[0]).to_string(), std::array::from_fn(|i| field(&row, c[i + 1]).to_string()));
+            if oc[0].is_some() {
+                own.insert(field(&row, c[0]).to_string(),
+                    oc.iter().map(|i| i.map_or(".".to_string(), |i| field(&row, i).to_string())).collect());
+            }
+        }
+    }
+    // each record's type, size and notation
+    let mut facts: HashMap<String, [String; 3]> = HashMap::new();
+    if let Some(p) = &a.records_vcf {
+        let mut v = Vcf::open(p)?;
+        while let Some(line) = v.next_line()? {
+            let r = Rec::parse(&line)?;
+            let id = r.id();
+            if keep.as_ref().is_some_and(|k| !k.contains(&id)) {
+                continue;
+            }
+            facts.insert(id, record_facts(&r));
         }
     }
     let families = Ped::read(&a.ped)?.families.len() as u64;
@@ -420,8 +474,8 @@ pub fn run(a: Args) -> Res<()> {
         .flat_map(|s| SET_COLUMNS.iter().map(move |c| format!("stix_{}_{}", s.name, c)))
         .collect();
     let pooled_columns: &[&str] = if sets.is_empty() { &[] } else { &POOLED_COLUMNS };
-    let columns: Vec<&str> = COLUMNS.iter().copied().chain(set_columns.iter().map(String::as_str))
-        .chain(pooled_columns.iter().copied()).collect();
+    let columns: Vec<&str> = COLUMNS.iter().copied().chain(RECORD_COLUMNS).chain(OWN_ALLELE_COLUMNS)
+        .chain(set_columns.iter().map(String::as_str)).chain(pooled_columns.iter().copied()).collect();
     put_str(&mut out, &columns)?;
     let mut ids = create(&a.out_ids)?;
     let mut tally: HashMap<String, u64> = HashMap::new();
@@ -518,6 +572,13 @@ pub fn run(a: Args) -> Res<()> {
             fams.to_string(), format!("{:.4}", fam_share), verdict.into(),
             if reasons.is_empty() { format!("assessed_by:{}", assessed.join("+")) } else { reasons.join("+") },
             stix_af, from_filter(1), from_filter(2), from_filter(3)];
+        let fact = facts.get(&row[0]);
+        *tally.entry(format!("record_notation:{}", fact.map_or("unknown", |f| f[2].as_str()))).or_default() += 1;
+        row.extend(fact.cloned().unwrap_or_else(|| [".".into(), ".".into(), ".".into()]));
+        match own.get(&row[0]) {
+            Some(cells) => row.extend(cells.iter().cloned()),
+            None => row.extend(own_allele_cells(None)),
+        }
         row.extend(set_values);
         put(&mut out, &row)?;
     }
@@ -560,6 +621,17 @@ mod tests {
 
     fn rec(info: &str) -> String {
         format!("chr1\t100\tSV1\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=900;{}", info)
+    }
+
+    #[test]
+    fn facts_of_a_record() {
+        let facts = |line: &str| record_facts(&Rec::parse(line).unwrap());
+        assert_eq!(facts(&rec("")), ["DEL", "800", "symbolic"]);
+        assert_eq!(facts("chr1\t100\tA\tACGTACGTACGTACGTACGT\tA\t.\tPASS\tSVTYPE=DEL"), ["DEL", "19", "written_out"]);
+        assert_eq!(facts("chr1\t100\tB\tA\tA[chr2:500[\t.\tPASS\tSVTYPE=BND"), ["BND", ".", "breakend"]);
+        // DRAGEN's incomplete insertion: no size
+        assert_eq!(facts("chr1\t100\tC\tA\tACGTNNNNNACGT\t.\tPASS\tSVTYPE=INS"), ["INS", ".", "written_out"]);
+        assert_eq!(facts("chr1\t100\tD\tA\t<INS>\t.\tPASS\tSVTYPE=INS;SVLEN=300"), ["INS", "300", "symbolic"]);
     }
 
     #[test]

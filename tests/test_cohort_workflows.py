@@ -518,7 +518,19 @@ def check_sv_stix_binomial(out):
         ("long", "98", "10"), r
     assert 0.3 < float(r["stix_pooled_p_above_limit"]) < 0.7, r
     assert r["frequency_verdict"] == "kept", r
-    print("sv_workflow with a filtering STIX set and the binomial test: 10 of 98 people is within chance")
+    # each record's type, size and notation, for the class step (privasv 0.27.0)
+    facts = lambda x: (x["record_type"], x["record_size"], x["record_notation"])
+    assert facts(r) == ("DUP", "10000", "symbolic"), r
+    assert facts(rows["SV5"]) == ("BND", ".", "breakend"), rows["SV5"]
+    # a symbolic record STIX assessed: PM2, BA1, BS1 and BS2 read STIX, in people;
+    # 10 of 98 people is within chance at 9.75% of people, so no BA1
+    cls = [x for x in table(os.path.join(out, "Made_Up_SV_SV_Class.tsv")) if x["variant_id"] == "SV8"]
+    assert cls and all(x["frequency_source"] == "stix" and "10 of 98 people" in x["notes"] for x in cls), cls
+    assert all(x["BA1"] == "0" for x in cls), cls
+    c = counts(os.path.join(out, "Made_Up_SV_SV_Class_Counts.tsv"))
+    assert c.get("records_by_frequency_source:stix", "0") != "0", c
+    print("sv_workflow with a filtering STIX set and the binomial test: 10 of 98 people is within chance; "
+          "the class reads STIX")
 
 
 def check_sv_stix_people(out):

@@ -293,11 +293,12 @@ sorted with the genes' relevance to its terms:
    ```
 
    The rankings are published under `phenotype_gene_ranking/FAMILY/`.
-2. The family's ACMG task gives each gene of the ranking
-   `phenotype_gene_index = 1 + 0.2 × clip(1 + log10(share) / 2, 0, 1)`, where
-   `share` is the gene's `total_score` divided by the family's top `total_score`:
-   1.2 for the top gene, 1.1 at a tenth of its score, 1.0 at a hundredth or below
-   and for genes not in the ranking.
+2. The family's ACMG task gives every gene of the ranking a bonus between 1 and 1.2,
+   spread by its `total_score` on a log scale from the ranking's lowest positive score
+   to its top score:
+   `phenotype_gene_index = 1 + 0.2 × (0.01 + 0.99 × (log10(score) − log10(lowest)) / (log10(top) − log10(lowest)))`.
+   The top gene gets 1.2, the lowest-scoring listed gene 1.002, and a gene not in the
+   ranking 1.0 (every gene the HPO ranking lists is a relevant candidate).
 3. A row's sort index is multiplied by the larger of this index and its relevant
    gene list weight (1.2), never by both; the table gains the column
    `phenotype_gene_index`.

@@ -627,22 +627,35 @@ pub(crate) const SPLICEAI2_KEEP_SCORE: f64 = 0.3;
 /// relevant gene list's weight.
 const PHENOTYPE_GENE_TOP_WEIGHT: f64 = 1.2;
 
-/// `phenotype_gene_index` of a gene from its share of the family's top `total_score`:
-/// `1 + 0.2 * clip(1 + log10(share) / 2, 0, 1)`. The top gene gets 1.2, a gene at a tenth
-/// of the top score 1.1, and a gene at a hundredth of it or below 1.0 (no gain).
-fn phenotype_gene_index(share: f64) -> f64 {
-    if share.is_nan() || share <= 0.0 {
-        return 1.0;
-    }
-    let level = (1.0 + share.log10() / 2.0).clamp(0.0, 1.0);
+/// The share of the bonus range the lowest-scoring gene of a ranking keeps, so that every
+/// listed gene gains something over a gene the ranking does not list.
+const PHENOTYPE_GENE_FLOOR: f64 = 0.01;
+
+/// `phenotype_gene_index` of a gene from its `total_score` within the family's ranking (user
+/// decision, 1 December 2026: every gene the HPO ranking lists is a relevant candidate and
+/// gains between 1 and 1.2, spread "by score"): on a log scale from the ranking's lowest
+/// positive score `low` to its top score `top`,
+/// `1 + 0.2 * (0.01 + 0.99 * (log10(score) - log10(low)) / (log10(top) - log10(low)))`.
+/// The top gene gets 1.2 and the lowest-scoring one 1.002; a score of zero or below gets 1.002
+/// too (the gene is listed). It replaces the 16 November design, under which a gene at a
+/// hundredth of the top score or below gained nothing.
+fn phenotype_gene_index(score: f64, low: f64, top: f64) -> f64 {
+    let level = if top <= low || score >= top {
+        1.0
+    } else if score.is_nan() || score <= low {
+        0.0
+    } else {
+        (score.log10() - low.log10()) / (top.log10() - low.log10())
+    };
+    let level = PHENOTYPE_GENE_FLOOR + (1.0 - PHENOTYPE_GENE_FLOOR) * level;
     1.0 + (PHENOTYPE_GENE_TOP_WEIGHT - 1.0) * level
 }
 
 /// The phenotype gene bonus of each gene in a gene ranking table written by
 /// `hpo-gene-ranking rank-genes` (`<sample>.gene_ranked.tsv`) for the proband's HPO terms:
-/// `phenotype_gene_index` of `total_score / top`, where `top` is the largest `total_score`
-/// of the table. A gene listed twice keeps its larger bonus; a table whose top score is not
-/// above zero gives no gene a gain. This is a Rust-only revision of the ranking.
+/// `phenotype_gene_index` of its `total_score` between the table's lowest positive and
+/// largest `total_score`. A gene listed twice keeps its larger bonus; a table whose top score
+/// is not above zero gives no gene a gain. This is a Rust-only revision of the ranking.
 fn phenotype_gene_indices(path: &str) -> Result<HashMap<String, f64>> {
     let options = ReadOptions {
         all_text: true,
@@ -680,10 +693,15 @@ fn phenotype_gene_indices(path: &str) -> Result<HashMap<String, f64>> {
         top = top.max(score);
         genes.push((symbol.to_owned(), score));
     }
+    let low = genes
+        .iter()
+        .map(|(_, score)| *score)
+        .filter(|score| *score > 0.0)
+        .fold(f64::INFINITY, f64::min);
     let mut indices = HashMap::with_capacity(genes.len());
     for (symbol, score) in genes {
         let index = if top > 0.0 {
-            phenotype_gene_index(score / top)
+            phenotype_gene_index(score, low, top)
         } else {
             1.0
         };
@@ -1937,16 +1955,18 @@ mod tests {
     }
 
     #[test]
-    fn phenotype_gene_index_follows_the_share_of_the_top_score() {
+    fn phenotype_gene_index_spreads_every_listed_gene_by_score() {
         let close = |value: f64, expected: f64| (value - expected).abs() < 1e-12;
-        assert_eq!(phenotype_gene_index(1.0), 1.2);
-        assert!(close(phenotype_gene_index(0.1), 1.1));
-        assert!(close(phenotype_gene_index(10f64.powf(-0.5)), 1.15));
-        assert!(close(phenotype_gene_index(10f64.powf(-1.5)), 1.05));
-        assert_eq!(phenotype_gene_index(0.01), 1.0);
-        assert_eq!(phenotype_gene_index(0.0001), 1.0);
-        assert_eq!(phenotype_gene_index(0.0), 1.0);
-        assert_eq!(phenotype_gene_index(f64::NAN), 1.0);
+        // the ranking's scores run from 0.001 to 10: four steps of ten
+        let (low, top) = (0.001, 10.0);
+        assert!(close(phenotype_gene_index(top, low, top), 1.2));
+        assert!(close(phenotype_gene_index(low, low, top), 1.002));
+        assert!(close(phenotype_gene_index(0.1, low, top), 1.0 + 0.2 * (0.01 + 0.99 * 0.5)));
+        assert!(close(phenotype_gene_index(1.0, low, top), 1.0 + 0.2 * (0.01 + 0.99 * 0.75)));
+        // listed with a score of zero: the lowest bonus, still above a gene not listed
+        assert!(close(phenotype_gene_index(0.0, low, top), 1.002));
+        // one gene, or every gene with the same score: all at the top
+        assert!(close(phenotype_gene_index(2.0, 2.0, 2.0), 1.2));
     }
 
     fn floats(table: &Table, name: &str) -> Vec<f64> {
@@ -2029,16 +2049,18 @@ mod tests {
         assert!(!plain.has_column("phenotype_gene_index"));
         let plain_index = floats(&plain, "sort_index");
 
-        // With it: G2 gains 1.2 (the larger of its two rows), G1 nothing, so G2 goes first.
+        // With it: G2 gains 1.2 (the larger of its two rows), G1 (the ranking's lowest score)
+        // only 1.002, so G2 goes first.
         let bonus = rank(None, Some(ranking)).unwrap();
         assert_eq!(
             bonus.column("variant_id").unwrap(),
             &texts(&["2:3:C-G", "1:5:A-T"])
         );
-        assert_eq!(floats(&bonus, "phenotype_gene_index"), vec![1.2, 1.0]);
+        let indices = floats(&bonus, "phenotype_gene_index");
+        assert!((indices[0] - 1.2).abs() < 1e-12 && (indices[1] - 1.002).abs() < 1e-12);
         let bonus_index = floats(&bonus, "sort_index");
         assert!((bonus_index[0] - plain_index[1] * 1.2).abs() < 1e-12);
-        assert!((bonus_index[1] - plain_index[0]).abs() < 1e-12);
+        assert!((bonus_index[1] - plain_index[0] * 1.002).abs() < 1e-12);
 
         // With a relevant gene list too: each row gains the larger weight, never both.
         let both = rank(Some(relevant), Some(ranking)).unwrap();
@@ -2047,7 +2069,8 @@ mod tests {
             &texts(&["1:5:A-T", "2:3:C-G"])
         );
         assert_eq!(floats(&both, "relevant_gene_index"), vec![1.2, 1.0]);
-        assert_eq!(floats(&both, "phenotype_gene_index"), vec![1.0, 1.2]);
+        let both_indices = floats(&both, "phenotype_gene_index");
+        assert!((both_indices[0] - 1.002).abs() < 1e-12 && (both_indices[1] - 1.2).abs() < 1e-12);
         let both_index = floats(&both, "sort_index");
         assert!((both_index[0] - plain_index[0] * 1.2).abs() < 1e-12);
         assert!((both_index[1] - plain_index[1] * 1.2).abs() < 1e-12);

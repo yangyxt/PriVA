@@ -360,7 +360,7 @@ process SV_PHASE {
         ? "--small-variants small/* --small-variant-gene-column \"${params.small_variant_gene_column}\"" : ''
     """
     privasv sv-phase --class class/* --vcf vcf/* --ped "${ped}" ${small} \\
-        --partner-pvs1-min ${params.phase_partner_pvs1_min} \\
+        --partner-min-strength ${params.phase_partner_min_strength} \\
         --out "${name}_SV_Phase.tsv" \\
         --counts "${name}_SV_Phase_Counts.tsv"
     """

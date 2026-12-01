@@ -23,19 +23,21 @@
 //!     genotype is written with '|' gets no phase at all.
 //!
 //! What is new for SV records:
-//!   - "pathogenic" is PVS1 at strong or very strong (--partner-pvs1-min,
-//!     3; user, 1 December 2026: "I guess PVS1 should be required for at
-//!     least 3 (strong)"), or PS3. PriVA's own mask takes PVS1 at any
-//!     strength: written in May 2025 when PVS1 was yes or no, it was not
-//!     changed when PVS1 became graded 0 to 4 in June 2025. PriVA's mask
-//!     also takes a loss-of-function flag or PS1 with PS3; PS3 alone here
-//!     is my choice of 24 November 2026, made when SV rows had no PS1;
-//!   - small variants keep PriVA's own is_pathogenic, read as written;
+//!   - "pathogenic", for SV rows and small variants alike, is PVS1, PS1 or
+//!     PS3 at strong or very strong (--partner-min-strength, 3; user, 1
+//!     December 2026: "PS3 >= 3 | PS1 >= 3 | PVS1 >= 3, I guess this logic
+//!     is fine to define pathogenic used for BP2 and PM3."). It replaces
+//!     PriVA's own mask (a loss-of-function flag, PS1 & PS3, or PVS1 at any
+//!     strength: written in May 2025 when the three were yes or no, never
+//!     changed when PriVA graded them 0 to 4 in June 2025), so PriVA's
+//!     is_pathogenic column is no longer read. A small variant's strengths
+//!     come from its ACMG_criteria text, read as PriVA's
+//!     translate_strength_level reads it;
 //!   - the SV records of all cohort files phase against each other (give
 //!     every class table and every VCF), and, with --small-variants, against
 //!     the pathogenic small variants of the same people. A small-variant
 //!     table is PriVA's family table: variant_id, chrom, the gene column
-//!     (SYMBOL), is_pathogenic, and one genotype column per person;
+//!     (SYMBOL), ACMG_criteria, and one genotype column per person;
 //!   - the gene of an SV record is the gene of its class row;
 //!   - a carrier call that failed its filter is read as missing, as in the
 //!     family step; a genotype PriVA would stop on (one allele on an
@@ -68,10 +70,11 @@ pub struct Args {
     /// Read carrier calls that failed their filter as called
     #[arg(long)]
     pub keep_failed_calls: bool,
-    /// The lowest PVS1 strength (1 supporting, 2 moderate, 3 strong, 4 very
-    /// strong) that makes an SV row a pathogenic partner (user, 1 December 2026)
+    /// The lowest strength of PVS1, PS1 or PS3 (1 supporting, 2 moderate, 3
+    /// strong, 4 very strong) that makes an SV row or a small variant a
+    /// pathogenic partner (user, 1 December 2026)
     #[arg(long, default_value_t = 3)]
-    pub partner_pvs1_min: u8,
+    pub partner_min_strength: u8,
     #[arg(long)]
     pub out: String,
     #[arg(long)]
@@ -203,8 +206,8 @@ struct Record {
     gts: Vec<String>,
 }
 
-/// A pathogenic small variant of one family table (PriVA's is_pathogenic
-/// flag): a partner of BP2 and PM3.
+/// A pathogenic small variant of one family table (PVS1, PS1 or PS3 at
+/// the partner strength): a partner of BP2 and PM3.
 struct Small {
     id: String,
     chrom: String,
@@ -215,17 +218,50 @@ fn truth(text: &str) -> bool {
     matches!(text.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "1.0")
 }
 
+/// The strength of one criterion in PriVA's ACMG_criteria text, as PriVA's
+/// translate_strength_level reads it (acmg_scoring/translate_strength_level.rs):
+/// 0 when absent; the bare name is the default strength of its second letter
+/// (V 4, S 3, M 2, P 1, A 5); else the first ';'-separated entry starting
+/// with the name gives its strength after '_' (Supporting 1, Moderate 2,
+/// Strong 3, Very Strong or Very 4, Stand Alone, Stand or Standalone 5).
+pub fn criterion_strength(name: &str, summary: &str) -> Res<u8> {
+    if summary.is_empty() || summary == "." || !summary.contains(name) {
+        return Ok(0);
+    }
+    let entries: Vec<&str> = summary.split(';').collect();
+    if entries.contains(&name) {
+        return match name.chars().nth(1) {
+            Some('V') => Ok(4),
+            Some('S') => Ok(3),
+            Some('M') => Ok(2),
+            Some('P') => Ok(1),
+            Some('A') => Ok(5),
+            _ => Err(format!("criterion name {} has no strength letter", name).into()),
+        };
+    }
+    let Some(entry) = entries.iter().find(|e| e.starts_with(name)) else { return Ok(0) };
+    match entry.split('_').nth(1) {
+        Some("Supporting") => Ok(1),
+        Some("Moderate") => Ok(2),
+        Some("Strong") => Ok(3),
+        Some("Very Strong") | Some("Very") | Some("VeryStrong") => Ok(4),
+        Some("Stand Alone") | Some("Stand") | Some("Standalone") => Ok(5),
+        other => Err(format!("criterion {}: strength {:?} in '{}' is not one of PriVA's", name, other, entry).into()),
+    }
+}
+
 fn named(id: &str) -> Option<&str> {
     if id.is_empty() || id == "0" { None } else { Some(id) }
 }
 
 pub fn run(a: Args) -> Res<()> {
-    if !(1..=4).contains(&a.partner_pvs1_min) {
-        return Err("partner_pvs1_min must be 1 (supporting) to 4 (very strong)".into());
+    let min = a.partner_min_strength;
+    if !(1..=4).contains(&min) {
+        return Err("partner_min_strength must be 1 (supporting) to 4 (very strong)".into());
     }
     let ped = Ped::read(&a.ped)?;
     let mut counts = Tally::default();
-    counts.add(&format!("partner_pvs1_min_{}", a.partner_pvs1_min), 1);
+    counts.add(format!("partner_min_strength_{}", min), 1);
     // family -> gene -> (record, pathogenic); and the rows to write, in table order. Since privasv 0.17.0 the
     // class table has one row per record, transcript and family: a record is kept once per gene, pathogenic when
     // any of its rows of the gene is
@@ -235,12 +271,13 @@ pub fn run(a: Args) -> Res<()> {
     let mut wanted: HashSet<String> = HashSet::new();
     for path in &a.class {
         let mut t = Tsv::open(path)?;
-        let c: Vec<usize> = ["variant_id", "family", "gene_name", "PVS1", "PS3"].iter().map(|n| t.col(n))
+        let c: Vec<usize> = ["variant_id", "family", "gene_name", "PVS1", "PS1", "PS3"].iter().map(|n| t.col(n))
             .collect::<Res<Vec<_>>>()?;
         while let Some(r) = t.row()? {
             let number = |i: usize| field(&r, c[i]).parse::<u8>().unwrap_or(0);
-            let pathogenic = number(3) >= a.partner_pvs1_min || number(4) != 0;
-            counts.add("class_rows_pvs1_below_partner_min", (number(3) != 0 && number(3) < a.partner_pvs1_min) as u64);
+            let pathogenic = [3, 4, 5].iter().any(|i| number(*i) >= min);
+            counts.add("class_rows_below_partner_strength",
+                ([3, 4, 5].iter().any(|i| number(*i) != 0) && !pathogenic) as u64);
             let (id, family, gene) = (field(&r, c[0]).to_string(), field(&r, c[1]).to_string(), field(&r, c[2]));
             counts.add("class_rows", 1);
             counts.add("class_rows_pathogenic", pathogenic as u64);
@@ -280,14 +317,18 @@ pub fn run(a: Args) -> Res<()> {
     }
     counts.add("classed_records_found_in_a_vcf", records.len() as u64);
     counts.add("classed_records_not_in_a_vcf", wanted.iter().filter(|id| !records.contains_key(*id)).count() as u64);
-    // small variants: family -> gene -> PriVA's pathogenic ones (is_pathogenic), BP2's and PM3's partners
+    // small variants: family -> gene -> the pathogenic ones (PVS1, PS1 or PS3 at the partner strength, from
+    // ACMG_criteria), BP2's and PM3's partners. PriVA's is_pathogenic is only counted against it, when present
     let mut small: HashMap<String, HashMap<String, Vec<Small>>> = HashMap::new();
     counts.add("small_variant_tables", a.small_variants.len() as u64);
     counts.add("small_variants_pathogenic", 0);
+    counts.add("small_variant_rows_priva_flag_but_below_partner_strength", 0);
+    counts.add("small_variant_rows_partner_without_priva_flag", 0);
     for path in &a.small_variants {
         let mut t = Tsv::open(path)?;
-        let (ci, cc, cg, cp) = (t.col("variant_id")?, t.col("chrom")?, t.col(&a.small_variant_gene_column)?,
-            t.col("is_pathogenic")?);
+        let (ci, cc, cg, ca) = (t.col("variant_id")?, t.col("chrom")?, t.col(&a.small_variant_gene_column)?,
+            t.col("ACMG_criteria")?);
+        let priva_flag = t.col("is_pathogenic").ok();
         let people: Vec<(usize, String)> = t.header.iter().enumerate()
             .filter(|(_, name)| ped.person(name).is_some()).map(|(i, n)| (i, n.clone())).collect();
         let families: HashSet<String> = people.iter().filter_map(|(_, id)| ped.person(id)).map(|p| p.family.clone()).collect();
@@ -297,7 +338,17 @@ pub fn run(a: Args) -> Res<()> {
         }
         let family = families.into_iter().next().unwrap_or_default();
         while let Some(r) = t.row()? {
-            if !truth(field(&r, cp)) {
+            let summary = field(&r, ca);
+            let mut pathogenic = false;
+            for name in ["PVS1", "PS1", "PS3"] {
+                pathogenic |= criterion_strength(name, summary).map_err(|e| format!("{}: {}", path, e))? >= min;
+            }
+            if let Some(cp) = priva_flag {
+                let flagged = truth(field(&r, cp));
+                counts.add("small_variant_rows_priva_flag_but_below_partner_strength", (flagged && !pathogenic) as u64);
+                counts.add("small_variant_rows_partner_without_priva_flag", (pathogenic && !flagged) as u64);
+            }
+            if !pathogenic {
                 continue;
             }
             let gene = field(&r, cg);
@@ -442,25 +493,30 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let f = |n: &str| dir.join(n).to_string_lossy().into_owned();
         fs::write(f("ped"), "F1 child father mother 2 2\nF1 father 0 0 1 1\nF1 mother 0 0 2 1\nF2 solo 0 0 1 2\n").unwrap();
-        let head = "variant_id\tfamily\tgene_name\tPVS1\tPS3\n";
+        let head = "variant_id\tfamily\tgene_name\tPVS1\tPS1\tPS3\n";
         // G1: LOF from the father (pathogenic), VUS from the mother: trans. G2: a VUS with a pathogenic small variant
         // from the same parent: cis. G3: a VUS alone. F2 has no parents and unphased genotypes. Since privasv 0.17.0
         // one class row per transcript: VUS also touches G4, where it has no partner, and LOF has two G1 rows
         // MOD: PVS1 moderate (2), from the father as LOF; below the partner minimum 3 it is no partner and gets a phase
-        fs::write(f("class.tsv"), format!("{}LOF\tF1\tG1\t4\t0\nLOF\tF1\tG1\t0\t0\nVUS\tF1\tG1\t0\t0\nVUS\tF1\tG4\t0\t0\n\
-            VUS2\tF1\tG2\t0\t0\nALONE\tF1\tG3\t0\t0\nLOF\tF2\tG1\t4\t0\nVUS\tF2\tG1\t0\t0\nMOD\tF1\tG1\t2\t0\n", head)).unwrap();
+        // SAA: PS1 strong (3) alone in G5, a partner by the user's rule
+        fs::write(f("class.tsv"), format!("{}LOF\tF1\tG1\t4\t0\t0\nLOF\tF1\tG1\t0\t0\t0\nVUS\tF1\tG1\t0\t0\t0\nVUS\tF1\tG4\t0\t0\t0\n\
+            VUS2\tF1\tG2\t0\t0\t0\nALONE\tF1\tG3\t0\t0\t0\nLOF\tF2\tG1\t4\t0\t0\nVUS\tF2\tG1\t0\t0\t0\nMOD\tF1\tG1\t2\t0\t0\n\
+            SAA\tF1\tG5\t0\t3\t0\n", head)).unwrap();
         fs::write(f("in.vcf"), "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tchild\tfather\tmother\tsolo\n\
             chr1\t100\tLOF\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=200\tGT\t0/1\t0/1\t0/0\t0/1\n\
             chr1\t1000\tMOD\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=1100\tGT\t0/1\t0/1\t0/0\t0/0\n\
             chr1\t300\tVUS\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=400\tGT\t0/1\t0/0\t0/1\t0/1\n\
             chr2\t500\tVUS2\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=600\tGT\t0/1\t0/0\t0/1\t0/0\n\
             chr3\t700\tALONE\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=800\tGT\t0/1\t0/1\t0/0\t0/0\n").unwrap();
-        fs::write(f("small.tsv"), "variant_id\tchrom\tSYMBOL\tis_pathogenic\tchild\tfather\tmother\n\
-            chr2:900:A-T\tchr2\tG2\tTrue\t0/1:30\t0/0:40\t0/1:35\n\
-            chr2:950:C-G\tchr2\tG2\tFalse\t0/1:30\t0/1:40\t0/0:35\n").unwrap();
+        // small variants: PVS1 at its default strength (very strong) is a partner; PS3 moderate is not, though PriVA
+        // flags it; a PM2-only variant is neither
+        fs::write(f("small.tsv"), "variant_id\tchrom\tSYMBOL\tACMG_criteria\tis_pathogenic\tchild\tfather\tmother\n\
+            chr2:900:A-T\tchr2\tG2\tPVS1;PM2_Supporting\tTrue\t0/1:30\t0/0:40\t0/1:35\n\
+            chr2:950:C-G\tchr2\tG2\tPS3_Moderate;PM2_Supporting\tTrue\t0/1:30\t0/1:40\t0/0:35\n\
+            chr2:970:G-A\tchr2\tG2\tPM2_Supporting\tFalse\t0/1:30\t0/1:40\t0/0:35\n").unwrap();
         let args = |min: u8, out: &str, counts: &str| Args { class: vec![f("class.tsv")], vcf: vec![f("in.vcf")], ped: f("ped"),
             small_variants: vec![f("small.tsv")], small_variant_gene_column: "SYMBOL".into(),
-            keep_failed_calls: false, partner_pvs1_min: min, out: f(out), counts: f(counts) };
+            keep_failed_calls: false, partner_min_strength: min, out: f(out), counts: f(counts) };
         assert!(run(args(0, "bad.tsv", "bad_counts.tsv")).is_err());
         run(args(3, "out.tsv", "counts.tsv")).unwrap();
         let out = fs::read_to_string(f("out.tsv")).unwrap();
@@ -476,16 +532,27 @@ mod tests {
         assert_eq!(row("VUS", "F2", "G1"), "VUS\tF2\tG1\tno\t0\t0\t.");
         // PVS1 moderate is below the minimum 3: no partner itself, and in cis with LOF (both from the father)
         assert_eq!(row("MOD", "F1", "G1"), "MOD\tF1\tG1\tno\t1\t0\tcis:sv:LOF");
+        assert!(row("SAA", "F1", "G5").starts_with("SAA\tF1\tG5\tyes\t"), "{}", out);
         let counts = fs::read_to_string(f("counts.tsv")).unwrap();
         for line in ["families_assessed\t1", "families_without_parents_or_phased_genotypes\t1", "small_variants_pathogenic\t1",
             "rows_in_trans_with_a_pathogenic_variant\t1", "rows_in_cis_with_a_pathogenic_variant\t2",
-            "class_rows_pvs1_below_partner_min\t1", "partner_pvs1_min_3\t1"] {
+            "class_rows_below_partner_strength\t1", "partner_min_strength_3\t1",
+            "small_variant_rows_priva_flag_but_below_partner_strength\t1", "small_variant_rows_partner_without_priva_flag\t0"] {
             assert!(counts.lines().any(|l| l == line), "{} not in\n{}", line, counts);
         }
-        // with PriVA's own minimum (any strength) MOD is a partner and gets no phase
+        // with the minimum 1 (any strength) MOD is a partner and gets no phase
         run(args(1, "out1.tsv", "counts1.tsv")).unwrap();
         let out1 = fs::read_to_string(f("out1.tsv")).unwrap();
         assert!(out1.lines().any(|l| l.starts_with("MOD\tF1\tG1\tyes\t0\t0\t")), "{}", out1);
+        // PriVA's strength text, read as translate_strength_level reads it
+        assert_eq!(criterion_strength("PVS1", "PVS1;PM2_Supporting").unwrap(), 4);
+        assert_eq!(criterion_strength("PVS1", "PVS1_Strong;PM2").unwrap(), 3);
+        assert_eq!(criterion_strength("PS3", "PS3_Moderate").unwrap(), 2);
+        assert_eq!(criterion_strength("PS1", "PM2;PS1").unwrap(), 3);
+        assert_eq!(criterion_strength("PS3", "PS3_Very Strong").unwrap(), 4);
+        assert_eq!(criterion_strength("PS1", "PM2_Supporting").unwrap(), 0);
+        assert_eq!(criterion_strength("PS1", "").unwrap(), 0);
+        assert!(criterion_strength("PS3", "PS3_Odd").is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

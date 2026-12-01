@@ -28,8 +28,11 @@
 //!     x dispensable_gene_index 0.9 for a gene of --dispensable-genes
 //!     x gene bonus             the larger of 1.2 for a gene of
 //!                              --relevant-genes and the phenotype index
-//!                              1 + 0.2 x clip(1 + log10(score / top) / 2,
-//!                              0, 1) from the family's phenotype gene
+//!                              (since 0.28.0, PriVA 531200a5: every gene
+//!                              the ranking lists, 1.002 at its lowest
+//!                              positive score to 1.2 at its top, on a log
+//!                              scale; see phenotype_index) from the
+//!                              family's phenotype gene
 //!                              ranking (a .gene_ranked.tsv of priva
 //!                              hpo-gene-ranking in --phenotype-genes-dir
 //!                              or one folder below it, named by the
@@ -218,12 +221,30 @@ pub fn control_common(ac: Option<f64>, an: Option<f64>, af: Option<f64>, nhomalt
     (true, (1.0 - bound).clamp(0.01, 0.5))
 }
 
-/// PriVA's phenotype gene index from a gene's score and the family's top score.
-pub fn phenotype_index(score: f64, top: f64) -> f64 {
-    if !(score > 0.0 && top > 0.0) {
+/// PriVA's phenotype gene index (PriVA 531200a5, phenotype_gene_index; user,
+/// 1 December 2026: "Any gene found related to the HPOs are considered a
+/// relevant candidate ... All these genes should have a ranking bonus ranged
+/// from 1 to 1.2", then "By score"): a gene the family's ranking lists, on a
+/// log scale from the ranking's lowest positive score `low` to its top score
+/// `top`, 1 + 0.2 x (0.01 + 0.99 x (log10(score) - log10(low)) /
+/// (log10(top) - log10(low))). The top gene 1.2; the lowest-scoring gene, and
+/// a listed gene with a score of zero or below, 1.002; top equal to low 1.2;
+/// a ranking whose top is not above zero 1.0. A gene the ranking does not
+/// list keeps 1.0 (the caller). Before privasv 0.28.0 the index was
+/// 1 + 0.2 x clip(1 + log10(score / top) / 2, 0, 1): nothing at a hundredth of
+/// the top score or below.
+pub fn phenotype_index(score: f64, low: f64, top: f64) -> f64 {
+    if top.is_nan() || top <= 0.0 {
         return 1.0;
     }
-    1.0 + 0.2 * (1.0 + (score / top).log10() / 2.0).clamp(0.0, 1.0)
+    let level = if top <= low || score >= top {
+        1.0
+    } else if score.is_nan() || score <= low {
+        0.0
+    } else {
+        (score.log10() - low.log10()) / (top.log10() - low.log10())
+    };
+    1.0 + 0.2 * (0.01 + 0.99 * level)
 }
 
 /// PriVA's pext index (R7) for one row: a missing pext counts as 1; pext
@@ -302,7 +323,7 @@ pub fn run(a: Args) -> Res<()> {
         }
     }
     // family -> gene -> (score, place), and the family's top score
-    let mut phenotype: HashMap<String, (HashMap<String, (f64, usize)>, f64)> = HashMap::new();
+    let mut phenotype: HashMap<String, (HashMap<String, (f64, usize)>, f64, f64)> = HashMap::new();
     let mut rows: Vec<(Vec<String>, HashMap<String, usize>)> = Vec::new();
     let mut header: Vec<String> = Vec::new();
     for p in &a.class {
@@ -354,10 +375,15 @@ pub fn run(a: Args) -> Res<()> {
                 place += 1;
                 if let Some(x) = num(field(&r, s)) {
                     top = top.max(x);
-                    by.entry(field(&r, g).to_string()).or_insert((x, place));
+                    // a gene listed twice keeps its larger score, so its larger bonus (PriVA)
+                    let e = by.entry(field(&r, g).to_string()).or_insert((x, place));
+                    if x > e.0 {
+                        *e = (x, place);
+                    }
                 }
             }
-            phenotype.insert(f, (by, top));
+            let low = by.values().map(|v| v.0).filter(|x| *x > 0.0).fold(f64::INFINITY, f64::min);
+            phenotype.insert(f, (by, low, top));
         }
     }
     let mut counts = Tally::default();
@@ -387,7 +413,7 @@ pub fn run(a: Args) -> Res<()> {
         let dispensable_index: f64 = if dispensable.contains(gene) { 0.9 } else { 1.0 };
         let relevant_index: f64 = if relevant.contains(gene) { 1.2 } else { 1.0 };
         let (ph_index, ph_place) = match phenotype.get(family) {
-            Some((by, top)) => by.get(gene).map_or((1.0, ".".to_string()), |(s, p)| (phenotype_index(*s, *top), p.to_string())),
+            Some((by, low, top)) => by.get(gene).map_or((1.0, ".".to_string()), |(s, p)| (phenotype_index(*s, *low, *top), p.to_string())),
             None => (1.0, ".".to_string()),
         };
         // pext, PriVA's R7: rows above 0.89 only, when a pext column was read
@@ -486,10 +512,18 @@ mod tests {
         assert_eq!(control_common(None, Some(8.0), Some(0.5), None, false, 10.0), (false, 1.0));
         assert_eq!(control_common(Some(1.0), Some(4.0), Some(0.25), Some(1.0), true, 10.0), (false, 1.0));
         assert!(control_common(Some(6.0), Some(12.0), Some(0.5), Some(1.0), false, 10.0).0);
-        // the top gene gets 1.2, a gene at a hundredth of the top score 1.0
-        assert!((phenotype_index(5.0, 5.0) - 1.2).abs() < 1e-12);
-        assert!((phenotype_index(0.5, 5.0) - 1.1).abs() < 1e-12);
-        assert!((phenotype_index(0.05, 5.0) - 1.0).abs() < 1e-12);
+        // PriVA 531200a5's own cases: scores from 0.001 to 10, four steps of ten
+        let close = |v: f64, e: f64| (v - e).abs() < 1e-12;
+        let (low, top) = (0.001, 10.0);
+        assert!(close(phenotype_index(top, low, top), 1.2));
+        assert!(close(phenotype_index(low, low, top), 1.002));
+        assert!(close(phenotype_index(0.1, low, top), 1.0 + 0.2 * (0.01 + 0.99 * 0.5)));
+        assert!(close(phenotype_index(1.0, low, top), 1.0 + 0.2 * (0.01 + 0.99 * 0.75)));
+        // listed with a score of zero: the lowest bonus; one gene or equal scores: the top
+        assert!(close(phenotype_index(0.0, low, top), 1.002));
+        assert!(close(phenotype_index(2.0, 2.0, 2.0), 1.2));
+        // a ranking whose top is not above zero gives no gain
+        assert!(close(phenotype_index(0.0, f64::INFINITY, 0.0), 1.0));
         // PriVA's pext index: 1 at or above the cutoff or when missing; the floor at 0
         assert_eq!(pext_index(Some(0.1), 0.1, 0.8, 0.5), 1.0);
         assert_eq!(pext_index(None, 0.1, 0.8, 0.5), 1.0);
@@ -580,12 +614,14 @@ mod tests {
             (c[2].to_string(), c[1].to_string())
         }).collect();
         // F1: C is homozygous in a recessive phenotype gene (0.95 x 1.2), then B (one copy, recessive only:
-        // x 0.9 x 1.2), then A (dominant, no bonus, low spleen pext x 0.9), D, E
+        // x 0.9 x 1.2), then A (dominant; DOM is the ranking's lowest-scoring gene, so x 1.002 since 0.28.0;
+        // low spleen pext x 0.9), D, E
         assert_eq!(order, [("F1", "C"), ("F1", "B"), ("F1", "A"), ("F1", "D"), ("F1", "E"), ("F2", "G")]
             .map(|(a, b)| (a.to_string(), b.to_string())), "{}", text);
         let row = |id: &str| text.lines().find(|l| l.split('\t').nth(1) == Some(id)).unwrap().to_string();
         assert!(row("B").ends_with("\t0.9\t1.0\t1.0\t1.2000\t1\tno\t.\t1.0000"), "{}", row("B"));
-        assert!(row("A").ends_with("\tyes\t0.0250\t0.9000") && row("A").contains("\t0.855000\t"), "{}", row("A"));
+        assert!(row("A").ends_with("\t1.0020\t2\tyes\t0.0250\t0.9000") && row("A").contains("\t0.856710\t"), "{}",
+            row("A"));
         assert!(row("G").ends_with("\tyes\t.\t1.0000"), "{}", row("G"));
         let c = std::fs::read_to_string(f("counts.tsv")).unwrap();
         for line in ["families\t2", "families_with_a_phenotype_gene_ranking\t1", "pext_column\tpext_Spleen_max",

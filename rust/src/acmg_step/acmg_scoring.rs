@@ -133,6 +133,7 @@ pub(crate) fn run_harness(function: &str, call: &HarnessCall) -> Result<Table> {
                     call.options.get("keep_listed_genes"),
                     Some(Json::Bool(true))
                 ),
+                in_scope_only: false,
                 ignore_patient_copies: false,
                 spliceai_keep_score: match call.options.get("spliceai_keep_score") {
                     Some(Json::Float(value)) => Some(*value),
@@ -567,6 +568,47 @@ pub(crate) struct RankingOptions<'a> {
     /// mechanism compatibility penalty stays off (`--no_family_segregation`, the family
     /// filter's mosaic callset). Python has no such rule.
     pub(crate) ignore_patient_copies: bool,
+    /// Rank only variants in PriVA's scope (user decision, 30 November 2026): a kept row
+    /// with a protein change, a splice effect or a 5' UTR effect (VEP consequence,
+    /// `splicing_lof`, `5UTR_lof`), or a SpliceAI score of at least `spliceai_keep_score`
+    /// (0.5, the SpliceAI authors' recommended cutoff, when that is not set). Intronic,
+    /// 3' UTR, synonymous and up- or downstream variants without these go. Python has no
+    /// such rule.
+    pub(crate) in_scope_only: bool,
+}
+
+/// VEP consequences in PriVA's scope: a protein change, a splice effect, a 5' UTR effect.
+const IN_SCOPE_CONSEQUENCES: [&str; 14] = [
+    "transcript_ablation",
+    "stop_gained",
+    "frameshift_variant",
+    "stop_lost",
+    "start_lost",
+    "missense_variant",
+    "inframe_insertion",
+    "inframe_deletion",
+    "protein_altering_variant",
+    "incomplete_terminal_codon_variant",
+    "coding_sequence_variant",
+    "splice_",
+    "5_prime_UTR",
+    "initiator_codon_variant",
+];
+
+/// A boolean flag column read leniently (absent, missing or non-boolean: false).
+fn flag_values(table: &Table, name: &str) -> Vec<bool> {
+    match table.column(name) {
+        Ok(column) => (0..table.rows)
+            .map(|row| match column.cell(row) {
+                Cell::Bool(flag) => flag,
+                Cell::Int(value) => value == 1,
+                Cell::Float(value) => value == 1.0,
+                Cell::Text(text) => matches!(text, "True" | "true" | "1"),
+                _ => false,
+            })
+            .collect(),
+        Err(_) => vec![false; table.rows],
+    }
 }
 
 /// The SpliceAI2 score from which a variant without a protein-coding row is kept: between
@@ -1082,6 +1124,34 @@ fn kept_rows(table: &Table, options: &RankingOptions<'_>) -> Result<Vec<bool>> {
                 "INFO: {added} rows with a SpliceAI score of at least {cutoff} kept for variants without a protein-coding row"
             );
         }
+    }
+    if options.in_scope_only {
+        let consequence = table.column("Consequence")?;
+        let splicing = flag_values(table, "splicing_lof");
+        let utr5 = flag_values(table, "5UTR_lof");
+        let scores = spliceai_scores(table)?;
+        let cutoff = options.spliceai_keep_score.unwrap_or(0.5);
+        let variants = VariantKeys::of(table)?;
+        let mut in_scope: HashMap<Vec<String>, bool> = HashMap::new();
+        for row in (0..table.rows).filter(|row| keep[*row]) {
+            let effect = match consequence.cell(row) {
+                Cell::Text(text) => IN_SCOPE_CONSEQUENCES.iter().any(|term| text.contains(term)),
+                _ => false,
+            } || splicing[row]
+                || utr5[row]
+                || scores[row] >= cutoff;
+            *in_scope.entry(variants.key(row)).or_insert(false) |= effect;
+        }
+        let dropped = in_scope.values().filter(|kept| !**kept).count();
+        for row in 0..table.rows {
+            if keep[row] && !in_scope[&variants.key(row)] {
+                keep[row] = false;
+            }
+        }
+        eprintln!(
+            "INFO: {dropped} of {} variants left out: no protein change, splice or 5' UTR effect and no SpliceAI score of at least {cutoff}",
+            in_scope.len()
+        );
     }
     Ok(keep)
 }
@@ -1610,6 +1680,7 @@ mod tests {
             dispensable_gene_list: None,
             phenotype_gene_ranking: None,
             keep_listed_genes: false,
+            in_scope_only: false,
             ignore_patient_copies: false,
             spliceai_keep_score: None,
         };
@@ -1653,6 +1724,7 @@ mod tests {
             dispensable_gene_list: None,
             phenotype_gene_ranking: None,
             keep_listed_genes: false,
+            in_scope_only: false,
             ignore_patient_copies: false,
             spliceai_keep_score: None,
         };
@@ -1709,6 +1781,62 @@ mod tests {
                 &Column::Float(vec![1.0])
             );
         }
+    }
+
+    #[test]
+    fn only_variants_in_scope_are_ranked() {
+        // Variant 1: missense; 2: intronic only; 3: intronic with a high SpliceAI score;
+        // 4: 3' UTR with splicing_lof; 5: intronic and 5' UTR on two transcripts.
+        let input = table(vec![
+            ("chrom", texts(&["chr1"; 6])),
+            ("pos", Column::Int(vec![1, 2, 3, 4, 5, 5])),
+            ("ref", texts(&["A"; 6])),
+            ("alt", texts(&["G"; 6])),
+            ("BIOTYPE", texts(&["protein_coding"; 6])),
+            ("SYMBOL", texts(&["G1", "G2", "G3", "G4", "G5", "G5"])),
+            (
+                "Consequence",
+                texts(&[
+                    "missense_variant",
+                    "intron_variant",
+                    "intron_variant",
+                    "3_prime_UTR_variant",
+                    "intron_variant",
+                    "5_prime_UTR_variant",
+                ]),
+            ),
+            (
+                "splicing_lof",
+                Column::Bool(vec![false, false, false, true, false, false]),
+            ),
+            (
+                "SpliceAI_pred_DS_AG",
+                Column::Float(vec![0.0, 0.1, 0.6, 0.0, 0.0, 0.0]),
+            ),
+            ("SpliceAI_pred_DS_AL", Column::Float(vec![0.0; 6])),
+            ("SpliceAI_pred_DS_DG", Column::Float(vec![0.0; 6])),
+            ("SpliceAI_pred_DS_DL", Column::Float(vec![0.0; 6])),
+        ]);
+        let options = RankingOptions {
+            pext_tissues: "",
+            pext_low_expression_cutoff: 0.1,
+            pext_penalty_floor: 0.8,
+            pext_penalty_shape: 0.5,
+            relevant_gene_list: None,
+            dispensable_gene_list: None,
+            phenotype_gene_ranking: None,
+            keep_listed_genes: false,
+            spliceai_keep_score: Some(SPLICEAI2_KEEP_SCORE),
+            ignore_patient_copies: false,
+            in_scope_only: true,
+        };
+        let keep = kept_rows(&input, &options).unwrap();
+        assert_eq!(keep, vec![true, false, true, true, true, true]);
+        let all = RankingOptions {
+            in_scope_only: false,
+            ..options.clone()
+        };
+        assert_eq!(kept_rows(&input, &all).unwrap(), vec![true; 6]);
     }
 
     #[test]
@@ -1782,6 +1910,7 @@ mod tests {
             dispensable_gene_list: None,
             phenotype_gene_ranking,
             keep_listed_genes: false,
+            in_scope_only: false,
             ignore_patient_copies: false,
             spliceai_keep_score: None,
         };
@@ -1940,6 +2069,7 @@ mod tests {
                 dispensable_gene_list: None,
                 phenotype_gene_ranking,
                 keep_listed_genes,
+                in_scope_only: false,
                 ignore_patient_copies: false,
                 spliceai_keep_score: score,
             };
@@ -1998,6 +2128,7 @@ mod tests {
             dispensable_gene_list: None,
             phenotype_gene_ranking: Some(ranking),
             keep_listed_genes: true,
+            in_scope_only: false,
             ignore_patient_copies: false,
             spliceai_keep_score: Some(SPLICEAI2_KEEP_SCORE),
         };

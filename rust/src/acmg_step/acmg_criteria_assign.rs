@@ -1040,6 +1040,9 @@ pub(crate) fn run_step(args: &StepArguments, cutoffs: &Cutoffs) -> Result<Table>
         // The cutoff is on SpliceAI2's scale; SpliceAI v1 scores keep Python's rows.
         spliceai_keep_score: (*cutoffs == SPLICEAI2).then_some(SPLICEAI2_KEEP_SCORE),
         ignore_patient_copies: args.no_family_segregation,
+        // PriVA's scope: a protein change, splice or 5' UTR effect, or a high SpliceAI
+        // score (user decision, 30 November 2026).
+        in_scope_only: true,
     };
     let ranked = sort_and_rank_variants(table, ped.as_ref(), args.fam_name.as_deref(), &options)?;
     write_table(Path::new(&args.anno_table), &ranked)?;

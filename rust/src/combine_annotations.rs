@@ -1796,7 +1796,9 @@ fn record_rows_profile(
 
 type SampleValues = Vec<(String, Py)>;
 
-/// GT and AD of every sample, as extract_record_info builds them.
+/// GT and AD of every sample, as extract_record_info builds them, then every sample's
+/// FORMAT GQ and DP as text (`{sample}_GQ`, `{sample}_DP`, "." when missing; Rust only,
+/// 30 November 2026: the de novo criteria read them).
 fn sample_columns(fields: &[&str], samples: &[String]) -> Result<(SampleValues, SampleValues)> {
     if samples.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -1809,8 +1811,10 @@ fn sample_columns(fields: &[&str], samples: &[String]) -> Result<(SampleValues, 
         alts => 1 + alts.split(',').count() as i64,
     };
     let (ad, dp) = (at("AD"), at("DP"));
+    let gq = at("GQ");
     let mut genotypes = Vec::new();
     let mut depths = Vec::new();
+    let mut quality = Vec::new();
     for (index, sample) in samples.iter().enumerate() {
         let values: Vec<&str> = fields
             .get(9 + index)
@@ -1843,7 +1847,16 @@ fn sample_columns(fields: &[&str], samples: &[String]) -> Result<(SampleValues, 
             }
         };
         depths.push((format!("{sample}_AD"), Py::Str(depth)));
+        let number = |position: Option<usize>| {
+            position
+                .map(value)
+                .and_then(|text| text.parse::<i64>().ok())
+                .map_or_else(|| ".".to_owned(), |number| number.to_string())
+        };
+        quality.push((format!("{sample}_GQ"), Py::Str(number(gq))));
+        quality.push((format!("{sample}_DP"), Py::Str(number(dp))));
     }
+    depths.extend(quality);
     Ok((genotypes, depths))
 }
 

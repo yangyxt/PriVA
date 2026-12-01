@@ -15,6 +15,12 @@
 //! there); PM6 needs
 //! `gnomAD_joint_AF` equal to 0 after `fillna(0)`.
 //!
+//! The trio quality rule (user decision, 30 November 2026; Rust only): PS2 and PM6
+//! are given only when every genotype the decision reads (the proband's, and each
+//! parent's that is called on the variant's chromosome) has FORMAT GQ of at least 20
+//! and DP of at least 6, read from `{sample}_GQ` and `{sample}_DP`; a missing value
+//! fails. A table without these columns for the trio keeps the script's behaviour.
+//!
 //! The PED table is the step's (`dtype=str, keep_default_na=False`): every
 //! value is text. `pd.to_numeric(errors="coerce")` of the phenotype is
 //! reproduced for plain decimal integers and decimal or exponent floats;
@@ -362,6 +368,31 @@ fn denovo(chrom: &str, male: bool, father: &str, mother: &str, af_absent: bool) 
     }
 }
 
+/// The trio quality rule of PS2 and PM6 (user decision, 30 November 2026).
+const DE_NOVO_MIN_GQ: i64 = 20;
+const DE_NOVO_MIN_DP: i64 = 6;
+
+/// A whole number of a `{sample}_GQ` or `{sample}_DP` cell; `None` when missing.
+fn quality_number(cell: Cell<'_>) -> Option<i64> {
+    match cell {
+        Cell::Int(value) => Some(value),
+        Cell::Float(value) if value.is_finite() => Some(value as i64),
+        Cell::Text(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Whether a sample's genotype on a row passes the trio quality rule.
+fn passes_quality(table: &Table, sample: &str, row: usize) -> Result<bool> {
+    let value = |suffix: &str| -> Result<Option<i64>> {
+        Ok(quality_number(
+            table.column(&format!("{sample}_{suffix}"))?.cell(row),
+        ))
+    };
+    Ok(value("GQ")?.is_some_and(|gq| gq >= DE_NOVO_MIN_GQ)
+        && value("DP")?.is_some_and(|dp| dp >= DE_NOVO_MIN_DP))
+}
+
 /// The text of a key column for `df['chrom'] + '_' + df['pos'].astype(str) + ...`.
 fn key_part(table: &Table, name: &str, allow_int: bool) -> Result<Vec<String>> {
     let column = table.column(name)?;
@@ -440,6 +471,16 @@ pub(crate) fn ps2_pm6_criteria(table: &Table, ped: &Table, fam_name: &str) -> Re
         proband_sex,
         Cell::Text("1") | Cell::Int(1) | Cell::Bool(true)
     ) || proband_sex == Cell::Float(1.0);
+    // The trio quality rule applies when the table has GQ and DP for every member.
+    let trio: Vec<&str> = samples.iter().flatten().copied().collect();
+    let gated = trio.iter().all(|sample| {
+        table.has_column(&format!("{sample}_GQ")) && table.has_column(&format!("{sample}_DP"))
+    });
+    if !gated {
+        eprintln!(
+            "WARNING: no GQ and DP columns for every trio member; PS2 and PM6 do not check genotype quality"
+        );
+    }
     let mut answers: HashMap<&str, Denovo> = HashMap::new();
     let mut results = Vec::with_capacity(table.rows);
     for (row, key) in keys.iter().enumerate() {
@@ -455,7 +496,32 @@ pub(crate) fn ps2_pm6_criteria(table: &Table, ped: &Table, fam_name: &str) -> Re
                 let father = genotype_text(table, members.father.as_deref(), row)?;
                 let mother = genotype_text(table, members.mother.as_deref(), row)?;
                 genotype_text(table, Some(members.proband.as_str()), row)?;
-                let answer = denovo(&chrom[row], male, father, mother, af_absent);
+                let mut answer = denovo(&chrom[row], male, father, mother, af_absent);
+                if gated && answer != Denovo::No {
+                    // The genotypes the decision read: the proband's and each parent's
+                    // that is called (on chrX of a boy and on chrM only the mother's, on
+                    // chrY only the father's).
+                    let parents: Vec<(Option<&str>, &str)> = match (male, chrom[row].as_str()) {
+                        (true, "chrX") | (_, "chrM") => vec![(members.mother.as_deref(), mother)],
+                        (_, "chrY") => vec![(members.father.as_deref(), father)],
+                        _ => vec![
+                            (members.father.as_deref(), father),
+                            (members.mother.as_deref(), mother),
+                        ],
+                    };
+                    let mut read = vec![members.proband.as_str()];
+                    for (parent, genotype) in parents {
+                        if let Some(parent) = parent.filter(|_| !genotype.contains('.')) {
+                            read.push(parent);
+                        }
+                    }
+                    for sample in read {
+                        if !passes_quality(table, sample, row)? {
+                            answer = Denovo::No;
+                            break;
+                        }
+                    }
+                }
                 answers.insert(key.as_str(), answer);
                 answer
             }
@@ -687,5 +753,39 @@ mod tests {
         let output = ps2_pm6_criteria(&table, &trio(), "F").unwrap();
         assert_eq!(output.criterion("PS2"), Some(&Column::Int(vec![3, 3, 0])));
         assert_eq!(output.criterion("PM6"), Some(&Column::Int(vec![0, 0, 2])));
+    }
+
+    #[test]
+    fn de_novo_needs_quality_20_and_depth_6_in_every_genotype_it_reads() {
+        // Rows: all pass; the mother's GQ is 19; the proband's depth is 5; the
+        // father's GQ is missing; PM6 with the father not called (his GQ is not read).
+        let mut table = text_table(&[
+            ("chrom", &["chr1", "chr2", "chr3", "chr4", "chr5"]),
+            ("ref", &["A", "A", "A", "A", "A"]),
+            ("alt", &["G", "G", "G", "G", "G"]),
+            ("kid", &["0/1", "0/1", "0/1", "0/1", "0/1"]),
+            ("dad", &["0/0", "0/0", "0/0", "0/0", "./."]),
+            ("mum", &["0/0", "0/0", "0/0", "0/0", "0/0"]),
+            ("kid_GQ", &["40", "40", "40", "40", "40"]),
+            ("kid_DP", &["30", "30", "5", "30", "30"]),
+            ("dad_GQ", &["20", "20", "20", ".", "."]),
+            ("dad_DP", &["6", "6", "6", "6", "."]),
+            ("mum_GQ", &["35", "19", "35", "35", "35"]),
+            ("mum_DP", &["25", "25", "25", "25", "25"]),
+        ]);
+        table.set_column("pos", Column::Int(vec![5, 5, 5, 5, 5]));
+        table.set_column(
+            "gnomAD_joint_AF",
+            Column::Float(vec![f64::NAN, f64::NAN, f64::NAN, f64::NAN, 0.0]),
+        );
+        let output = ps2_pm6_criteria(&table, &trio(), "F").unwrap();
+        assert_eq!(
+            output.criterion("PS2"),
+            Some(&Column::Int(vec![3, 0, 0, 0, 0]))
+        );
+        assert_eq!(
+            output.criterion("PM6"),
+            Some(&Column::Int(vec![0, 0, 0, 0, 2]))
+        );
     }
 }

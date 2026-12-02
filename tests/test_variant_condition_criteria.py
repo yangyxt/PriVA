@@ -135,6 +135,36 @@ def test_pm2_stays_off_for_mitochondrial_records_without_gnomad_values(tmp_path)
     assert pm2.tolist() == [2, 0, 0]
 
 
+def test_pm2_recessive_gene_without_homozygote_comparator_keeps_frequency_route(tmp_path) -> None:
+    import pickle
+
+    gene_stat = tmp_path / "gene_af.pkl"
+    exon_stat = tmp_path / "exon_af.pkl"
+    gene_stat.write_bytes(pickle.dumps({}))
+    exon_stat.write_bytes(pickle.dumps({}))
+    # A recessive-only gene with no ClinVar comparator: 2 alleles in about
+    # 1.6 million is rare against the default 1 in 10,000; 1 in 100 is not.
+    frame = pd.DataFrame(
+        {
+            "chrom": ["chr4", "chr4"],
+            "Gene": ["GENE1"] * 2,
+            "Feature": ["ENST1"] * 2,
+            "EXON": ["1/2"] * 2,
+            "variant_inheritance": ["recessive"] * 2,
+            "variant_penetrance": ["complete"] * 2,
+            "gnomAD_joint_AF": [1.24119e-06, 0.01],
+            "gnomAD_joint_AN": [1611358.0, 1611358.0],
+            "gnomAD_joint_AF_max": [0.000165017, 0.012],
+            "gnomAD_joint_AN_max": [6060.0, 100000.0],
+            "gnomAD_nhomalt_XX": [0.0, 10.0],
+            "gnomAD_nhomalt_XY": [0.0, 10.0],
+            "gnomAD_nhomalt_max": [0.0, 10.0],
+        }
+    )
+    pm2 = PM2_criteria(frame, str(gene_stat), str(exon_stat), 1e-4)
+    assert pm2.tolist() == [1, 0]
+
+
 def test_bs1_and_bs2_use_explicit_x_linked_population_strata() -> None:
     frame = _x_linked_frequency_frame()
     zeros = np.zeros(len(frame), dtype=int)

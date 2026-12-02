@@ -882,7 +882,10 @@ pub(crate) fn pm2_criteria(
     }
     let gnomad_af_rare: Vec<bool> = (0..table.rows)
         .map(|row| {
-            let use_af_route = has_dominant[row] || !has_recessive[row];
+            // A recessive gene without a homozygote comparator keeps the frequency
+            // route and its default threshold, like any gene without a 2-star comparator.
+            let has_hom_comparator = gene_hom[row] > 0.0;
+            let use_af_route = has_dominant[row] || !has_recessive[row] || !has_hom_comparator;
             (pm2_af_rare[row] && use_af_route) || (pm2_hom_rare[row] && has_recessive[row])
         })
         .collect();
@@ -1494,6 +1497,30 @@ mod tests {
         );
         let output = pm2_criteria(&frame(columns), &gene, &exon, 1e-5).unwrap();
         assert_eq!(output.criteria[0].1, Column::Int(vec![2, 0, 0]));
+    }
+
+    #[test]
+    fn pm2_recessive_gene_without_homozygote_comparator_keeps_frequency_route() {
+        let gene = gene_fixture("pm2_gene_recessive.rkyv", false);
+        let exon = exon_fixture("pm2_exon_recessive.rkyv");
+        let text =
+            |values: &[&str]| Column::Text(values.iter().map(|s| Some((*s).to_owned())).collect());
+        // A recessive-only gene with no ClinVar comparator: 2 alleles in about
+        // 1.6 million is rare against the default 1 in 10,000; 1 in 100 is not.
+        let columns = vec![
+            ("chrom", text(&["chr4", "chr4"])),
+            ("Gene", text(&["MISSING", "MISSING"])),
+            ("Feature", text(&["MISSING", "MISSING"])),
+            ("EXON", text(&["1/1", "1/1"])),
+            ("variant_inheritance", text(&["recessive"; 2])),
+            ("variant_penetrance", text(&["complete"; 2])),
+            ("gnomAD_joint_AF", Column::Float(vec![1.24119e-6, 0.01])),
+            ("gnomAD_joint_AN", Column::Float(vec![1_611_358.0; 2])),
+            ("gnomAD_joint_AF_max", Column::Float(vec![1.65017e-4, 0.012])),
+            ("gnomAD_joint_AN_max", Column::Float(vec![6060.0, 100_000.0])),
+        ];
+        let output = pm2_criteria(&frame(columns), &gene, &exon, 1e-4).unwrap();
+        assert_eq!(output.criteria[0].1, Column::Int(vec![1, 0]));
     }
 
     #[test]

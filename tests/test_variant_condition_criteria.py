@@ -700,3 +700,31 @@ def test_bp2_pm3_do_not_treat_x_recessive_as_autosomal_biallelic(monkeypatch) ->
 
     assert bp2.tolist() == [0, 0, 1, 0, 0, 0]
     assert pm3.tolist() == [0, 0, 0, 0, 0, 2]
+
+
+def test_ps1_pm5_skip_the_variants_own_clinvar_record() -> None:
+    from acmg_ps1_pm5_known_variant import PS1_PM5_criteria
+
+    two_star = "criteria_provided,_multiple_submitters,_no_conflicts"
+    clinvar_aa_dict = {
+        "ENST1": {"10": {"p.Ala10Val": {"CLNSIG": ["Pathogenic"], "CLNREVSTAT": [two_star]}}}
+    }
+    # Rows 1 and 3 carry their own two-star "Pathogenic" record, which gives PS3:
+    # neither PS1 nor PM5 may come from it. Rows 2 and 4 reach the same amino acid
+    # change, or another change at the same residue, by a different nucleotide change.
+    frame = pd.DataFrame(
+        {
+            "Feature": ["ENST1"] * 4,
+            "Protein_position": ["10"] * 4,
+            "HGVSp": ["p.Ala10Val", "p.Ala10Val", "p.Ala10Thr", "p.Ala10Thr"],
+            "Consequence": ["missense_variant"] * 4,
+            "CLNSIG": ["Pathogenic", np.nan, "Pathogenic", np.nan],
+            "CLNREVSTAT": [two_star, np.nan, two_star, np.nan],
+        }
+    )
+    ps3_clinvar_patho = pd.Series([True, False, True, False])
+    ps1, pm5 = PS1_PM5_criteria(
+        frame, clinvar_aa_dict, {}, ps3_clinvar_patho, np.zeros(4, dtype=int), threads=1
+    )
+    assert ps1.tolist() == [0, 3, 0, 0]
+    assert pm5.tolist() == [0, 0, 0, 2]

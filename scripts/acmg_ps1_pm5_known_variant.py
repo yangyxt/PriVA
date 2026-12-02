@@ -271,11 +271,15 @@ def PS1_PM5_criteria(df: pd.DataFrame,
     # Splice-only moderate/supporting (only set if not already strong)
     ps1_array[splice_ps1_moderate & (ps1_array == 0)] = 2
     ps1_array[splice_ps1_supporting & (ps1_array == 0)] = 1
-    ps1_array[clinvar_lof] = 0  # Remove self-matching for PS1 (LoF variants that are already pathogenic in ClinVar)
+    # A variant whose own ClinVar record already gives PS3 ("Pathogenic" at two
+    # stars or more, ps3_clinvar_patho) gets neither PS1 nor PM5 from it: the
+    # lookups find that same record. clinvar_lof alone misses plain "Pathogenic".
+    ps3_clinvar_patho = np.asarray(ps3_clinvar_patho, dtype=bool)
+    ps1_array[clinvar_lof | ps3_clinvar_patho] = 0  # Remove self-matching for PS1
 
     pm5_eligible_combined = pm5_eligible | (splice_pm5 & ~synonymous_mask)
-    # Remove PS1
-    pm5_eligible_combined = pm5_eligible_combined & (ps1_array == 0)
+    # Remove PS1, and the variants whose PS3 comes from their own ClinVar record
+    pm5_eligible_combined = pm5_eligible_combined & (ps1_array == 0) & ~ps3_clinvar_patho
     pm5_array[pm5_eligible_combined] = 2
 
     both_count = int(((ps1_array > 0) & (pm5_array > 0)).sum())

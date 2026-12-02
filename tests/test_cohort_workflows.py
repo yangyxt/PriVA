@@ -264,11 +264,17 @@ def write_fixture(d):
         # and since privasv 0.17.0 the columns PriVA's hub reads (chrom and the
         # judgement columns): SV1 and SV2 a frameshift, SV8 a shorter
         # in-frame protein, all three LoF for sv_effect
+        # and since privasv 0.29.0 the consequence terms, carried to the class
+        # and ranking tables as they are
         o.write("variant_id\ttranscript_id\tgene_name\tpvs1\tpvs1_label\tpm4\tbp3\tps1\tpm5\tpp3\tbp4\t"
-                "chrom\tmessage_state\ttree_frame\ttree_length\tstop_codon_state\n")
-        o.write("SV1\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t2\t0\t0\tchr1\tchanged\tframeshift\ttruncation\tnew\n")
-        o.write("SV2\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t0\t0\t0\tchr1\tchanged\tframeshift\ttruncation\tnew\n")
-        o.write("SV8\tT3\tGENEX\t0\tnot_applicable\t2\t0\t3\t0\t1\t0\tchrX\tchanged\tin_frame\ttruncation\tkept\n")
+                "chrom\tmessage_state\ttree_frame\ttree_length\tstop_codon_state\tconsequence\t"
+                "consequence_added_by_projection\n")
+        o.write("SV1\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t2\t0\t0\tchr1\tchanged\tframeshift\ttruncation\tnew\t"
+                "frameshift_variant&coding_sequence_variant\tframeshift_variant\n")
+        o.write("SV2\tT1\tGENEA\t4\tPVS1\t0\t0\t0\t0\t0\t0\tchr1\tchanged\tframeshift\ttruncation\tnew\t"
+                "frameshift_variant\t.\n")
+        o.write("SV8\tT3\tGENEX\t0\tnot_applicable\t2\t0\t3\t0\t1\t0\tchrX\tchanged\tin_frame\ttruncation\tkept\t"
+                "inframe_deletion\t.\n")
     # PriVA's hub reads three more of PriVA's files: the HGNC table, the hg19
     # ClinGen dosage table and the LOEUF table (made-up ones here)
     with open(os.path.join(d, "Made_Up_HGNC.tsv"), "w") as o:
@@ -607,6 +613,9 @@ def check_after_filter_a(out, no_affected_carrier, nirvana=True):
     assert sv1["class"] == "Pathogenic" and sv1["source"] == "DENOVO", sv1
     assert set(sv1["criteria"].split(";")) == {"PVS1", "PS2", "PM2", "PM5"}, sv1["criteria"]
     assert (sv1["PS1"], sv1["PM5"], sv1["PP3"], sv1["BP4"]) == ("0", "2", "0", "0"), sv1
+    # the consequence terms of the criteria row (privasv 0.29.0), beside sv_effect, not in its place
+    assert (sv1["consequence"], sv1["consequence_added_by_projection"], sv1["sv_effect"]) == \
+        ("frameshift_variant&coding_sequence_variant", "frameshift_variant", "LoF"), sv1
     assert rows[("SV5", "FAM3")]["class"] == "Uncertain significance"
     sv8 = rows[("SV8", "FAM2")]
     # with the JSON, SV8 matches a likely benign ClinVar gain with one star
@@ -628,6 +637,7 @@ def check_after_filter_a(out, no_affected_carrier, nirvana=True):
         # PriVA's sort index (privasv 0.21.0): the posterior times its factors, the pext factor among them
         assert (first["posterior"], first["sort_index"], first["pext_sort_index"], first["sv_effect"]) == \
             ("0.9997", "0.999700", "1.0000", "LoF"), first
+        assert first["consequence"] == "frameshift_variant&coding_sequence_variant", first
         assert "candidate_tier" not in first and not os.path.exists(os.path.join(out, "SV_SV_Candidates.tsv")), first
         # this workflow starts from a made-up criteria table, so no expression step runs and the ranking has no
         # pext; the pext factor and its join (record and transcript) are checked by rank.rs's unit tests, and the

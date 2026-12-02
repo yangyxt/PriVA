@@ -527,7 +527,7 @@ pub fn label(name: &str, v: u8) -> String {
 }
 
 struct Crit { transcript: String, gene: String, pvs1: u8, pm4: u8, bp3: u8, pm1: u8, pvs1_label: String, ps1: u8, pm5: u8,
-    pp3: u8, bp4: u8 }
+    pp3: u8, bp4: u8, consequence: String, consequence_added: String }
 
 /// PriVA clears PS1 for a variant that is itself a confident pathogenic
 /// ClinVar variant (CLNSIG holding 'pathogenic', two stars or more): here the
@@ -582,8 +582,10 @@ pub fn run(a: Args) -> Res<()> {
         // one made before 29 November no ps1 and pm5
         let pm1_col = t.opt_col("pm1");
         let (ps1_col, pm5_col) = (t.opt_col("ps1"), t.opt_col("pm5"));
-        // and one made before 29 November (second set) no pp3 and bp4
+        // and one made before 29 November (second set) no pp3 and bp4; one made
+        // before privasv 0.29.0 no consequence terms ('.')
         let (pp3_col, bp4_col) = (t.opt_col("pp3"), t.opt_col("bp4"));
+        let (cons_col, added_col) = (t.opt_col("consequence"), t.opt_col("consequence_added_by_projection"));
         while let Some(r) = t.row()? {
             let id = field(&r, c[0]).to_string();
             if keep.as_ref().map_or(false, |k| !k.contains(&id)) { continue; }
@@ -592,7 +594,9 @@ pub fn run(a: Args) -> Res<()> {
             crit.entry(id).or_default().push(Crit { transcript: field(&r, c[1]).into(), gene: field(&r, c[2]).into(),
                 pvs1: v(3), pm4: v(4), bp3: v(5), pm1: opt(pm1_col),
                 pvs1_label: field(&r, c[6]).into(),
-                ps1: opt(ps1_col), pm5: opt(pm5_col), pp3: opt(pp3_col), bp4: opt(bp4_col) });
+                ps1: opt(ps1_col), pm5: opt(pm5_col), pp3: opt(pp3_col), bp4: opt(bp4_col),
+                consequence: cons_col.map_or(".".into(), |i| field(&r, i).into()),
+                consequence_added: added_col.map_or(".".into(), |i| field(&r, i).into()) });
         }
     }
     // ClinVar criteria per record: PS3, BS3, PP5, BP6, and whether the
@@ -674,7 +678,7 @@ pub fn run(a: Args) -> Res<()> {
         "PP5", "BP6", "BP5", "proband_zygosity", "proband_sex", "chrom_type", "PM1", "PP1", "PM3", "BP2", "PS1", "PM5",
         "PP3", "BP4", "sv_effect", "variant_inheritance", "variant_penetrance", "variant_inheritance_basis",
         "affected_two_copy_carriers", "affected_male_one_copy", "affected_female_one_copy", "variant_condition_ids",
-        "variant_condition_histories", "frequency_source"])?;
+        "variant_condition_histories", "frequency_source", "consequence", "consequence_added_by_projection"])?;
     let mut tally: HashMap<String, u64> = HashMap::new();
     while let Some(r) = e.row()? {
         let id = field(&r, ec[0]).to_string();
@@ -688,7 +692,8 @@ pub fn run(a: Args) -> Res<()> {
         let (ps2, pm6) = de_novo(ct, field(&r, ec[3]), field(&r, ec[4]), father, mother, af_zero);
         let rows = crit.get(&id);
         let blank = vec![Crit { transcript: ".".into(), gene: ".".into(), pvs1: 0, pm4: 0, bp3: 0, pm1: 0,
-            pvs1_label: "no_criteria_row".into(), ps1: 0, pm5: 0, pp3: 0, bp4: 0 }];
+            pvs1_label: "no_criteria_row".into(), ps1: 0, pm5: 0, pp3: 0, bp4: 0, consequence: ".".into(),
+            consequence_added: ".".into() }];
         let own_pathogenic = clears_ps1.contains(&id);
         let rows = rows.map(|v| v.as_slice()).unwrap_or(&blank);
         // one row per transcript: the record-level evidence above is given to each
@@ -755,7 +760,9 @@ pub fn run(a: Args) -> Res<()> {
                 // the conditions that decided the row, for review (user, 30 November 2026)
                 cells.map_or(".".to_string(), |c| or_dot(&c.condition_ids)),
                 cells.map_or(".".to_string(), |c| or_dot(&c.condition_histories)),
-                frequency_source.to_string()];
+                frequency_source.to_string(),
+                // Nirvana's and the projection's terms of the transcript (acmg-criteria, privasv 0.29.0)
+                cr.consequence.clone(), cr.consequence_added.clone()];
             *tally.entry(format!("class:{}", class(post))).or_default() += 1;
             *tally.entry("rows_with_an_inheritance".into()).or_default() += inh.known as u64;
             *tally.entry("rows_with_pvs1_cleared_as_gain_of_function".into()).or_default() += (exact_gof && cr.pvs1 > 0) as u64;

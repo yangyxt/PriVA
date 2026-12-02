@@ -165,13 +165,29 @@ pub struct Args {
 const EXON_PATHO_AF_THRESHOLD: f64 = 0.01;
 const TEN_PERCENT: f64 = 0.1;
 const LARGE_BASES: i64 = 50;
-const OUT_COLUMNS: [&str; 44] = ["record", "variant_id", "transcript_id", "gene_name", "message_state",
+const OUT_COLUMNS: [&str; 46] = ["record", "variant_id", "transcript_id", "gene_name", "message_state",
     "tree_decay", "tree_frame", "tree_length", "exons_affected", "protein_position", "functional_domain_hit",
     "priva_truncate_fraction", "start_codon_state", "rescue_start_aa", "scan_first_atg", "stop_codon_state",
     "nirvana_start_lost", "nirvana_stop_lost", "lof_mechanism", "gate_sources", "exon_rare_downstream",
     "exon_rare_affected", "large_change", "in_repeat_region", "pm1_region_hit", "pvs1", "pvs1_label", "pvs1_reason",
     "pm4", "bp3", "criteria_basis", "pm1", "pm1_reason", "hgvsp", "ps1", "ps1_reason", "pm5", "pm5_reason",
-    "cadd_sv_status", "cadd_sv_phred", "pp3", "bp4", "pp3_bp4_reason", "chrom"];
+    "cadd_sv_status", "cadd_sv_phred", "pp3", "bp4", "pp3_bp4_reason", "chrom", "consequence",
+    "consequence_added_by_projection"];
+/// Sequence Ontology consequence terms in Ensembl VEP's order of severity
+/// (VEP's consequence ranking, most severe first). A term not listed (such as
+/// Nirvana's transcript_variant or copy_number_change) sorts after these, in
+/// the order it was met.
+const SEVERITY: [&str; 41] = ["transcript_ablation", "splice_acceptor_variant", "splice_donor_variant",
+    "stop_gained", "frameshift_variant", "stop_lost", "start_lost", "transcript_amplification", "feature_elongation",
+    "feature_truncation", "inframe_insertion", "inframe_deletion", "missense_variant", "protein_altering_variant",
+    "splice_donor_5th_base_variant", "splice_region_variant", "splice_donor_region_variant",
+    "splice_polypyrimidine_tract_variant", "incomplete_terminal_codon_variant", "start_retained_variant",
+    "stop_retained_variant", "synonymous_variant", "coding_sequence_variant", "mature_miRNA_variant",
+    "5_prime_UTR_variant", "3_prime_UTR_variant", "non_coding_transcript_exon_variant", "intron_variant",
+    "NMD_transcript_variant", "non_coding_transcript_variant", "coding_transcript_variant", "upstream_gene_variant",
+    "downstream_gene_variant", "TFBS_ablation", "TFBS_amplification", "TF_binding_site_variant",
+    "regulatory_region_ablation", "regulatory_region_amplification", "regulatory_region_variant",
+    "intergenic_variant", "sequence_variant"];
 const ANNOTSV_COLUMNS: [&str; 4] =
     ["annotsv_acmg_class", "annotsv_ranking_score", "annotsv_ranking_criteria", "annotsv_2a_basis"];
 /// The concept columns read; start_search, rescue_start_aa, scan_first_atg and stop_codon are
@@ -443,6 +459,65 @@ fn nirvana_term(row: &str, consequence: &str, term: &str) -> &'static str {
     }
 }
 
+/// The consequence terms of one row (user, 2 December 2026: "I expect more
+/// specific consequence like stop gain or stop lost or start lost or start gain
+/// or frameshift, one or more can coexist if all matched"). Nirvana's terms of
+/// the transcript come first; the projection (nmd_projector, read through the
+/// judgement columns) adds the terms Nirvana's lack, in Sequence Ontology
+/// names, as Ensembl VEP uses them:
+///   transcript_ablation       the whole transcript deleted
+///   frameshift_variant        the changed message is out of frame (a stop
+///                             codon further on is part of the frameshift, as
+///                             in VEP, not a stop_gained of its own)
+///   stop_gained               an in-frame change makes a stop codon before the
+///                             reference one (a shorter protein)
+///   stop_lost                 the stop codon is read through, or an in-frame
+///                             change leaves no stop codon
+///   start_lost                the start codon is lost
+///   inframe_deletion, inframe_insertion, protein_altering_variant
+///                             an in-frame change with the start and the stop
+///                             codon kept gives a shorter, longer or
+///                             same-length protein
+/// No start gain (a new start codon before the reference one): nothing judges
+/// it for structural variants. Returns all terms, most severe first (VEP's
+/// order), and the terms only the projection gave. `nirvana`: None for a row
+/// without a Nirvana entry.
+fn consequence_terms(nirvana: Option<&str>, message: &str, frame_text: &str, frame: &str, length: &str,
+    start: &str, stop: &str) -> (Vec<String>, Vec<&'static str>) {
+    let mut terms: Vec<String> = Vec::new();
+    if let Some(nirvana) = nirvana {
+        for t in nirvana.split(['&', ',']).map(str::trim).filter(|t| !t.is_empty() && *t != EMPTY) {
+            if !terms.iter().any(|x| x == t) {
+                terms.push(t.to_string());
+            }
+        }
+    }
+    let mut projected: Vec<&'static str> = Vec::new();
+    if message == "whole_transcript_deleted" { projected.push("transcript_ablation"); }
+    if frame == "frameshift" { projected.push("frameshift_variant"); }
+    // a premature stop: made in frame, before the reference stop (a shorter protein)
+    if frame_text == "in_frame_new_stop" && stop == "new" && length == "truncation" { projected.push("stop_gained"); }
+    if matches!(stop, "read_through" | "none_in_frame") { projected.push("stop_lost"); }
+    let start_lost = matches!(start, "lost_in_frame_atg" | "lost_no_atg" | "lost_not_searched");
+    if start_lost { projected.push("start_lost"); }
+    // codons taken out or put in: an in-frame change with both the start and the stop codon kept (a protein
+    // read from another ATG, or past a read-through stop, is not an in-frame deletion or insertion)
+    if frame_text == "in_frame" && stop == "kept" && !start_lost {
+        match length {
+            "truncation" => projected.push("inframe_deletion"),
+            "elongation" => projected.push("inframe_insertion"),
+            "substitution" => projected.push("protein_altering_variant"),
+            _ => {}
+        }
+    }
+    let added: Vec<&'static str> = projected.into_iter().filter(|p| !terms.iter().any(|t| t == p)).collect();
+    terms.extend(added.iter().map(|t| t.to_string()));
+    // most severe first; terms outside VEP's list keep the order they were met in
+    let rank = |t: &str| SEVERITY.iter().position(|s| *s == t).unwrap_or(SEVERITY.len());
+    terms.sort_by_key(|t| rank(t));
+    (terms, added)
+}
+
 /// The judgement columns of all rows, one vector per column.
 #[derive(Default)]
 struct Judgements {
@@ -473,6 +548,9 @@ struct Judgements {
     pm1_regions: Vec<Option<Vec<String>>>,
     /// nmd_projector read the row the most benign way (an incomplete insertion)
     most_benign: Vec<bool>,
+    /// consequence terms, most severe first, and those only the projection gave
+    consequence: Vec<Vec<String>>,
+    consequence_added: Vec<Vec<&'static str>>,
 }
 
 /// The looked-up tables of pass 1.
@@ -516,6 +594,12 @@ impl Judgements {
         let (nirvana_row, consequence) = (r.get("nirvana_row"), r.get("nirvana_consequence"));
         self.nirvana_start_lost.push(nirvana_term(nirvana_row, consequence, "start_lost"));
         self.nirvana_stop_lost.push(nirvana_term(nirvana_row, consequence, "stop_lost"));
+        let message = *self.message_state.last().unwrap_or(&EMPTY);
+        let length = *self.tree_length.last().unwrap_or(&"none");
+        let nirvana = (nirvana_row != "no").then_some(consequence);
+        let (terms, added) = consequence_terms(nirvana, message, frame_text, frame, length, start, stop);
+        self.consequence.push(terms);
+        self.consequence_added.push(added);
         let gene = look.gate.get(tx);
         self.gate.push(gene.map(|g| g.0));
         self.gate_sources.push(gene.map_or(String::new(), |g| g.1.clone()));
@@ -896,6 +980,17 @@ pub fn run(a: Args) -> Res<()> {
             judged.as_ref().map_or(EMPTY, |x| or_empty(&x.ps1_reason)), &pm5,
             judged.as_ref().map_or(EMPTY, |x| or_empty(&x.pm5_reason)), &cadd_status, &cadd_phred, &pp3, &bp4,
             &pp3_bp4_reason, or_empty(&id[4])];
+        let joined = |terms: &[String]| if terms.is_empty() { EMPTY.to_string() } else { terms.join("&") };
+        let all_terms = joined(&j.consequence[i]);
+        let added_terms = joined(&j.consequence_added[i].iter().map(|t| t.to_string()).collect::<Vec<_>>());
+        row.push(&all_terms);
+        row.push(&added_terms);
+        for t in &j.consequence[i] {
+            counts.add(format!("consequence_term:{}", t), 1);
+        }
+        for t in &j.consequence_added[i] {
+            counts.add(format!("consequence_added_by_projection:{}", t), 1);
+        }
         if a.annotsv.is_some() {
             let values = annotsv.get(or_empty(&id[1]));
             counts.add(if values.is_some() { "annotsv_scored_rows" } else { "annotsv_rows_without_score" }, 1);
@@ -974,6 +1069,45 @@ pub fn run(a: Args) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consequence_terms_from_nirvana_and_the_projection() {
+        let t = |nr, n, m, ft, f, l, s, st| {
+            let (all, added) = consequence_terms((nr != "no").then_some(n), m, ft, f, l, s, st);
+            (all.join("&"), added.join("&"))
+        };
+        // Nirvana's terms alone, most severe first
+        assert_eq!(t("yes", "intron_variant&splice_acceptor_variant", "unchanged", "no_protein_change", "none", "none",
+            "kept", "."), ("splice_acceptor_variant&intron_variant".into(), "".into()));
+        // a frameshift the projection finds where Nirvana names only coding_sequence_variant (exon loss)
+        assert_eq!(t("yes", "coding_sequence_variant", "changed", "frameshift", "frameshift", "truncation", "kept", "new"),
+            ("frameshift_variant&coding_sequence_variant".into(), "frameshift_variant".into()));
+        // an in-frame change that makes a stop codon: stop_gained; Nirvana's own term is not repeated
+        assert_eq!(t("yes", "stop_gained&inframe_deletion", "changed", "in_frame_new_stop", "in_frame", "truncation",
+            "kept", "new"), ("stop_gained&inframe_deletion".into(), "".into()));
+        assert_eq!(t("yes", ".", "changed", "in_frame_new_stop", "in_frame", "truncation", "kept", "new"),
+            ("stop_gained".into(), "stop_gained".into()));
+        // a lost start codon and a stop codon read through: both named, and no in-frame insertion
+        // (the longer protein comes from the read-through, not from codons put in)
+        assert_eq!(t("yes", "coding_sequence_variant", "changed", "in_frame", "in_frame", "elongation", "lost_in_frame_atg",
+            "read_through"), ("stop_lost&start_lost&coding_sequence_variant".into(), "stop_lost&start_lost".into()));
+        // a stop codon read through to a later new stop is not a stop_gained
+        assert_eq!(t("yes", ".", "changed", "in_frame_new_stop", "in_frame", "elongation", "kept", "read_through").0,
+            "stop_lost");
+        // a lost start codon read from another ATG is not an in-frame deletion
+        assert_eq!(t("yes", "start_lost&5_prime_UTR_variant", "changed", "in_frame", "in_frame", "truncation",
+            "lost_in_frame_atg", "kept"), ("start_lost&5_prime_UTR_variant".into(), "".into()));
+        // the whole transcript deleted; no Nirvana row
+        assert_eq!(t("no", "", "whole_transcript_deleted", ".", "none", "none", "kept", "."),
+            ("transcript_ablation".into(), "transcript_ablation".into()));
+        // an in-frame change of the same length; a term outside VEP's list sorts last
+        assert_eq!(t("yes", "transcript_variant&inframe_deletion", "changed", "in_frame", "in_frame", "substitution",
+            "kept", "kept"), ("inframe_deletion&protein_altering_variant&transcript_variant".into(),
+            "protein_altering_variant".into()));
+        // a frameshift's later stop codon is part of the frameshift, no stop_gained; nothing judged, nothing added
+        assert_eq!(t("yes", "frameshift_variant", "changed", "frameshift", "frameshift", "truncation", "kept", "new").1, "");
+        assert_eq!(t("yes", ".", "not_assessed", ".", "none", "none", "kept", "."), ("".into(), "".into()));
+    }
 
     #[test]
     fn lost_fraction_as_in_priva() {

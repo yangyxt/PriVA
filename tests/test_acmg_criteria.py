@@ -698,6 +698,21 @@ class CriteriaTests(unittest.TestCase):
                 col["priva_truncate_fraction"]], "0.0340")
             self.assertEqual(by_name["start_lost_other_atg"][
                 col["rescue_start_aa"]], "35")
+            # the consequence terms (privasv 0.29.0): Nirvana's, and the
+            # projection's where Nirvana's lack them, most severe first
+            terms = {n: (r[col["consequence"]],
+                         r[col["consequence_added_by_projection"]])
+                     for n, r in by_name.items()}
+            self.assertEqual(terms["stop_decay_expected"],
+                             ("frameshift_variant", "frameshift_variant"))
+            self.assertEqual(terms["start_lost_other_atg"],
+                             ("start_lost&5_prime_UTR_variant", "."))
+            self.assertEqual(terms["start_lost_no_other_atg"],
+                             ("start_lost", "start_lost"))
+            self.assertEqual(terms["stop_read_through"], ("stop_lost", "."))
+            self.assertEqual(terms["stop_lost"], ("stop_lost", "stop_lost"))
+            self.assertEqual(terms["inframe_small_in_repeat"],
+                             ("inframe_deletion", "inframe_deletion"))
             self.assertEqual(by_name["inframe_small_in_repeat"][
                 col["in_repeat_region"]], "yes")
             self.assertEqual(by_name["inframe_small_repeat_edge"][

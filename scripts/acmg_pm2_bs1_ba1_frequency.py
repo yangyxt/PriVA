@@ -393,7 +393,10 @@ def PM2_criteria(df: pd.DataFrame,
         )
 
     # Mixed inheritance: test both modes and fire if either meets.
-    use_af_route = has_dominant | ~has_recessive
+    # A recessive gene without a homozygote comparator keeps the frequency
+    # route and its default threshold, like any gene without a 2-star comparator.
+    has_hom_comparator = gene_hom.to_numpy() > 0
+    use_af_route = has_dominant | ~has_recessive | ~has_hom_comparator
     use_hom_route = has_recessive
     gnomAD_AF_rare = (pm2_af_rare & use_af_route) | (pm2_hom_rare & use_hom_route)
 

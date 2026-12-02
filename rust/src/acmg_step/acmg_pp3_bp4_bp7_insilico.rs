@@ -863,8 +863,7 @@ mod tests {
             ],
             rows: 5,
         };
-        let with_spliceai =
-            pp3_bp4_criteria(&table, None, 0.1, Some(SPLICEAI2_PP3_SCORE)).unwrap();
+        let with_spliceai = pp3_bp4_criteria(&table, None, 0.1, Some(SPLICEAI2_PP3_SCORE)).unwrap();
         assert_eq!(
             with_spliceai.criterion("PP3"),
             Some(&Column::Int(vec![0, 0, 0, 1, 0]))

@@ -394,11 +394,23 @@ mod tests {
         let regions = directory.join("repeats.bed");
         std::fs::write(&regions, "").unwrap();
         let text = |values: &[&str]| {
-            Column::Text(values.iter().map(|value| Some((*value).to_owned())).collect())
+            Column::Text(
+                values
+                    .iter()
+                    .map(|value| Some((*value).to_owned()))
+                    .collect(),
+            )
         };
         // Rows: a frameshift predicted to decay without PVS1 (a gene without a loss-of-function
         // history); a stop gained with PVS1 very strong; a frameshift with PVS1 strong.
-        let mut names = vec!["chrom", "pos", "ref", "variant_id", "DOMAINS", "Consequence"];
+        let mut names = vec![
+            "chrom",
+            "pos",
+            "ref",
+            "variant_id",
+            "DOMAINS",
+            "Consequence",
+        ];
         let flags = [
             "splicing_len_changing",
             "splicing_frameshift",

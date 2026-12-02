@@ -598,10 +598,8 @@ mod tests {
             hcseeker_hotspots: vec![],
             rmc_constrained: vec![],
         };
-        let path = std::env::temp_dir().join(format!(
-            "priva_pm1_truncation_{}.rkyv",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("priva_pm1_truncation_{}.rkyv", std::process::id()));
         crate::rust_cache::write_cache(
             &path,
             PM1_REGIONS_PKL,
@@ -609,7 +607,12 @@ mod tests {
         )
         .unwrap();
         let text = |values: &[&str]| {
-            Column::Text(values.iter().map(|value| Some((*value).to_owned())).collect())
+            Column::Text(
+                values
+                    .iter()
+                    .map(|value| Some((*value).to_owned()))
+                    .collect(),
+            )
         };
         // Rows: a frameshift losing a functional domain; one losing none; a stop gained losing
         // one but with PVS1 very strong; a damaging missense in an intolerant domain.
@@ -648,7 +651,10 @@ mod tests {
             path.to_str().unwrap(),
         )
         .unwrap();
-        assert_eq!(output.criterion("PM1"), Some(&Column::Int(vec![2, 0, 0, 2])));
+        assert_eq!(
+            output.criterion("PM1"),
+            Some(&Column::Int(vec![2, 0, 0, 2]))
+        );
         std::fs::remove_file(path).unwrap();
     }
 }

@@ -1020,6 +1020,7 @@ pub(crate) fn run_step(args: &StepArguments, cutoffs: &Cutoffs) -> Result<Table>
         &known,
         &pm5_index,
         &mut gain_of_function,
+        &clinvar_patho,
         &pvs1_values,
         args.threads,
         cutoffs.known_pathogenic_comparison,

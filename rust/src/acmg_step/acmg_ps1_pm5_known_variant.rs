@@ -768,16 +768,27 @@ pub(crate) fn table_transcripts(table: &Table) -> Result<HashSet<String>> {
 /// PM5 is the owner's rules (`acmg_pm5_residue_rules`) over `pm5_index`, given only where PS1
 /// is 0 and the row has no identical confident ClinVar change, and to a truncating variant only
 /// where PVS1 is 0. `pm5_rule` (handed on, not a table column) names the rule of each PM5.
+/// A row whose PS3 comes from its own ClinVar record (`ps3_clinvar_patho`: "Pathogenic" at two
+/// stars or more) gets neither PS1 nor PM5, which would count that same record again (user,
+/// 2 December 2026).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ps1_pm5_criteria(
     table: &Table,
     known: &ClinvarKnownVariants,
     pm5_index: &Pm5Index,
     gain_of_function: &mut dyn GainOfFunction,
+    ps3_clinvar_patho: &[bool],
     pvs1_criteria: &[i64],
     threads: i64,
     spliceai_cutoff: f64,
 ) -> Result<StepOutput> {
     let rows = table.rows;
+    if ps3_clinvar_patho.len() != rows {
+        return Err(invalid(format!(
+            "ps3_clinvar_patho has {} values for {rows} rows",
+            ps3_clinvar_patho.len()
+        )));
+    }
     if pvs1_criteria.len() != rows {
         return Err(invalid(format!(
             "pvs1_criteria has {} values for {rows} rows",
@@ -868,10 +879,12 @@ pub(crate) fn ps1_pm5_criteria(
         } else if splice == SpliceMatch::Ps1Supporting {
             ps1[row] = 1;
         }
-        if clnsig_pathogenic[row] && high_review[row] {
+        // Self-matching: the variant's own confident pathogenic ClinVar record. The
+        // lowercase test alone misses plain "Pathogenic", which gives PS3.
+        if (clnsig_pathogenic[row] && high_review[row]) || ps3_clinvar_patho[row] {
             ps1[row] = 0;
         }
-        if ps1[row] != 0 || ps1_eligible[row] {
+        if ps1[row] != 0 || ps1_eligible[row] || ps3_clinvar_patho[row] {
             continue;
         }
         let Some(query) = protein_change(&consequence[row], &raw_pp[row], &hgvsp[row]) else {
@@ -899,7 +912,8 @@ pub(crate) fn ps1_pm5_criteria(
 /// `priva acmg-step acmg_ps1_pm5_known_variant <function>`:
 ///
 /// - `PS1_PM5_criteria`, options `clinvar_aa_dict_pkl`, `clinvar_splice_dict_pkl`,
-///   `clinvar_pm5_index`, `pvs1_criteria` (list of ints), `threads` (default 10),
+///   `clinvar_pm5_index`, `pvs1_criteria` (list of ints), `ps3_clinvar_patho` (list of
+///   booleans, default all false), `threads` (default 10),
 ///   `spliceai_cutoff` (default 0.5), and gain of function either as `gof_hgvsp` (a list of
 ///   HGVSp) or from `mechanism_json` with `symbols` (the hub's resolutions, as
 ///   `gene_mechanism_variants` takes them) and `assembly` (default hg38): a frame of `PS1`,
@@ -918,6 +932,8 @@ pub(crate) fn run_harness(function: &str, call: &HarnessCall) -> Result<Table> {
     let pvs1 =
         harness_options::int_list(options, "pvs1_criteria")?.unwrap_or_else(|| vec![0; table.rows]);
     let cutoff = harness_options::float(options, "spliceai_cutoff")?.unwrap_or(0.5);
+    let ps3_clinvar_patho = harness_options::bool_list(options, "ps3_clinvar_patho")?
+        .unwrap_or_else(|| vec![false; table.rows]);
     let load = || -> Result<ClinvarKnownVariants> {
         ClinvarKnownVariants::load(
             harness_options::required_text(options, "clinvar_aa_dict_pkl")?,
@@ -946,6 +962,7 @@ pub(crate) fn run_harness(function: &str, call: &HarnessCall) -> Result<Table> {
                         &known,
                         &pm5_index,
                         &mut gain_of_function,
+                        &ps3_clinvar_patho,
                         &pvs1,
                         threads,
                         cutoff,
@@ -963,6 +980,7 @@ pub(crate) fn run_harness(function: &str, call: &HarnessCall) -> Result<Table> {
                         &known,
                         &pm5_index,
                         &mut gain_of_function,
+                        &ps3_clinvar_patho,
                         &pvs1,
                         threads,
                         cutoff,
@@ -1289,9 +1307,33 @@ mod tests {
             },
         )]);
         let mut gain = ListedGainOfFunction(HashSet::new());
-        let output = ps1_pm5_criteria(&table, &known, &index, &mut gain, &[0; 3], 1, 0.2).unwrap();
+        let output = ps1_pm5_criteria(
+            &table,
+            &known,
+            &index,
+            &mut gain,
+            &[false; 3],
+            &[0; 3],
+            1,
+            0.2,
+        )
+        .unwrap();
         assert_eq!(output.criteria[0].1, Column::Int(vec![3, 0, 0]));
         assert_eq!(output.criteria[1].1, Column::Int(vec![0, 2, 0]));
+        // When PS3 comes from the row's own ClinVar record, neither PS1 nor PM5 is given.
+        let output = ps1_pm5_criteria(
+            &table,
+            &known,
+            &index,
+            &mut gain,
+            &[true, true, false],
+            &[0; 3],
+            1,
+            0.2,
+        )
+        .unwrap();
+        assert_eq!(output.criteria[0].1, Column::Int(vec![0, 0, 0]));
+        assert_eq!(output.criteria[1].1, Column::Int(vec![0, 0, 0]));
         std::fs::remove_file(aa).unwrap();
         std::fs::remove_file(splice).unwrap();
     }
@@ -1464,6 +1506,7 @@ mod tests {
             &known,
             &Pm5Index::default(),
             &mut gain,
+            &[false],
             &[0],
             1,
             0.2,

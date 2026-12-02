@@ -32,6 +32,19 @@ pub(super) const HIGH_CONFIDENCE_STATUS: [&str; 3] = [
 /// The SpliceAI cutoff PP3_BP4_criteria uses when the caller gives none.
 pub(crate) const DEFAULT_SPLICEAI_NO_IMPACT_CUTOFF: f64 = 0.1;
 
+/// Rust only (user decision of 2 December 2026): BP4 for a missense variant needs an
+/// AlphaMissense score below 0.34, the authors' "likely benign" class (Cheng et al., Science
+/// 2023). Python gives BP4 below 0.564, which includes the authors' "ambiguous" class
+/// (0.34 to 0.564), and counts a missing score as benign; here a missing score is no evidence.
+pub(crate) const ALPHAMISSENSE_LIKELY_BENIGN_BELOW: f64 = 0.34;
+
+/// Rust only (user decision of 2 December 2026): a variant of any consequence whose largest
+/// SpliceAI2 delta score is at least 0.3 gets PP3 for a predicted splicing effect. Python reads
+/// SpliceAI for PP3 only through `splicing_lof` (0.5 on SpliceAI2), and only for splice-region
+/// variants. The same value as the scope check's `SPLICEAI2_KEEP_SCORE`; it is on SpliceAI2's
+/// scale, so SpliceAI v1 scores keep Python's PP3.
+pub(crate) const SPLICEAI2_PP3_SCORE: f64 = 0.3;
+
 /// `(?:^|[&,;|])(?:HC|OS)(?:[&,;|]|$)` searched in a text: a field of `HC` or `OS`
 /// between the separators `& , ; |`. Python's `$` also matches before a final line
 /// break, so the last field may be followed by one `\n`.
@@ -57,11 +70,15 @@ fn loftee_mask(table: &Table) -> Result<Vec<bool>> {
         .collect())
 }
 
-/// `PP3_BP4_criteria(df, pvs1_criteria, spliceai_no_impact_cutoff=...)`: `(PP3, BP4)`.
+/// `PP3_BP4_criteria(df, pvs1_criteria, spliceai_no_impact_cutoff=...)`: `(PP3, BP4)`, with
+/// two Rust-only changes: BP4 for a missense needs an AlphaMissense score below
+/// `ALPHAMISSENSE_LIKELY_BENIGN_BELOW`, and `spliceai2_pp3_score` (when given) adds PP3 for a
+/// variant whose largest SpliceAI delta score reaches it.
 pub(crate) fn pp3_bp4_criteria(
     table: &Table,
     pvs1_criteria: Option<&[i64]>,
     spliceai_no_impact_cutoff: f64,
+    spliceai2_pp3_score: Option<f64>,
 ) -> Result<StepOutput> {
     let rows = table.rows;
     if let Some(pvs1) = pvs1_criteria
@@ -106,7 +123,8 @@ pub(crate) fn pp3_bp4_criteria(
     let loftee_splice_lof = splice_variant.and(&Mask::Plain(loftee_mask(table)?));
 
     let primateai = fill_missing(numeric_column(table, "PrimateAI")?, 0.0);
-    let am_pathogenicity = fill_missing(numeric_column(table, "am_pathogenicity")?, 0.0);
+    // Not filled: a missing AlphaMissense score gives no BP4.
+    let am_pathogenicity = numeric_column(table, "am_pathogenicity")?;
     let cadd_phred = numeric_column(table, "CADD_phred")?;
     let cadd_reg_phred = numeric_column(table, "CADD_reg_phred")?;
     let cadd_phred_high = Mask::Plain(cadd_phred.iter().map(|value| *value >= 20.0).collect());
@@ -173,6 +191,13 @@ pub(crate) fn pp3_bp4_criteria(
             .or(&cadd_phred_high)
             .and(&splice_variant)
             .or(&utr_lof.and(&five_utr_variant)));
+    let spliceai_pp3 = Mask::Plain(
+        spliceai_max
+            .iter()
+            .map(|value| spliceai2_pp3_score.is_some_and(|cutoff| *value >= cutoff))
+            .collect(),
+    );
+    let pp3 = spliceai_pp3.or(&pp3);
     let clinvar_patho = clnsig.pop().expect("two patterns").and(&high_confidence);
     let clinvar_benign = clnsig.pop().expect("two patterns").and(&high_confidence);
     let mut pp3 = pp3.and(&clinvar_benign.invert()?);
@@ -184,7 +209,7 @@ pub(crate) fn pp3_bp4_criteria(
         .and(&Mask::Plain(
             am_pathogenicity
                 .iter()
-                .map(|value| *value < 0.564)
+                .map(|value| *value < ALPHAMISSENSE_LIKELY_BENIGN_BELOW)
                 .collect(),
         ))
         .and(&missense_variant);
@@ -275,8 +300,9 @@ pub(crate) fn bp7_criteria(table: &Table) -> Result<StepOutput> {
 
 /// `priva acmg-step acmg_pp3_bp4_bp7_insilico <function>`: runs one converted function on a frame.
 ///
-/// - `PP3_BP4_criteria`, options `pvs1_criteria` (list of ints or null) and
-///   `spliceai_no_impact_cutoff` (default 0.1): a frame of `PP3`, `BP4` (int64);
+/// - `PP3_BP4_criteria`, options `pvs1_criteria` (list of ints or null),
+///   `spliceai_no_impact_cutoff` (default 0.1) and the Rust-only `spliceai2_pp3_score`
+///   (default null: no SpliceAI PP3 arm): a frame of `PP3`, `BP4` (int64);
 /// - `BP7_criteria`: a frame of `BP7` (int64).
 pub(crate) fn run_harness(function: &str, call: &HarnessCall) -> Result<Table> {
     let output = match function {
@@ -284,7 +310,8 @@ pub(crate) fn run_harness(function: &str, call: &HarnessCall) -> Result<Table> {
             let pvs1 = harness_options::int_list(&call.options, "pvs1_criteria")?;
             let cutoff = harness_options::float(&call.options, "spliceai_no_impact_cutoff")?
                 .unwrap_or(DEFAULT_SPLICEAI_NO_IMPACT_CUTOFF);
-            pp3_bp4_criteria(&call.table, pvs1.as_deref(), cutoff)?
+            let pp3_score = harness_options::float(&call.options, "spliceai2_pp3_score")?;
+            pp3_bp4_criteria(&call.table, pvs1.as_deref(), cutoff, pp3_score)?
         }
         "BP7_criteria" => bp7_criteria(&call.table)?,
         _ => return Err(not_converted("acmg_pp3_bp4_bp7_insilico", function)),
@@ -784,5 +811,76 @@ mod tests {
         };
         let output = bp7_criteria(&table).unwrap();
         assert_eq!(output.criterion("BP7"), Some(&Column::Int(vec![0, 0, 0])));
+    }
+
+    #[test]
+    fn bp4_needs_likely_benign_alphamissense_and_pp3_reads_spliceai2() {
+        // Rows: DDC p.Arg285Trp (AlphaMissense 0.5247, ambiguous); a likely benign missense;
+        // a missense with no scores; ETFDH c.35-1667A>G (intronic, SpliceAI2 0.30); an
+        // intronic variant at SpliceAI2 0.25.
+        let nan = f64::NAN;
+        let names = [
+            "Consequence",
+            "PrimateAI",
+            "am_pathogenicity",
+            "am_class",
+            "CADD_phred",
+            "CADD_reg_phred",
+            "splicing_lof",
+            "SpliceAI_pred_DS_AG",
+            "SpliceAI_pred_DS_AL",
+            "SpliceAI_pred_DS_DG",
+            "SpliceAI_pred_DS_DL",
+            "vep_consq_lof",
+            "5UTR_lof",
+            "CLNSIG",
+            "CLNREVSTAT",
+        ];
+        let table = Table {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            columns: vec![
+                text(&[
+                    Some("missense_variant"),
+                    Some("missense_variant"),
+                    Some("missense_variant"),
+                    Some("intron_variant"),
+                    Some("intron_variant"),
+                ]),
+                Column::Float(vec![0.686, 0.3, nan, nan, nan]),
+                Column::Float(vec![0.5247, 0.2, nan, nan, nan]),
+                text(&[Some("ambiguous"), Some("likely_benign"), None, None, None]),
+                Column::Float(vec![nan; 5]),
+                Column::Float(vec![nan; 5]),
+                Column::Bool(vec![false; 5]),
+                Column::Float(vec![0.0, 0.0, 0.0, 0.3, 0.25]),
+                Column::Float(vec![0.0, 0.0, 0.0, 0.25, 0.0]),
+                Column::Float(vec![0.0; 5]),
+                Column::Float(vec![0.0; 5]),
+                Column::Bool(vec![false; 5]),
+                Column::Bool(vec![false; 5]),
+                text(&[None; 5]),
+                text(&[None; 5]),
+            ],
+            rows: 5,
+        };
+        let with_spliceai =
+            pp3_bp4_criteria(&table, None, 0.1, Some(SPLICEAI2_PP3_SCORE)).unwrap();
+        assert_eq!(
+            with_spliceai.criterion("PP3"),
+            Some(&Column::Int(vec![0, 0, 0, 1, 0]))
+        );
+        assert_eq!(
+            with_spliceai.criterion("BP4"),
+            Some(&Column::Int(vec![0, 1, 0, 0, 0]))
+        );
+        let without = pp3_bp4_criteria(&table, None, 0.1, None).unwrap();
+        assert_eq!(
+            without.criterion("PP3"),
+            Some(&Column::Int(vec![0, 0, 0, 0, 0]))
+        );
+        assert_eq!(
+            without.criterion("BP4"),
+            Some(&Column::Int(vec![0, 1, 0, 0, 0]))
+        );
     }
 }

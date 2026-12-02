@@ -35,7 +35,7 @@ use super::acmg_pm4_bp3_protein_length::pm4_bp3_criteria;
 use super::acmg_pm5_residue_rules::{CuratedGainOfFunction, Pm5Index};
 use super::acmg_pp1_bs4_bp2_pm3_family::{bp2_pm3_criteria_across, bs4_criteria, pp1_criteria};
 use super::acmg_pp3_bp4_bp7_insilico::pandas_masks::python_str;
-use super::acmg_pp3_bp4_bp7_insilico::{bp7_criteria, pp3_bp4_criteria};
+use super::acmg_pp3_bp4_bp7_insilico::{SPLICEAI2_PP3_SCORE, bp7_criteria, pp3_bp4_criteria};
 use super::acmg_ps1_pm5_known_variant::{
     ClinvarKnownVariants, ps1_pm5_criteria, table_transcripts,
 };
@@ -1064,7 +1064,13 @@ pub(crate) fn run_step(args: &StepArguments, cutoffs: &Cutoffs) -> Result<Table>
     )?;
     drop(clinvar_gene_stat);
 
-    let pp3_bp4 = pp3_bp4_criteria(&table, Some(&pvs1_values), cutoffs.no_splicing_impact)?;
+    // The PP3 SpliceAI score is on SpliceAI2's scale; SpliceAI v1 scores keep Python's PP3.
+    let pp3_bp4 = pp3_bp4_criteria(
+        &table,
+        Some(&pvs1_values),
+        cutoffs.no_splicing_impact,
+        (*cutoffs == SPLICEAI2).then_some(SPLICEAI2_PP3_SCORE),
+    )?;
     let pp5_bp6 = pp5_bp6_criteria(&table, &clinvar_patho, &clinvar_benign)?;
 
     let ba1 = ba1_criteria(&table)?;

@@ -1017,6 +1017,11 @@ fn alternative_start_genes(table: &Table, start_lost: &[bool]) -> Result<Pathoge
 /// `PVS1_criteria(df, ...)`: the PVS1 strengths (int64, 0 to 4), the alt_start columns
 /// `evaluate_start_lost_with_cds` adds to the table, and the `span_functional_domains` array
 /// handed on as `locate_intol_domains`.
+/// Rust only (user decision of 2 December 2026): a gene passes the PVS1 gene check through its
+/// mean AlphaMissense score when that mean is above 0.564, the authors' cutoff of the "likely
+/// pathogenic" class (Cheng et al., Science 2023). Python uses 0.6.
+pub(crate) const GENE_MEAN_ALPHAMISSENSE_ABOVE: f64 = 0.564;
+
 pub(crate) fn pvs1_criteria(table: &Table, arguments: &Pvs1Arguments) -> Result<StepOutput> {
     let rows = table.rows;
     let mechanism = variant_mechanism_masks(table)?;
@@ -1040,7 +1045,7 @@ pub(crate) fn pvs1_criteria(table: &Table, arguments: &Pvs1Arguments) -> Result<
     let am_intolerant: Vec<bool> = if table.column_index("Gene_avg_AM_score").is_some() {
         numeric_column(table, "Gene_avg_AM_score")?
             .iter()
-            .map(|value| !value.is_nan() && *value > 0.6)
+            .map(|value| !value.is_nan() && *value > GENE_MEAN_ALPHAMISSENSE_ABOVE)
             .collect()
     } else {
         vec![false; rows]

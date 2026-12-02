@@ -75,14 +75,23 @@ fn locate_pm1_region(
 
 /// `PM1_criteria(df, pvs1_criteria, loc_intol_domain, clinvar_patho, pm1_regions_pkl)`: PM1
 /// (strength 2), and `loc_intol_domain` passed on unchanged (PM4/BP3 reads it).
+///
+/// Rust only (user decision of 2 December 2026): a frameshift or stop-gained variant also gets
+/// PM1 when `truncation_lost_functional_domain` (from PVS1) says it loses a well-established
+/// functional domain, under the same PVS1 gate (PVS1 below moderate). Python dropped PM1 for
+/// truncating variants on 16 August 2026.
 pub(crate) fn pm1_criteria(
     table: &Table,
     pvs1_criteria: &[i64],
     loc_intol_domain: &[bool],
+    truncation_lost_functional_domain: &[bool],
     pm1_regions_pkl: &str,
 ) -> Result<StepOutput> {
     let rows = table.rows;
-    if pvs1_criteria.len() != rows || loc_intol_domain.len() != rows {
+    if pvs1_criteria.len() != rows
+        || loc_intol_domain.len() != rows
+        || truncation_lost_functional_domain.len() != rows
+    {
         return Err(invalid(
             "pvs1_criteria and loc_intol_domain must cover every row",
         ));
@@ -133,6 +142,7 @@ pub(crate) fn pm1_criteria(
         .and(&eligible)
         .or(&Mask::Plain(rmc_hit).and(&eligible))
         .or(&Mask::Plain(loc_intol_domain.to_vec()).and(&eligible))
+        .or(&Mask::Plain(truncation_lost_functional_domain.to_vec()))
         .and(&Mask::Plain(
             pvs1_criteria.iter().map(|value| *value < 2).collect(),
         ));
@@ -407,7 +417,10 @@ pub(crate) fn run_harness(function: &str, call: &HarnessCall) -> Result<Table> {
             let loc = harness_options::bool_list(options, "loc_intol_domain")?
                 .ok_or_else(|| invalid("option loc_intol_domain is required"))?;
             let path = harness_options::required_text(options, "pm1_regions_pkl")?;
-            let output = pm1_criteria(table, &pvs1, &loc, path)?;
+            // Rust only; without the option no truncating variant gets PM1, as in Python.
+            let lost = harness_options::bool_list(options, "truncation_lost_functional_domain")?
+                .unwrap_or_else(|| vec![false; table.rows]);
+            let output = pm1_criteria(table, &pvs1, &loc, &lost, path)?;
             let mut columns: Vec<(String, Column)> = output
                 .criteria
                 .iter()
@@ -573,5 +586,69 @@ mod tests {
             locate_pm1_region(Some(Cell::Int(1)), Some(Cell::Int(7)), &cache).unwrap(),
             (false, false)
         );
+    }
+
+    #[test]
+    fn pm1_scores_truncations_that_lose_a_functional_domain_without_pvs1() {
+        use crate::cache_convert::pm1_regions::{PM1_REGIONS_PKL, Pm1Regions};
+        let root = Pm1Regions {
+            provenance: vec![],
+            das_intolerant_domains: vec![],
+            metadata: vec![],
+            hcseeker_hotspots: vec![],
+            rmc_constrained: vec![],
+        };
+        let path = std::env::temp_dir().join(format!(
+            "priva_pm1_truncation_{}.rkyv",
+            std::process::id()
+        ));
+        crate::rust_cache::write_cache(
+            &path,
+            PM1_REGIONS_PKL,
+            &rkyv::to_bytes::<rkyv::rancor::Error>(&root).unwrap(),
+        )
+        .unwrap();
+        let text = |values: &[&str]| {
+            Column::Text(values.iter().map(|value| Some((*value).to_owned())).collect())
+        };
+        // Rows: a frameshift losing a functional domain; one losing none; a stop gained losing
+        // one but with PVS1 very strong; a damaging missense in an intolerant domain.
+        let table = Table {
+            names: [
+                "Consequence",
+                "am_class",
+                "PrimateAI",
+                "am_pathogenicity",
+                "Feature",
+                "Protein_position",
+            ]
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+            columns: vec![
+                text(&[
+                    "frameshift_variant",
+                    "frameshift_variant",
+                    "stop_gained",
+                    "missense_variant",
+                ]),
+                text(&["", "", "", "likely_pathogenic"]),
+                Column::Float(vec![f64::NAN, f64::NAN, f64::NAN, 0.9]),
+                Column::Float(vec![f64::NAN, f64::NAN, f64::NAN, 0.9]),
+                text(&["ENST1"; 4]),
+                text(&["96/178"; 4]),
+            ],
+            rows: 4,
+        };
+        let output = pm1_criteria(
+            &table,
+            &[0, 0, 4, 0],
+            &[false, false, false, true],
+            &[true, false, true, false],
+            path.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(output.criterion("PM1"), Some(&Column::Int(vec![2, 0, 0, 2])));
+        std::fs::remove_file(path).unwrap();
     }
 }

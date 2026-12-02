@@ -258,9 +258,11 @@ pub(crate) fn pm4_bp3_criteria(
     let stop_loss = text_contains(table, "Consequence", None, &["stop_lost"])?
         .remove(0)
         .fillna(false);
-    let escaping = text_contains(table, "NMD", Some("."), &["escaping"])?.remove(0);
-    let end_trunc = text_contains(table, "LoF_filter", Some("."), &["END_TRUNC"])?.remove(0);
-    let nmd_escaping_trunc = frameshift.or(&stop_gained).and(&escaping.or(&end_trunc));
+    // Python gives PM4 to frameshift and stop-gained variants that escape decay (the VEP NMD
+    // plugin or LOFTEE END_TRUNC). Rust only (user decision of 2 December 2026): those predicted
+    // to decay get it too, under the same PVS1 gates, so a truncation in a gene without a
+    // loss-of-function history is scored for its change of protein length.
+    let truncating = frameshift.or(&stop_gained);
 
     let has_functional_domain = Mask::Plain(loc_intol_domain.to_vec())
         .or(&bool_input_fillna_false(
@@ -281,7 +283,7 @@ pub(crate) fn pm4_bp3_criteria(
     let pm4_inframe_eligible = all_inframe
         .and(&exclude_from_pm4.invert()?)
         .and(&in_repetitive_region.invert()?.or(&has_functional_domain));
-    let pm4_eligible = pm4_inframe_eligible.or(&stop_loss).or(&nmd_escaping_trunc);
+    let pm4_eligible = pm4_inframe_eligible.or(&stop_loss).or(&truncating);
     let bp3_eligible = all_inframe
         .and(&in_repetitive_region)
         .and(&has_functional_domain.invert()?)
@@ -381,6 +383,50 @@ mod tests {
         // v1 [10, 30) spans two regions but lies in neither; v3 [25, 31) ends past 30;
         // v4 [39, 40) ends where [40, 41) starts.
         assert_eq!(inside, vec!["v2", "v5", "v6"]);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn pm4_scores_truncations_predicted_to_decay_without_pvs1() {
+        let directory =
+            std::env::temp_dir().join(format!("priva_pm4_truncation_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let regions = directory.join("repeats.bed");
+        std::fs::write(&regions, "").unwrap();
+        let text = |values: &[&str]| {
+            Column::Text(values.iter().map(|value| Some((*value).to_owned())).collect())
+        };
+        // Rows: a frameshift predicted to decay without PVS1 (a gene without a loss-of-function
+        // history); a stop gained with PVS1 very strong; a frameshift with PVS1 strong.
+        let mut names = vec!["chrom", "pos", "ref", "variant_id", "DOMAINS", "Consequence"];
+        let flags = [
+            "splicing_len_changing",
+            "splicing_frameshift",
+            "5UTR_len_changing",
+            "5UTR_frameshift",
+            "vep_consq_len_changing",
+            "splicing_span_intol_domain",
+            "5UTR_span_intol_domain",
+            "span_functional_domains",
+        ];
+        names.extend(flags);
+        let mut columns = vec![
+            text(&["chr4"; 3]),
+            Column::Int(vec![100, 200, 300]),
+            text(&["T"; 3]),
+            text(&["v1", "v2", "v3"]),
+            text(&["Pfam:PF11594"; 3]),
+            text(&["frameshift_variant", "stop_gained", "frameshift_variant"]),
+        ];
+        columns.extend(flags.iter().map(|_| Column::Bool(vec![false; 3])));
+        let table = Table {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            columns,
+            rows: 3,
+        };
+        let output =
+            pm4_bp3_criteria(&table, &[0, 4, 3], regions.to_str().unwrap(), &[false; 3]).unwrap();
+        assert_eq!(output.criterion("PM4"), Some(&Column::Int(vec![2, 0, 0])));
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

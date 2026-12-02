@@ -1039,10 +1039,15 @@ pub(crate) fn run_step(args: &StepArguments, cutoffs: &Cutoffs) -> Result<Table>
         }
     };
 
+    let truncation_lost_functional_domain = bool_values(
+        &passed_on(&pvs1_output, "truncation_lost_functional_domain")?,
+        "truncation_lost_functional_domain",
+    )?;
     let pm1 = pm1_criteria(
         &table,
         &pvs1_values,
         &locate_intol_domains,
+        &truncation_lost_functional_domain,
         &args.pm1_regions_pkl,
     )?;
     let loc_intol_domain = bool_values(&passed_on(&pm1, "loc_intol_domain")?, "loc_intol_domain")?;

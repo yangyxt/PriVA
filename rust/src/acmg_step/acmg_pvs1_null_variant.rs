@@ -539,6 +539,51 @@ fn downstream_domain_impact(
     Ok(false)
 }
 
+/// Rust only (user decision of 2 December 2026): whether the protein of a variant predicted to
+/// decay loses a well-established functional domain. The whole protein is lost, so any domain
+/// VEP lists at the variant or the domain map holds for the transcript counts when it is on the
+/// intolerant list or classed functional, as in `downstream_domain_impact`.
+fn protein_has_functional_domain(
+    resources: &RowResources,
+    transcript: RowValue<'_>,
+    domains: &str,
+    gene: &str,
+) -> Result<bool> {
+    for domain in domains.split('&').filter(|domain| !domain.is_empty()) {
+        if resources.intolerant.contains(&format!("{gene}:{domain}"))
+            || resources.functional(domain)?
+        {
+            return Ok(true);
+        }
+    }
+    let RowValue::Text(transcript) = transcript else {
+        return Ok(false);
+    };
+    let base = transcript.split('.').next().unwrap_or("");
+    let Some(protein_domains) = resources.domains.transcripts.get(base) else {
+        return Ok(false);
+    };
+    for (_, path) in protein_domains {
+        let Some((_, domain)) = path.split_once(':') else {
+            return Err(python_error("IndexError", "list index out of range"));
+        };
+        if resources.intolerant.contains(&format!("{gene}:{domain}"))
+            || resources.functional(domain)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A mask as plain flags, a missing value as false.
+fn mask_flags(mask: &Mask) -> Vec<bool> {
+    match mask {
+        Mask::Plain(values) => values.clone(),
+        Mask::Object(values) => values.iter().map(|value| value.unwrap_or(false)).collect(),
+    }
+}
+
 /// `downstream_exon_patho_af(row, dict, logic="any", threshold)`.
 fn downstream_exon_patho_af(
     resources: &RowResources,
@@ -1140,6 +1185,29 @@ pub(crate) fn pvs1_criteria(table: &Table, arguments: &Pvs1Arguments) -> Result<
     assign(&mut pvs1, 4, |_| nmd_variants.and(&lof))?;
     let end_truncation = text_contains(table, "LoF_filter", Some("."), &["END_TRUNC"])?.remove(0);
     let escaping = truncating.and(&nmd_escaping.or(&end_truncation));
+    // Rust only (user decision of 2 December 2026), read by PM1: whether a frameshift or
+    // stop-gained variant loses a well-established functional domain. One that escapes decay
+    // loses the domains at and after its stop (`intolerant` above); one predicted to decay loses
+    // the whole protein.
+    let truncating_flags = mask_flags(&truncating);
+    let escaping_flags = mask_flags(&escaping);
+    let mut lost_functional_domain = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let lost = if !truncating_flags[row] {
+            false
+        } else if escaping_flags[row] {
+            intolerant[row]
+        } else {
+            let reader = RowReader { table, row };
+            protein_has_functional_domain(
+                &resources,
+                reader.get("Feature")?,
+                &reader.get("DOMAINS")?.python_str(),
+                &reader.get("Gene")?.python_str(),
+            )?
+        };
+        lost_functional_domain.push(lost);
+    }
     let escaping_intol = escaping.and(&intol);
     assign(&mut pvs1, 3, |current| {
         escaping_intol.and(&lof).and(&below(current, 3))
@@ -1306,7 +1374,13 @@ pub(crate) fn pvs1_criteria(table: &Table, arguments: &Pvs1Arguments) -> Result<
     Ok(StepOutput {
         criteria: vec![("PVS1", Column::Int(pvs1))],
         columns,
-        passed_on: vec![("locate_intol_domains".to_owned(), Column::Bool(intolerant))],
+        passed_on: vec![
+            ("locate_intol_domains".to_owned(), Column::Bool(intolerant)),
+            (
+                "truncation_lost_functional_domain".to_owned(),
+                Column::Bool(lost_functional_domain),
+            ),
+        ],
     })
 }
 

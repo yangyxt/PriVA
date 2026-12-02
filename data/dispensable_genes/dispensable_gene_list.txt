@@ -1,4 +1,10 @@
 # The list summarized from Table S1 from research https://www.pnas.org/doi/10.1073/pnas.1917993117
+# Symbols updated 2 December 2026 to the current HGNC symbol of the same gene (PriVA bundled HGNC table; for RP11-166B2.1 its Ensembl gene id):
+# C14orf105 to CCDC198, C17orf77 to CD300LD-AS1, C1orf227 to SPATA45, CCDC163P to CCDC163, SPERT to CBY2, TCTEX1D1 to DYNLT5,
+# THEG to SPMAP2, ZBED6CL to ZBED10P, ZNF812 to ZNF812P, RP11-166B2.1 (ENSG00000234719) to NPIPB2.
+# CLECL1 kept (VEP still writes it, for ENSG00000293488) and CLECL1P added (the HGNC symbol of ENSG00000184293, the gene of the study).
+# Kept unchanged, though they match no current symbol: TXNRD3NB and C10orf113 (HGNC merged them into TXNRD3 and NEBL, whole genes not shown
+# to be dispensable), AC005609.1 (retired from Ensembl), RP11-1396O13.13 (now an unnamed pseudogene), LILRA3 (only on GRCh38 alternate haplotypes).
 ABCA10
 AC005609.1
 ACSM2A
@@ -10,17 +16,18 @@ ARMS2
 BPHL
 C10orf113
 C12orf60
-C14orf105
-C17orf77
-C1orf227
+CCDC198
+CD300LD-AS1
+SPATA45
 CALML4
 CATSPER2
-CCDC163P
+CCDC163
 CD200R1L
 CELA1
 CFHR1
 CHRFAM7A
 CLECL1
+CLECL1P
 CNTNAP3B
 COL16A1
 COL6A5
@@ -133,7 +140,7 @@ RETNLB
 RFPL1
 RNF32
 RP11-1396O13.13
-RP11-166B2.1
+NPIPB2
 SDR42E1
 SEC14L4
 SIGLEC12
@@ -146,11 +153,11 @@ SLFN12L
 SLFN13
 SPATA4
 SPATA8
-SPERT
+CBY2
 TCHHL1
-TCTEX1D1
+DYNLT5
 TEX26
-THEG
+SPMAP2
 TIGD6
 TLR5
 TPSD1
@@ -158,10 +165,10 @@ TXNRD3NB
 ULBP3
 UNC93A
 ZACN
-ZBED6CL
+ZBED10P
 ZNF117
 ZNF474
 ZNF480
 ZNF80
-ZNF812
+ZNF812P
 ZNF860

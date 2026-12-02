@@ -1320,9 +1320,16 @@ pub(crate) fn sort_and_rank_variants(
         };
         let genes = gene_list(path)?;
         let listed = symbol_mask(&df, &genes)?;
+        // The dispensable gene list (Rust-only revision, user, 2 December 2026): a variant
+        // that matches a known gain-of-function record (`is_exact_gof`) is not lowered; every
+        // other variant counts as acting through loss of function and is.
         let index: Vec<f64> = listed
             .iter()
-            .map(|listed| if *listed { weight } else { 1.0 })
+            .enumerate()
+            .map(|(row, listed)| {
+                let spared = column == "dispensable_gene_index" && exact_gof[row];
+                if *listed && !spared { weight } else { 1.0 }
+            })
             .collect();
         df.set_column(column, Column::Float(index.clone()));
         let gain: Vec<f64> = match &phenotype_index {
@@ -1974,6 +1981,52 @@ mod tests {
             Column::Float(values) => values.clone(),
             _ => panic!("{name} is not a float column"),
         }
+    }
+
+    #[test]
+    fn dispensable_gene_penalty_spares_known_gain_of_function_variants() {
+        // Two variants of the listed gene G1 with the same ACMG score: the first matches a
+        // known gain-of-function record, the second does not and counts as loss of function.
+        let input = table(vec![
+            ("chrom", texts(&["chr1", "chr1"])),
+            ("pos", Column::Int(vec![5, 7])),
+            ("ref", texts(&["A", "C"])),
+            ("alt", texts(&["T", "G"])),
+            ("BIOTYPE", texts(&["protein_coding", "protein_coding"])),
+            ("SYMBOL", texts(&["G1", "G1"])),
+            ("ACMG_quant_score", Column::Float(vec![0.5, 0.5])),
+            ("var_plausible_patho_mechs", texts(&["", ""])),
+            ("variant_effect", texts(&["exact_known_GOF", "uncertain"])),
+            ("variant_id", texts(&["1:5:A-T", "1:7:C-G"])),
+        ]);
+        let directory =
+            std::env::temp_dir().join(format!("priva_dispensable_gof_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let list = directory.join("dispensable_genes.txt");
+        std::fs::write(&list, "# a comment line\nG1\n").unwrap();
+        let list = list.display().to_string();
+        let options = RankingOptions {
+            pext_tissues: "",
+            pext_low_expression_cutoff: 0.1,
+            pext_penalty_floor: 0.8,
+            pext_penalty_shape: 0.5,
+            relevant_gene_list: None,
+            dispensable_gene_list: Some(&list),
+            phenotype_gene_ranking: None,
+            keep_listed_genes: false,
+            in_scope_only: false,
+            ignore_patient_copies: false,
+            spliceai_keep_score: None,
+        };
+        let ranked = sort_and_rank_variants(input, None, None, &options).unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
+        assert_eq!(
+            ranked.column("variant_id").unwrap(),
+            &texts(&["1:5:A-T", "1:7:C-G"])
+        );
+        assert_eq!(floats(&ranked, "dispensable_gene_index"), vec![1.0, 0.9]);
+        let scores = floats(&ranked, "sort_index");
+        assert!((scores[0] - 0.5).abs() < 1e-12 && (scores[1] - 0.45).abs() < 1e-12);
     }
 
     #[test]

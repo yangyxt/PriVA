@@ -1516,8 +1516,14 @@ mod tests {
             ("variant_penetrance", text(&["complete"; 2])),
             ("gnomAD_joint_AF", Column::Float(vec![1.24119e-6, 0.01])),
             ("gnomAD_joint_AN", Column::Float(vec![1_611_358.0; 2])),
-            ("gnomAD_joint_AF_max", Column::Float(vec![1.65017e-4, 0.012])),
-            ("gnomAD_joint_AN_max", Column::Float(vec![6060.0, 100_000.0])),
+            (
+                "gnomAD_joint_AF_max",
+                Column::Float(vec![1.65017e-4, 0.012]),
+            ),
+            (
+                "gnomAD_joint_AN_max",
+                Column::Float(vec![6060.0, 100_000.0]),
+            ),
         ];
         let output = pm2_criteria(&frame(columns), &gene, &exon, 1e-4).unwrap();
         assert_eq!(output.criteria[0].1, Column::Int(vec![1, 0]));

@@ -1,0 +1,29 @@
+[package]
+name = "privasv"
+version = "0.29.0"
+edition = "2021"
+description = "The steps of the TruPath SV, CNV and TR workflows: Nirvana reader, concept tables, filters, criteria and classes"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.1"
+# JSON (Nirvana, PriVA and STRchive files); floats read exactly
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+# block-compressed files (the Nirvana JSON): reading from any line start
+noodles-bgzf = "0.41"
+# names every JSON key the Nirvana reader does not read
+serde_ignored = "0.1"
+# bigWig files (expression lookup), reading only
+bigtools = { version = "0.5.8", default-features = false, features = ["read"] }
+# the accession rules of PriVA's domain name map
+regex = "1"
+# PriVA's tab-separated data files, quoted fields as Python's csv reads them
+csv = "1.3"
+# checksums of the Ensembl tables
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+# the Mac toolchain's rust-objcopy cannot run; keep symbols
+strip = false

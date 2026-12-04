@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Stand-in for CADD-SV's command `caddsv` in the made-up-data test of the
+# CADD_SV task (tests/test_cadd_sv.sh, and tests/Run_Tests.sh). It takes the same command line as
+# `caddsv run` and writes the same output layout (input/id_<name>.bed,
+# scored/<name>_score.tsv with the ##CADD-SV line, a #chr header and the
+# columns CADD-SV_PHRED and CADD-SV_score before the feature columns), with
+# fake scores from the interval length: 25 from 1,000 bases, 15 from 100,
+# else 5. Nothing else of CADD-SV is imitated.
+set -euo pipefail
+if [[ ${1:-} == --version ]]; then echo "2.0.4 (stand-in)"; exit 0; fi
+if [[ ${1:-} != run ]]; then echo "the stand-in knows only run and --version" >&2; exit 2; fi
+shift
+bed=$1
+shift
+out=caddsv_results
+while (($#)); do
+    case $1 in
+        --output-dir|-o) out=$2; shift 2 ;;
+        --annotations-dir|--threads|-j|--apptainer-prefix|--singularity-prefix|--conda-prefix) shift 2 ;;
+        *) shift ;;
+    esac
+done
+name=$(basename "$bed" .bed)
+name=${name#id_}
+mkdir -p "$out/input" "$out/scored"
+LC_ALL=C sort -k1,1 -k2,2n "$bed" > "$out/input/id_$name.bed"
+{
+    printf '##CADD-SV v2.0.4 (GRCh38 coordinates)\n'
+    printf '#chr\tstart\tend\ttype\tCADD-SV_PHRED\tCADD-SV_score\tlength\n'
+    awk 'BEGIN { FS = OFS = "\t" }
+        {
+            len = $3 - $2
+            ph = (len >= 1000 ? 25 : (len >= 100 ? 15 : 5))
+            print $1, $2, $3, $4, ph, sprintf("%.4f", ph / 50), len
+        }' "$out/input/id_$name.bed"
+} > "$out/scored/${name}_score.tsv"

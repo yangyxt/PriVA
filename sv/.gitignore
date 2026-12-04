@@ -1,0 +1,12 @@
+work/
+work_*/
+results/
+.nextflow/
+.nextflow.log*
+__pycache__/
+.DS_Store
+# Data copies; see resources/README.md
+resources/*
+!resources/README.md
+history_matcher/target/
+privasv/target/

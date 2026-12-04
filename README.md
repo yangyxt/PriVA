@@ -17,6 +17,8 @@ flowchart LR
 
 **One entry point.** A run starts from the cohort VCF and annotates it one task per annotation step (VEP, CADD and the other steps). It was qualified against the earlier Snakemake workflow, which this workflow replaces: on a trio, and on the same three samples as three families and without a pedigree, the annotated VCF, the CADD table and every family's outputs were identical, with the local executor and with the Slurm profile. To avoid annotating the same variants again, use the annotation hub (`--annotation_hub`); to finish an interrupted run, use `-resume`. The earlier annotated mode, which imported a ready VCF/CADD pair, was removed. SpliceAI v1 and prepared SpliceAI2 caches each use their own splicing and ACMG cutoffs ([spliceai_cutoffs.py](scripts/spliceai_cutoffs.py)); SpliceAI2 uses its authors' recommended thresholds (0.1, 0.25 and 0.5 in place of SpliceAI v1's 0.2, 0.5 and 0.8). Installation, stub execution and successful scheduling do not establish family or scientific-profile qualification.
 
+**Structural variants.** The folder [sv/](sv/README.md) holds the pipeline for structural-variant, copy-number and tandem-repeat records. For now it runs on its own, with its own `main.nf`; see [sv/README.md](sv/README.md).
+
 ## Install
 
 Use Linux x86-64, Bash, standard GNU tools, network access and Micromamba, Mamba or Conda. Begin in this checkout; the commands below move to an external run directory before launching Nextflow. Keep source, input and storage paths free of spaces or shell metacharacters. Genome-wide resource acquisition and cache building need suitable disk, memory and batch resources.
@@ -351,8 +353,8 @@ canonical row is used. Column `clingen_verdict` marks the ClinGen rows. A partne
 BP2 and PM3 is a row with PVS1, PS1 or PS3 at strong or above, or a ClinGen row of a
 pathogenic or likely pathogenic verdict. Before BP2 and PM3, the ACMG step of a
 family's own callset writes its partners to `*.FAMILY.filtered.partner.tsv` (one row
-per variant and transcript, with the family's genotypes and phase sets). PriVA-SV
-writes the same table for its structural variants. Given another callset's partner
+per variant and transcript, with the family's genotypes and phase sets). The
+structural-variant pipeline in `sv/` writes the same table for its records. Given another callset's partner
 tables (Nextflow `--partner_tables 'GLOB'`, `priva task run --partner-tables A,B`, or
 the key `partner_tables`), BP2 and
 PM3 also pair each variant that is not itself a partner with those partners when the

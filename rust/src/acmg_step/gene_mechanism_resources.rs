@@ -273,12 +273,13 @@ pub(crate) struct ClinGenRecord {
 }
 
 /// The files of a `GeneMechanismHub(...)`; the defaults are the repository's.
+/// Public for callers outside this crate (`gene_condition_hub`).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct HubPaths {
-    pub(crate) condition_cache: String,
-    pub(crate) clingen_dosage: String,
-    pub(crate) loeuf_table: String,
-    pub(crate) hgnc_table: String,
+pub struct HubPaths {
+    pub condition_cache: String,
+    pub clingen_dosage: String,
+    pub loeuf_table: String,
+    pub hgnc_table: String,
 }
 
 impl Default for HubPaths {

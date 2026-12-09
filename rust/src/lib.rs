@@ -76,6 +76,7 @@ mod das_rescue_plan;
 mod dip_stat;
 #[allow(dead_code)] // Shared installer primitive; callers switch after their own parity tests.
 mod file_lock;
+pub mod gene_condition_hub;
 mod gene_mechanism_builder;
 mod gene_nonlof_mechanism;
 mod gzip_writer;

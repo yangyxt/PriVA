@@ -1,7 +1,7 @@
 //! `_variant_condition_masks`, unchanged Python source lines 267–340 at 09223ef.
 //! Source SHA256 c7e8da80ca0ec47fb38a5fd1d965641c1791189cb0d25a651253f44508d0bf26.
 //! Typed primitive cells only; this opt-in module does not select a production backend.
-use super::variant_mechanism_masks::{Cell, Dtype, Input, InputColumn, Masks};
+use super::variant_mechanism_masks::{Cell, Dtype, Input, InputColumn, Masks, first_row_mask};
 use crate::acmg_scoring::SourceError;
 use polars_core::prelude::*;
 
@@ -239,4 +239,31 @@ pub fn from_polars<I: Clone>(
         index,
         index_names,
     })
+}
+
+/// The 13 masks of one row, in the order of `NAMES`: `variant_condition_masks`
+/// on a one-row table of the row's `variant_inheritance` and
+/// `variant_penetrance`, for a caller that judges one row at a time (the
+/// structural-variant pipeline in `sv/`).
+pub fn row_condition_masks(inheritance: &str, penetrance: &str) -> Result<[bool; 13], String> {
+    let column = |name: &str, value: &str| InputColumn {
+        name: name.to_owned(),
+        dtype: Dtype::Object,
+        values: vec![Cell::Text(value.to_owned())],
+    };
+    let input = Input {
+        columns: vec![
+            column(REQUIRED[0], inheritance),
+            column(REQUIRED[1], penetrance),
+        ],
+        index: vec![0_usize],
+        index_names: vec![None],
+    };
+    let masks =
+        variant_condition_masks(&input).map_err(|error| format!("{}: {}", error.0, error.1))?;
+    let mut out = [false; 13];
+    for (slot, name) in out.iter_mut().zip(NAMES) {
+        *slot = first_row_mask(&masks.frame, name)?;
+    }
+    Ok(out)
 }

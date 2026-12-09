@@ -21,9 +21,9 @@ use super::gene_mechanism_conditions::{
     gene_has_lof_mechanism_history, gene_inheritance_from_constraint,
     normalize_inheritance_histories, normalize_penetrance,
 };
-use super::gene_mechanism_resources::{GeneMechanismHub, HubPaths, harness_paths};
+use super::gene_mechanism_resources::{ConditionCache, GeneMechanismHub, HubPaths, harness_paths};
 use super::gene_mechanism_variants::infer_query_variant_effect;
-use super::types::{EffectInputs, HarnessCall, SymbolResolver, not_converted};
+use super::types::{EffectInputs, HarnessCall, QueryEffect, SymbolResolver, not_converted};
 use crate::cli::{Result, invalid};
 use crate::json_text::Json;
 use crate::pandas_table::{Cell, Column, Table};
@@ -304,78 +304,124 @@ fn single_column(table: &Table, name: &str) -> Result<Option<usize>> {
     Ok(table.column_index(name))
 }
 
-/// `annotate_gene_mechanism_categories(df, condition_cache=..., symbol_col=...,
-/// output_col=..., use_hgnc_package=False, clingen_dosage=..., loeuf_table=...,
-/// hgnc_table=...)`: the table with `output_col` and the 15
-/// `VARIANT_MECHANISM_OUTPUT_COLUMNS` set (new columns at the end, existing
-/// ones replaced in place).
-///
-/// The table is taken and returned with the new columns, so it is held once.
-pub(crate) fn annotate_gene_mechanism_categories(
-    owned: Table,
-    paths: HubPaths,
-    symbol_col: &str,
-    output_col: &str,
-) -> Result<Table> {
-    let table = &owned;
-    if !table.has_column(symbol_col) {
-        let message = format!("missing symbol column: {symbol_col}");
-        return Err(python_error("KeyError", python_text_repr(&message)?));
+/// The hub's columns for one row, as `annotate_gene_mechanism_categories`
+/// writes them; `effect` holds the variant's own effect columns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HubRow {
+    /// `var_plausible_patho_mechs`.
+    pub plausible: String,
+    pub effect: QueryEffect,
+    pub applicable: String,
+    pub uncertain: String,
+    pub condition_ids: String,
+    pub condition_histories: String,
+    pub inheritance: String,
+    pub inheritance_basis: &'static str,
+    pub x_linked: bool,
+    pub gene_lof_mechanism_history: bool,
+    pub penetrance: String,
+}
+
+/// The hub row by row: the per-row body of `annotate_gene_mechanism_categories`,
+/// with the hub's resources and each gene's assertions and loss-of-function
+/// history read once. Public, so that a caller with its own variant effect
+/// (the structural-variant pipeline in `sv/`) uses this code, not a copy.
+pub struct HubRows {
+    hub: GeneMechanismHub,
+    condition_records: Rc<ConditionCache>,
+    assertions: HashMap<String, Rc<Vec<ConditionAssertion>>>,
+    lof_history: HashMap<String, bool>,
+}
+
+impl HubRows {
+    /// `GeneMechanismHub(...)` with its condition cache read.
+    pub fn new(paths: HubPaths) -> Result<HubRows> {
+        let mut hub = GeneMechanismHub::new(paths)?;
+        let condition_records = hub.load_condition_cache()?;
+        Ok(HubRows {
+            hub,
+            condition_records,
+            assertions: HashMap::new(),
+            lof_history: HashMap::new(),
+        })
     }
-    let mut hub = GeneMechanismHub::new(paths)?;
-    let condition_records = hub.load_condition_cache()?;
-    let rows = table.rows;
-    // Only rows are read, so an empty table needs none of these checks.
-    let (kind, symbol_position, chrom_position, effect_positions) = if rows == 0 {
-        (RowValues::AsStored, None, None, Vec::new())
-    } else {
-        (
-            row_values(table)?,
-            single_column(table, symbol_col)?,
-            single_column(table, "chrom")?,
-            EFFECT_COLUMNS
-                .iter()
-                .map(|name| single_column(table, name))
-                .collect::<Result<Vec<Option<usize>>>>()?,
-        )
-    };
-    let empty_record = Json::Object(Vec::new());
-    let mut assertion_cache: HashMap<String, Rc<Vec<ConditionAssertion>>> = HashMap::new();
-    let mut lof_history_cache: HashMap<String, bool> = HashMap::new();
 
-    let mut plausible = Vec::with_capacity(rows);
-    let mut texts: HashMap<&str, Vec<Option<String>>> = HashMap::new();
-    let mut scores: [Vec<i64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut exclusive = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let gene = row_cell(table, kind, symbol_position, row).expect("the symbol column exists");
-        let symbol = hub.resolve_symbol(gene)?;
-        let gene_record = condition_records.gene(&symbol).unwrap_or(&empty_record);
-        if !assertion_cache.contains_key(&symbol) {
+    /// The hub's columns for one row of `gene` on `chromosome`, judged with
+    /// the variant's own `effect`, and the gene's resolved symbol.
+    pub fn row(
+        &mut self,
+        gene: &str,
+        chromosome: &str,
+        effect: QueryEffect,
+    ) -> Result<(String, HubRow)> {
+        self.row_of(Cell::Text(gene), Some(Cell::Text(chromosome)), || {
+            Ok(effect)
+        })
+    }
+
+    /// `hub._try_resolve_symbol(gene)`: the HGNC symbol, without the warning
+    /// about an ambiguous name.
+    pub fn try_resolve(&self, gene: &str) -> String {
+        self.hub.try_resolve_symbol(Cell::Text(gene))
+    }
+
+    /// Whether the condition cache holds the (resolved) symbol.
+    pub fn in_condition_cache(&self, symbol: &str) -> bool {
+        self.condition_records.gene(symbol).is_some()
+    }
+
+    /// The `priva_scope` decision of each of the symbol's conditions, in the
+    /// cache's order.
+    pub fn condition_scope_decisions(&self, symbol: &str) -> Vec<String> {
+        let Some(record) = self.condition_records.gene(symbol) else {
+            return Vec::new();
+        };
+        record
+            .get("conditions")
+            .and_then(Json::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, condition)| {
+                let decision = condition.get("priva_scope")?.get("decision")?;
+                decision.as_str().map(str::to_owned)
+            })
+            .collect()
+    }
+
+    /// `gene_has_lof_mechanism_history` of the symbol's record (the empty
+    /// record for a gene the cache lacks), read once per symbol.
+    pub fn lof_mechanism_history(&mut self, symbol: &str) -> Result<bool> {
+        if let Some(history) = self.lof_history.get(symbol) {
+            return Ok(*history);
+        }
+        let records = Rc::clone(&self.condition_records);
+        let empty_record = Json::Object(Vec::new());
+        let gene_record = records.gene(symbol).unwrap_or(&empty_record);
+        let history = gene_has_lof_mechanism_history(gene_record)?;
+        self.lof_history.insert(symbol.to_owned(), history);
+        Ok(history)
+    }
+
+    /// One row, in Python's order: the symbol, the gene's assertions and
+    /// loss-of-function history, then the variant's effect.
+    fn row_of(
+        &mut self,
+        gene: Cell<'_>,
+        chromosome: Option<Cell<'_>>,
+        effect: impl FnOnce() -> Result<QueryEffect>,
+    ) -> Result<(String, HubRow)> {
+        let symbol = self.hub.resolve_symbol(gene)?;
+        let records = Rc::clone(&self.condition_records);
+        let empty_record = Json::Object(Vec::new());
+        let gene_record = records.gene(&symbol).unwrap_or(&empty_record);
+        if !self.assertions.contains_key(&symbol) {
             let assertions = condition_cache_mechanism_assertions(gene_record)?;
-            assertion_cache.insert(symbol.clone(), Rc::new(assertions));
+            self.assertions.insert(symbol.clone(), Rc::new(assertions));
         }
-        let assertions = Rc::clone(&assertion_cache[&symbol]);
-        if !lof_history_cache.contains_key(&symbol) {
-            let history = gene_has_lof_mechanism_history(gene_record)?;
-            lof_history_cache.insert(symbol.clone(), history);
-        }
+        let assertions = Rc::clone(&self.assertions[&symbol]);
+        let gene_lof_mechanism_history = self.lof_mechanism_history(&symbol)?;
 
-        let cell = |index: usize| row_cell(table, kind, effect_positions[index], row);
-        let effect = infer_query_variant_effect(&EffectInputs {
-            lof: cell(0),
-            consequence: cell(1),
-            nmd: cell(2),
-            lof_filter: cell(3),
-            splicing_frameshift: cell(4),
-            vep_consq_lof: cell(5),
-            splicing_lof: cell(6),
-            utr5_lof: cell(7),
-            variant_lof_score: cell(8),
-            variant_gof_score: cell(9),
-            variant_dn_score: cell(10),
-            variant_gof_tag: cell(11),
-        })?;
+        let effect = effect()?;
         let histories = deduplicate_by(
             select_condition_histories_for_variant(&assertions, &effect.variant_effect),
             |history| {
@@ -395,7 +441,6 @@ pub(crate) fn annotate_gene_mechanism_categories(
         ];
         let applicability = classify_variant_applicability(&histories, effect_scores);
 
-        let chromosome = row_cell(table, kind, chrom_position, row);
         let lowered = clean(chromosome).to_lowercase();
         let row_chromosome = lowered.strip_prefix("chr").unwrap_or(&lowered);
         let mut matched_inheritance: Vec<String> = Vec::new();
@@ -430,8 +475,8 @@ pub(crate) fn annotate_gene_mechanism_categories(
         } else if !histories.is_empty() || effect.variant_lof_score >= 1 {
             // A condition matched without an inheritance, or none matched for a
             // plausibly loss-of-function variant: the gene's constraint fills in.
-            let clingen = hub.load_clingen()?;
-            let loeuf = hub.load_loeuf()?;
+            let clingen = self.hub.load_clingen()?;
+            let loeuf = self.hub.load_loeuf()?;
             let inferred = gene_inheritance_from_constraint(
                 clingen
                     .get(&symbol)
@@ -449,30 +494,6 @@ pub(crate) fn annotate_gene_mechanism_categories(
             basis = "mechanism_mismatch";
         }
 
-        let mut push = |name: &'static str, value: String| {
-            texts.entry(name).or_default().push(Some(value));
-        };
-        plausible.push(Some(applicability.plausible));
-        push("variant_effect", effect.variant_effect.clone());
-        for (index, score) in effect_scores.iter().enumerate() {
-            scores[index].push(*score);
-        }
-        exclusive.push(effect.variant_mechanism_exclusive);
-        push(
-            "variant_exact_mechanisms",
-            effect.variant_exact_mechanisms.clone(),
-        );
-        push("variant_mechanism_applicable", applicability.applicable);
-        push("variant_mechanism_uncertain", applicability.uncertain);
-        push(
-            "variant_condition_ids",
-            join_distinct(
-                histories
-                    .iter()
-                    .map(|history| history.condition.as_str())
-                    .filter(|condition| !condition.is_empty()),
-            ),
-        );
         let entries: Vec<String> = histories
             .iter()
             .filter(|history| !history.condition.is_empty())
@@ -496,34 +517,132 @@ pub(crate) fn annotate_gene_mechanism_categories(
                 .join("|")
             })
             .collect();
+        let row = HubRow {
+            plausible: applicability.plausible,
+            applicable: applicability.applicable,
+            uncertain: applicability.uncertain,
+            condition_ids: join_distinct(
+                histories
+                    .iter()
+                    .map(|history| history.condition.as_str())
+                    .filter(|condition| !condition.is_empty()),
+            ),
+            condition_histories: join_distinct(entries.iter().map(String::as_str)),
+            inheritance: matched_inheritance.join(";"),
+            inheritance_basis: basis,
+            x_linked: matched_x_linked,
+            gene_lof_mechanism_history,
+            penetrance: join_distinct(
+                histories
+                    .iter()
+                    .map(|history| history.penetrance)
+                    .filter(|penetrance| !penetrance.is_empty()),
+            ),
+            effect,
+        };
+        Ok((symbol, row))
+    }
+}
+
+/// `annotate_gene_mechanism_categories(df, condition_cache=..., symbol_col=...,
+/// output_col=..., use_hgnc_package=False, clingen_dosage=..., loeuf_table=...,
+/// hgnc_table=...)`: the table with `output_col` and the 15
+/// `VARIANT_MECHANISM_OUTPUT_COLUMNS` set (new columns at the end, existing
+/// ones replaced in place).
+///
+/// The table is taken and returned with the new columns, so it is held once.
+pub(crate) fn annotate_gene_mechanism_categories(
+    owned: Table,
+    paths: HubPaths,
+    symbol_col: &str,
+    output_col: &str,
+) -> Result<Table> {
+    let table = &owned;
+    if !table.has_column(symbol_col) {
+        let message = format!("missing symbol column: {symbol_col}");
+        return Err(python_error("KeyError", python_text_repr(&message)?));
+    }
+    let mut hub = HubRows::new(paths)?;
+    let rows = table.rows;
+    // Only rows are read, so an empty table needs none of these checks.
+    let (kind, symbol_position, chrom_position, effect_positions) = if rows == 0 {
+        (RowValues::AsStored, None, None, Vec::new())
+    } else {
+        (
+            row_values(table)?,
+            single_column(table, symbol_col)?,
+            single_column(table, "chrom")?,
+            EFFECT_COLUMNS
+                .iter()
+                .map(|name| single_column(table, name))
+                .collect::<Result<Vec<Option<usize>>>>()?,
+        )
+    };
+
+    let mut plausible = Vec::with_capacity(rows);
+    let mut texts: HashMap<&str, Vec<Option<String>>> = HashMap::new();
+    let mut scores: [Vec<i64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut exclusive = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let gene = row_cell(table, kind, symbol_position, row).expect("the symbol column exists");
+        let chromosome = row_cell(table, kind, chrom_position, row);
+        let cell = |index: usize| row_cell(table, kind, effect_positions[index], row);
+        let (_, hub_row) = hub.row_of(gene, chromosome, || {
+            infer_query_variant_effect(&EffectInputs {
+                lof: cell(0),
+                consequence: cell(1),
+                nmd: cell(2),
+                lof_filter: cell(3),
+                splicing_frameshift: cell(4),
+                vep_consq_lof: cell(5),
+                splicing_lof: cell(6),
+                utr5_lof: cell(7),
+                variant_lof_score: cell(8),
+                variant_gof_score: cell(9),
+                variant_dn_score: cell(10),
+                variant_gof_tag: cell(11),
+            })
+        })?;
+        let effect = hub_row.effect;
+
+        let mut push = |name: &'static str, value: String| {
+            texts.entry(name).or_default().push(Some(value));
+        };
+        plausible.push(Some(hub_row.plausible));
+        push("variant_effect", effect.variant_effect);
+        let effect_scores = [
+            effect.variant_lof_score,
+            effect.variant_gof_score,
+            effect.variant_dn_score,
+        ];
+        for (index, score) in effect_scores.iter().enumerate() {
+            scores[index].push(*score);
+        }
+        exclusive.push(effect.variant_mechanism_exclusive);
+        push("variant_exact_mechanisms", effect.variant_exact_mechanisms);
+        push("variant_mechanism_applicable", hub_row.applicable);
+        push("variant_mechanism_uncertain", hub_row.uncertain);
+        push("variant_condition_ids", hub_row.condition_ids);
+        push("variant_condition_histories", hub_row.condition_histories);
+        push("variant_inheritance", hub_row.inheritance);
         push(
-            "variant_condition_histories",
-            join_distinct(entries.iter().map(String::as_str)),
+            "variant_inheritance_basis",
+            hub_row.inheritance_basis.to_owned(),
         );
-        push("variant_inheritance", matched_inheritance.join(";"));
-        push("variant_inheritance_basis", basis.to_owned());
         push(
             "variant_x_linked",
-            (if matched_x_linked { "true" } else { "false" }).to_owned(),
+            (if hub_row.x_linked { "true" } else { "false" }).to_owned(),
         );
         push(
             "gene_lof_mechanism_history",
-            (if lof_history_cache[&symbol] {
+            (if hub_row.gene_lof_mechanism_history {
                 "true"
             } else {
                 "false"
             })
             .to_owned(),
         );
-        push(
-            "variant_penetrance",
-            join_distinct(
-                histories
-                    .iter()
-                    .map(|history| history.penetrance)
-                    .filter(|penetrance| !penetrance.is_empty()),
-            ),
-        );
+        push("variant_penetrance", hub_row.penetrance);
     }
 
     let mut out = owned;

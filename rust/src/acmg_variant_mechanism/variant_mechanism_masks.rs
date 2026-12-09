@@ -569,3 +569,52 @@ pub fn from_polars<I: Clone>(
         index_names,
     })
 }
+
+/// The value of one mask in the first row of a mask frame.
+pub(crate) fn first_row_mask(frame: &DataFrame, name: &str) -> Result<bool, String> {
+    frame
+        .column(name)
+        .and_then(|column| column.bool().cloned())
+        .map_err(|error| format!("mask {name}: {error}"))?
+        .get(0)
+        .ok_or_else(|| format!("mask {name} holds a missing value"))
+}
+
+/// The 27 masks of one row, in the order of `NAMES`: `variant_mechanism_masks`
+/// on a one-row table of the row's `var_plausible_patho_mechs`, `variant_effect`
+/// and LOF, GOF and DOMINANT_NEGATIVE scores, for a caller that judges one row
+/// at a time (the structural-variant pipeline in `sv/`).
+pub fn row_mechanism_masks(
+    plausible: &str,
+    variant_effect: &str,
+    scores: [i64; 3],
+) -> Result<[bool; 27], String> {
+    let text = |name: &str, value: &str| InputColumn {
+        name: name.to_owned(),
+        dtype: Dtype::Object,
+        values: vec![Cell::Text(value.to_owned())],
+    };
+    let number = |name: &str, value: i64| InputColumn {
+        name: name.to_owned(),
+        dtype: Dtype::Numpy,
+        values: vec![Cell::Integer(value)],
+    };
+    let input = Input {
+        columns: vec![
+            text("var_plausible_patho_mechs", plausible),
+            text("variant_effect", variant_effect),
+            number("variant_lof_score", scores[0]),
+            number("variant_gof_score", scores[1]),
+            number("variant_dn_score", scores[2]),
+        ],
+        index: vec![0_usize],
+        index_names: vec![None],
+    };
+    let masks =
+        variant_mechanism_masks(&input).map_err(|error| format!("{}: {}", error.0, error.1))?;
+    let mut out = [false; 27];
+    for (slot, name) in out.iter_mut().zip(NAMES) {
+        *slot = first_row_mask(&masks.frame, name)?;
+    }
+    Ok(out)
+}

@@ -193,17 +193,18 @@ pub(crate) struct EffectInputs<'a> {
     pub(crate) variant_gof_tag: Option<Cell<'a>>,
 }
 
-/// The dict `infer_query_variant_effect` returns.
+/// The dict `infer_query_variant_effect` returns. Public, so that a caller with
+/// its own variant effect can hand it to the hub (`gene_condition_hub`).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct QueryEffect {
-    pub(crate) variant_effect: String,
-    pub(crate) variant_effect_evidence: String,
-    pub(crate) variant_effect_suppressed_evidence: String,
-    pub(crate) variant_lof_score: i64,
-    pub(crate) variant_gof_score: i64,
-    pub(crate) variant_dn_score: i64,
-    pub(crate) variant_mechanism_exclusive: bool,
-    pub(crate) variant_exact_mechanisms: String,
+pub struct QueryEffect {
+    pub variant_effect: String,
+    pub variant_effect_evidence: String,
+    pub variant_effect_suppressed_evidence: String,
+    pub variant_lof_score: i64,
+    pub variant_gof_score: i64,
+    pub variant_dn_score: i64,
+    pub variant_mechanism_exclusive: bool,
+    pub variant_exact_mechanisms: String,
 }
 
 /// The HGNC symbol resolver of `GeneMechanismHub` (gene_mechanism_resources.py,

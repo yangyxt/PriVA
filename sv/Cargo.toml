@@ -1,0 +1,12 @@
+# The two Rust programs of the structural-variant pipeline, built together:
+# one lock file (Cargo.lock) and one build folder (target/) for both.
+# privasv calls PriVA's own hub code through PriVA's library in ../rust, which
+# stays outside this workspace with its own Cargo.lock and toolchain.
+[workspace]
+members = ["privasv", "history_matcher"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+# keep symbols
+strip = false

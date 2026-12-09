@@ -66,7 +66,6 @@
 //!                              expression tables carry it (PriVA's choice),
 //!                              else of the mean over tissues.
 //! Rows are ordered per family by sort_index, then posterior, then record.
-use crate::hub::masks::{is_exact_gof, is_predicted_lof};
 use crate::hub::sv_effect::SvEffect;
 use crate::io::{create, field, put_str, write_counts, Res, Tsv};
 use crate::sv::{lower, upper, Inh};
@@ -263,11 +262,14 @@ pub fn pext_index(pext: Option<f64>, cutoff: f64, floor: f64, shape: f64) -> f64
 
 /// The one-copy penalty's loss test on the class table's sv_effect: PriVA's
 /// is_predicted_lof and not is_exact_gof on the hub's effect of the row.
-pub fn is_loss(sv_effect: &str) -> bool {
-    SvEffect::from_word(sv_effect).is_some_and(|e| {
-        let e = e.as_effect();
-        is_predicted_lof(&e.variant_effect, e.scores[0] as f64) && !is_exact_gof(&e.variant_effect, e.scores[1] as f64)
-    })
+pub fn is_loss(sv_effect: &str) -> Res<bool> {
+    match SvEffect::from_word(sv_effect) {
+        Some(e) => {
+            let m = crate::hub::effect_masks(e)?;
+            Ok(m.get("is_predicted_lof") && !m.get("is_exact_gof"))
+        }
+        None => Ok(false),
+    }
 }
 
 /// One ranked row: sort index, posterior, record, and the table cells.
@@ -400,9 +402,9 @@ pub fn run(a: Args) -> Res<()> {
         let no_two_copies = at("affected_two_copy_carriers").parse::<u64>().map_err(|_|
             format!("{} in family {}: affected_two_copy_carriers is not a count", id, family))? == 0;
         let (male_one, female_one) = (at("affected_male_one_copy") == "yes", at("affected_female_one_copy") == "yes");
-        let inh = &Inh::from_hub(at("variant_inheritance"), at("variant_penetrance"), false);
+        let inh = &Inh::from_hub(at("variant_inheritance"), at("variant_penetrance"), false)?;
         let one_copy_enough = inh.dominant || (x && male_one && (inh.xlr || inh.xld)) || (x && female_one && inh.xld);
-        let loss = is_loss(at("sv_effect"));
+        let loss = is_loss(at("sv_effect"))?;
         let compatibility = if high && no_two_copies && loss && !one_copy_enough { 0.9 } else { 1.0 };
         // common in the cohort's own unaffected people, PriVA's R3
         let (ac, an, af, nhom) = cohort_controls.get(id).copied().unwrap_or((None, None, None, None));
@@ -530,7 +532,8 @@ mod tests {
         assert!((pext_index(Some(0.0), 0.1, 0.8, 0.5) - 0.8).abs() < 1e-12);
         assert!((pext_index(Some(0.025), 0.1, 0.8, 0.5) - 0.9).abs() < 1e-12);
         // the hub's effects: only LoF is a loss
-        assert!(is_loss("LoF") && !is_loss("in_frame_lengthening") && !is_loss("unknown") && !is_loss("."));
+        let loss = |w: &str| is_loss(w).unwrap();
+        assert!(loss("LoF") && !loss("in_frame_lengthening") && !loss("unknown") && !loss("."));
     }
 
     #[test]

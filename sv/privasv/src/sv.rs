@@ -65,7 +65,7 @@
 //!     BP2, PM3, BP5) reads the row's masks from PriVA's gene-condition hub
 //!     (--hub, the tables of mechanism-hub: the row's effect, the gene's
 //!     conditions that effect reaches, their inheritance and penetrance;
-//!     src/hub, copied from PriVA), as PriVA's criteria read
+//!     PriVA's own hub code through PriVA's library), as PriVA's criteria read
 //!     variant_condition_masks;
 //!   - the record-level evidence (frequency, ClinVar, controls, segregation,
 //!     the family evidence) is read once per record and given to every row of
@@ -253,15 +253,17 @@ fn flag(s: &str) -> bool { matches!(s.to_ascii_lowercase().as_str(), "1" | "true
 
 impl Inh {
     /// The masks of one row from its hub columns (PriVA's
-    /// variant_condition_masks of variant_inheritance and variant_penetrance),
-    /// with the gene's scope rule; a row without hub columns has none.
-    pub fn from_hub(inheritance: &str, penetrance: &str, scope_review: bool) -> Inh {
-        let m = crate::hub::masks::variant_condition_masks(inheritance, penetrance);
-        Inh { dominant: m.has_dominant, recessive: m.has_recessive, xlr: m.has_x_linked_recessive,
-            xld: m.has_x_linked_dominant, y_linked: m.has_y_linked, mito: m.has_mitochondrial, mendelian: m.has_mendelian,
-            non_monogenic: m.has_non_monogenic, non_mendelian: m.has_non_mendelian,
-            incomplete: m.has_incomplete_penetrance, complete: m.has_complete_penetrance, scope_review,
-            known: !inheritance.is_empty() }
+    /// variant_condition_masks of variant_inheritance and variant_penetrance,
+    /// called through PriVA's library), with the gene's scope rule; a row
+    /// without hub columns has none.
+    pub fn from_hub(inheritance: &str, penetrance: &str, scope_review: bool) -> Res<Inh> {
+        let m = crate::hub::condition_masks(inheritance, penetrance)?;
+        Ok(Inh { dominant: m.get("has_dominant"), recessive: m.get("has_recessive"),
+            xlr: m.get("has_x_linked_recessive"), xld: m.get("has_x_linked_dominant"), y_linked: m.get("has_y_linked"),
+            mito: m.get("has_mitochondrial"), mendelian: m.get("has_mendelian"),
+            non_monogenic: m.get("has_non_monogenic"), non_mendelian: m.get("has_non_mendelian"),
+            incomplete: m.get("has_incomplete_penetrance"), complete: m.get("has_complete_penetrance"), scope_review,
+            known: !inheritance.is_empty() })
     }
 }
 
@@ -349,11 +351,11 @@ fn num(s: &str) -> Option<f64> { if s.is_empty() || s == "." { None } else { s.p
 /// known gain of function (sv_effect: LoF, in_frame_lengthening or unknown;
 /// a known gain needs an explicit protein-level match), so for SV rows this
 /// is always false; the rule is kept as PriVA's.
-pub fn is_exact_gof_effect(sv_effect: &str) -> bool {
-    crate::hub::sv_effect::SvEffect::from_word(sv_effect).is_some_and(|e| {
-        let e = e.as_effect();
-        crate::hub::masks::is_exact_gof(&e.variant_effect, e.scores[1] as f64)
-    })
+pub fn is_exact_gof_effect(sv_effect: &str) -> Res<bool> {
+    match crate::hub::sv_effect::SvEffect::from_word(sv_effect) {
+        Some(e) => Ok(crate::hub::effect_masks(e)?.get("is_exact_gof")),
+        None => Ok(false),
+    }
 }
 
 /// A text cell, or "." when empty.
@@ -699,7 +701,10 @@ pub fn run(a: Args) -> Res<()> {
         // one row per transcript: the record-level evidence above is given to each
         for cr in rows {
             let cells = hub.get(&(id.clone(), cr.transcript.clone()));
-            let inh = &cells.map_or(Inh::default(), |c| Inh::from_hub(&c.inheritance, &c.penetrance, c.scope_review));
+            let inh = &match cells {
+                Some(c) => Inh::from_hub(&c.inheritance, &c.penetrance, c.scope_review)?,
+                None => Inh::default(),
+            };
             let (cis, trans) = phase.get(&(id.clone(), family.clone(), cr.gene.clone())).copied().unwrap_or((false, false));
             let (pm2, ba1, bs1, bs2, note) = match f {
                 Some(f) => frequency_criteria(f, inh, ct, controls.get(&id).copied()),
@@ -715,7 +720,10 @@ pub fn run(a: Args) -> Res<()> {
             let ps1 = if own_pathogenic { 0 } else { cr.ps1 };
             // PriVA's pvs1_criteria sets PVS1 to 0 on a row whose effect is an exact gain of function
             // (is_exact_gof; user, 30 November 2026: "for variant effect only known to GOF, then do not give it PVS1")
-            let exact_gof = cells.is_some_and(|c| is_exact_gof_effect(&c.sv_effect));
+            let exact_gof = match cells {
+                Some(c) => is_exact_gof_effect(&c.sv_effect)?,
+                None => false,
+            };
             let pvs1 = if exact_gof { 0 } else { cr.pvs1 };
             let path = [pvs1, cr.pm4, pm2, ps2, pm6, ps3, pp5, cr.pm1, pp1, pm3, ps1, cr.pm5, cr.pp3];
             let ben = [cr.bp3, ba1, bs1, bs2, b4, bs3, bp6, b5, bp2, cr.bp4];
@@ -814,7 +822,7 @@ mod tests {
     fn pvs1_cleared_only_on_gain_of_function() {
         // PriVA sets PVS1 to 0 on an exact gain of function; no SV effect is one, so every SV row keeps its PVS1
         for w in ["LoF", "in_frame_lengthening", "unknown", ".", "GoF"] {
-            assert!(!super::is_exact_gof_effect(w), "{}", w);
+            assert!(!super::is_exact_gof_effect(w).unwrap(), "{}", w);
         }
     }
 

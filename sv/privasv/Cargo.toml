@@ -1,6 +1,6 @@
 [package]
 name = "privasv"
-version = "0.29.0"
+version = "0.30.0"
 edition = "2021"
 description = "The steps of the TruPath SV, CNV and TR workflows: Nirvana reader, concept tables, filters, criteria and classes"
 
@@ -22,8 +22,5 @@ regex = "1"
 csv = "1.3"
 # checksums of the Ensembl tables
 sha2 = "0.10"
-
-[profile.release]
-opt-level = 3
-# the Mac toolchain's rust-objcopy cannot run; keep symbols
-strip = false
+# PriVA's own gene-condition hub and masks (PriVA's library, ../../rust)
+priva-tabular = { path = "../../rust" }

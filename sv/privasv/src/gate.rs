@@ -23,6 +23,7 @@ use crate::gtf::{bare, gff, quoted, transcript_line};
 use crate::io::{create, open, put_str, Res};
 use crate::text::{fields, float, general, item, or_empty, write_items, yes_no, Tally, EMPTY};
 use clap::Args as ClapArgs;
+use priva_tabular::gene_condition_hub::{HubPaths, HubRows};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -75,24 +76,16 @@ fn get<'a>(v: &'a Value, key: &str) -> Res<Option<&'a Value>> {
     }
 }
 
-/// Whether an included condition of the gene has a curated loss-of-function
-/// assertion (ClinGen's only with sufficient evidence): since privasv 0.17.0
-/// the copy of PriVA's function in the hub (src/hub/conditions.rs), so that
-/// privasv holds one copy of it.
-#[cfg(test)]
-fn gene_has_lof_mechanism_history(record: &Value) -> Res<bool> {
-    Ok(crate::hub::conditions::gene_has_lof_mechanism_history(record))
-}
-
 /// The gene's loss-of-function history as PriVA's hub writes it
 /// (gene_lof_mechanism_history of annotate_gene_mechanism_categories): the
-/// gene name resolved to its HGNC symbol, the condition cache read by the
-/// hub's reader (each gene under its cache spelling and its resolved
-/// symbol), then the hub's gene_has_lof_mechanism_history (privasv 0.21.0;
-/// user, 30 November 2026: "If it is, pls follow PriVA's implementation").
-pub fn lof_history_of(name: &str, resolver: &crate::hub::resources::HgncResolver,
-    cache: &crate::hub::resources::ConditionCache) -> bool {
-    cache.gene(&resolver.resolve(name, false)).is_some_and(crate::hub::conditions::gene_has_lof_mechanism_history)
+/// gene name resolved to its HGNC symbol without a warning, then PriVA's
+/// gene_has_lof_mechanism_history of the gene's condition record (privasv
+/// 0.21.0; user, 30 November 2026: "If it is, pls follow PriVA's
+/// implementation"). Since privasv 0.30.0 PriVA's own code, through PriVA's
+/// library, not a copy; a gene the condition cache lacks has none.
+pub fn lof_history_of(name: &str, hub: &mut HubRows) -> Res<bool> {
+    let symbol = hub.try_resolve(name);
+    hub.lof_mechanism_history(&symbol).map_err(|e| e.to_string())
 }
 
 /// (transcript ID without version, gene ID, gene name), each once, in order.
@@ -202,12 +195,13 @@ pub fn run(a: Args) -> Res<()> {
     })?;
     let clingen = clingen_scores(&a.clingen_dosage)?;
     let non_lof = load_non_lof_gene_set(&a.nonlof_json)?;
-    let resolver = crate::hub::resources::HgncResolver::load(&a.hgnc_table)?;
-    let cache = crate::hub::resources::ConditionCache::read(&a.hpo_cache, &resolver)?;
+    // PriVA's hub with its HGNC table and condition cache; the gate reads no LOEUF
+    let mut hub = HubRows::new(HubPaths { condition_cache: a.hpo_cache.clone(), clingen_dosage: a.clingen_dosage.clone(),
+        loeuf_table: String::new(), hgnc_table: a.hgnc_table.clone() }).map_err(|e| e.to_string())?;
     let mut hpo: HashMap<&str, bool> = HashMap::new();
     for (_, _, name) in &transcripts {
         if !hpo.contains_key(name.as_str()) {
-            hpo.insert(name.as_str(), lof_history_of(name, &resolver, &cache));
+            hpo.insert(name.as_str(), lof_history_of(name, &mut hub)?);
         }
     }
 
@@ -268,31 +262,24 @@ mod tests {
     }
 
     #[test]
-    fn loss_of_function_history() {
-        let has = |g: Value| gene_has_lof_mechanism_history(&g).unwrap();
-        assert!(has(gene("include", "GenCC", "", "curated")));
-        assert!(has(gene("include", "ClinGen_haploinsufficiency", "sufficient_evidence", "curated")));
-        assert!(!has(gene("include", "ClinGen_haploinsufficiency", "some_evidence", "curated")));
-        assert!(!has(gene("review", "GenCC", "", "curated")));
-        assert!(!has(gene("include", "GenCC", "", "inferred")));
-        assert!(!has(json!({"conditions": null})));
-        // the hub's copy reads a malformed condition as missing
-        assert!(!has(json!({"conditions": {"c": 3}})));
-    }
-
-    #[test]
-    fn history_by_the_hubs_resolved_symbol() {
-        // a gene named by its previous symbol finds its history, as in PriVA's hub
-        let resolver = crate::hub::resources::HgncResolver::parse("hgnc_id\tsymbol\tprev_symbol\nHGNC:1\tNEWNAME\tOLDNAME\n");
-        let dir = std::env::temp_dir().join(format!("privasv_gate_hgnc_{}", std::process::id()));
+    fn loss_of_function_history_from_priva() {
+        // PriVA's own hub: a curated loss-of-function assertion of an included condition (ClinGen's only with
+        // sufficient evidence), each gene found by its HGNC symbol, a previous symbol included
+        let dir = std::env::temp_dir().join(format!("privasv_gate_hub_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("cache.json");
-        let g = gene("include", "GenCC", "", "curated");
-        std::fs::write(&path, json!({"_meta": {"schema_version": "1.2"}, "genes": {"NEWNAME": g, "OTHER": {}}}).to_string())
-            .unwrap();
-        let cache = crate::hub::resources::ConditionCache::read(path.to_str().unwrap(), &resolver).unwrap();
-        assert!(lof_history_of("OLDNAME", &resolver, &cache) && lof_history_of("NEWNAME", &resolver, &cache));
-        assert!(!lof_history_of("OTHER", &resolver, &cache) && !lof_history_of("MISSING", &resolver, &cache));
+        let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+        std::fs::write(p("hgnc.tsv"), "hgnc_id\tsymbol\tprev_symbol\nHGNC:1\tNEWNAME\tOLDNAME\n").unwrap();
+        let genes = json!({"NEWNAME": gene("include", "GenCC", "", "curated"),
+            "CLINGEN": gene("include", "ClinGen_haploinsufficiency", "sufficient_evidence", "curated"),
+            "CLINGEN_SOME": gene("include", "ClinGen_haploinsufficiency", "some_evidence", "curated"),
+            "REVIEW": gene("review", "GenCC", "", "curated"), "INFERRED": gene("include", "GenCC", "", "inferred"),
+            "OTHER": {}});
+        std::fs::write(p("cache.json"), json!({"_meta": {"schema_version": "1.2"}, "genes": genes}).to_string()).unwrap();
+        let mut hub = HubRows::new(HubPaths { condition_cache: p("cache.json"), clingen_dosage: String::new(),
+            loeuf_table: String::new(), hgnc_table: p("hgnc.tsv") }).unwrap();
+        let mut has = |name: &str| lof_history_of(name, &mut hub).unwrap();
+        assert!(has("OLDNAME") && has("NEWNAME") && has("CLINGEN"));
+        assert!(!has("CLINGEN_SOME") && !has("REVIEW") && !has("INFERRED") && !has("OTHER") && !has("MISSING"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

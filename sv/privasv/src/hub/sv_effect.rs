@@ -34,7 +34,7 @@
 //! PriVA gives those only on an explicit protein-level match (its curated
 //! allele lists), which SV rows do not have.
 //!
-//! In PriVA's terms (so that the hub's copied selection runs unchanged). PriVA's
+//! In PriVA's terms (so that PriVA's hub selection runs unchanged). PriVA's
 //! infer_query_variant_effect calls a variant "uncertain" when there is no
 //! decay-predicted truncation, no curated allele match and no other
 //! loss-of-function evidence; the user chose that label for in-frame
@@ -42,7 +42,7 @@
 //!   LoF                   exact_known_LOF, scores LOF 2, GOF 0, DN 0, exclusive
 //!   in_frame_lengthening  uncertain, scores 1, 1, 1 (every mechanism possible)
 //!   unknown               uncertain, scores 1, 1, 1 (every mechanism possible)
-use super::annotation::Effect;
+use priva_tabular::gene_condition_hub::QueryEffect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SvEffect {
@@ -71,14 +71,16 @@ impl SvEffect {
         }
     }
 
-    /// The effect as PriVA's hub reads it.
-    pub fn as_effect(self) -> Effect {
-        match self {
-            SvEffect::Lof => Effect { variant_effect: "exact_known_LOF".into(), scores: [2, 0, 0], exclusive: true,
-                exact: "LOF".into() },
-            SvEffect::InFrameLengthening | SvEffect::Unknown => Effect { variant_effect: "uncertain".into(),
-                scores: [1, 1, 1], exclusive: false, exact: String::new() },
-        }
+    /// The effect as PriVA's hub reads it (PriVA's `QueryEffect`; the evidence
+    /// texts stay empty, as the hub writes none of them).
+    pub fn as_effect(self) -> QueryEffect {
+        let (effect, scores, exclusive, exact) = match self {
+            SvEffect::Lof => ("exact_known_LOF", [2, 0, 0], true, "LOF"),
+            SvEffect::InFrameLengthening | SvEffect::Unknown => ("uncertain", [1, 1, 1], false, ""),
+        };
+        QueryEffect { variant_effect: effect.into(), variant_lof_score: scores[0], variant_gof_score: scores[1],
+            variant_dn_score: scores[2], variant_mechanism_exclusive: exclusive, variant_exact_mechanisms: exact.into(),
+            ..QueryEffect::default() }
     }
 }
 
@@ -119,9 +121,13 @@ mod tests {
             assert_eq!(sv_effect(m, f, l, s), SvEffect::Lof, "{} {} {} {}", m, f, l, s);
         }
         // no SV row is a known gain of function: in-frame lengthening is PriVA's "uncertain", as unknown is
+        let scores = |e: &QueryEffect| [e.variant_lof_score, e.variant_gof_score, e.variant_dn_score];
         let e = SvEffect::InFrameLengthening.as_effect();
-        assert_eq!((e.variant_effect.as_str(), e.scores, e.exclusive), ("uncertain", [1, 1, 1], false));
-        assert_eq!(SvEffect::Unknown.as_effect().scores, [1, 1, 1]);
+        assert_eq!((e.variant_effect.as_str(), scores(&e), e.variant_mechanism_exclusive), ("uncertain", [1, 1, 1], false));
+        assert_eq!(scores(&SvEffect::Unknown.as_effect()), [1, 1, 1]);
+        let lof = SvEffect::Lof.as_effect();
+        assert_eq!((lof.variant_effect.as_str(), scores(&lof), lof.variant_exact_mechanisms.as_str()),
+            ("exact_known_LOF", [2, 0, 0], "LOF"));
         assert_eq!(SvEffect::from_word("in_frame_lengthening"), Some(SvEffect::InFrameLengthening));
         assert_eq!(SvEffect::from_word("GoF"), None);
     }

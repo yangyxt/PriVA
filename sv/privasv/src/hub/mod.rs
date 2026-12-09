@@ -1,112 +1,120 @@
-//! The gene-condition hub of PriVA, copied into PriVA-SV (user, 29 November
-//! 2026: "I guess you just copy the variant-effect-inheritance/penetrance whole
-//! loop of judgment code from PriVA rust bin to PriVASV rust bin and make it a
-//! module ... The inference of effect on variants can be another relatively
-//! independent module inside the whole decision flow. So in PriVA-SV, you
-//! change it with SV adapted code. But for the rest gene-level evidence
-//! collection and considerations pls replicate the established ones.").
+//! The gene-condition hub for SV rows. Since privasv 0.30.0 (December 2026)
+//! the hub is PriVA's own code, called through PriVA's library
+//! (`priva_tabular::gene_condition_hub`, in ../../rust); the copy privasv kept
+//! from 29 November 2026 is gone. Only the SV effect (`sv_effect`) is
+//! privasv's own, in the place of PriVA's `infer_query_variant_effect` (user,
+//! 29 November 2026: "The inference of effect on variants can be another
+//! relatively independent module inside the whole decision flow. So in
+//! PriVA-SV, you change it with SV adapted code.").
 //!
 //! For each SV x transcript row, in order:
 //!   1. the consequence (the criteria table's judgement columns);
-//!   2. the effect, LoF, in-frame lengthening or unknown (`sv_effect`, PriVA-SV's own module in
-//!      the place of PriVA's `infer_query_variant_effect`);
-//!   3. the gene's conditions whose mechanism the effect allows, and from them
-//!      the row's inheritance and penetrance, with the gene's ClinGen and LOEUF
-//!      when no condition names an inheritance (`annotation`, `conditions`,
-//!      copied from PriVA);
-//!   4. the 13 masks (`masks`, copied from PriVA), which feed every
+//!   2. the effect, LoF, in-frame lengthening or unknown (`sv_effect`);
+//!   3. PriVA's hub row (`HubRows::row`): the gene's conditions whose
+//!      mechanism the effect allows, and from them the row's inheritance and
+//!      penetrance, with the gene's ClinGen and LOEUF when no condition names
+//!      an inheritance;
+//!   4. PriVA's 13 condition masks (`condition_masks`), which feed every
 //!      inheritance-based criterion of sv-class and the ranking.
-//! The gene-level evidence (the condition cache, ClinGen dosage, LOEUF, HGNC
-//! symbols) is read with PriVA's own files and rules (`resources`) and looked
-//! up once per gene. Every file names the PriVA source it is copied from.
-pub mod annotation;
-pub mod common;
-pub mod conditions;
-pub mod masks;
-pub mod penetrance;
-pub mod resources;
 pub mod sv_effect;
 
 use crate::io::{create, field, put, put_str, write_counts, Res, Tsv};
 use crate::text::Tally;
-use annotation::{annotate_row, GeneInputs, HubRow};
 use clap::Args as ClapArgs;
-use conditions::{condition_cache_mechanism_assertions, gene_has_lof_mechanism_history, ConditionAssertion};
-use resources::{load_clingen, load_loeuf, ConditionCache, HgncResolver, OrderedMap};
-use serde_json::Value;
+use priva_tabular::gene_condition_hub::{
+    row_condition_masks, row_mechanism_masks, HubPaths, HubRow, HubRows, CONDITION_MASK_NAMES, MECHANISM_MASK_NAMES,
+};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
 use sv_effect::{sv_effect, SvEffect};
 
-/// One gene's looked-up evidence.
+/// One gene's facts kept beside PriVA's hub row, read once per gene.
+#[derive(Clone, Copy)]
 struct Gene {
     known: bool,
-    assertions: Vec<ConditionAssertion>,
-    lof_history: bool,
     scope_review: bool,
-    haploinsufficiency_score: Option<i128>,
-    loeuf: Option<f64>,
 }
 
-/// The hub: PriVA's resources and each gene's evidence, read once.
+/// The hub: PriVA's hub rows, and each gene's facts.
 pub struct Hub {
-    resolver: HgncResolver,
-    cache: ConditionCache,
-    clingen: OrderedMap<Option<i128>>,
-    loeuf: OrderedMap<f64>,
+    rows: HubRows,
     genes: HashMap<String, Gene>,
-}
-
-/// PriVA's scope rule for the frequency criteria (`HPO_scope_review_required`
-/// of PriVA's HPO table): a gene with a condition kept for review. The rule
-/// privasv's gene table used since 22 November 2026.
-fn scope_review(gene_record: &Value) -> bool {
-    gene_record.get("conditions").and_then(Value::as_object).into_iter().flat_map(|o| o.values())
-        .any(|c| c["priva_scope"]["decision"] == "review")
 }
 
 impl Hub {
     pub fn load(condition_cache: &str, hgnc_table: &str, clingen_dosage: &str, loeuf_table: &str) -> Res<Hub> {
-        let resolver = HgncResolver::load(hgnc_table)?;
-        let cache = ConditionCache::read(condition_cache, &resolver)?;
-        let clingen = load_clingen(clingen_dosage, &resolver)?;
-        let loeuf = load_loeuf(loeuf_table, &resolver)?;
-        Ok(Hub { resolver, cache, clingen, loeuf, genes: HashMap::new() })
+        let paths = HubPaths { condition_cache: condition_cache.to_string(), clingen_dosage: clingen_dosage.to_string(),
+            loeuf_table: loeuf_table.to_string(), hgnc_table: hgnc_table.to_string() };
+        let rows = HubRows::new(paths).map_err(|e| e.to_string())?;
+        Ok(Hub { rows, genes: HashMap::new() })
     }
 
-    /// `hub.resolve_symbol(gene)` (an ambiguous query is warned about and kept).
-    pub fn resolve(&self, symbol: &str) -> String {
-        self.resolver.resolve(symbol, true)
+    /// The hub's columns for one SV x transcript row: the resolved symbol, PriVA's
+    /// hub row, whether the gene is in the condition cache, and the gene's scope
+    /// rule (PriVA's `HPO_scope_review_required`: a condition kept for review;
+    /// privasv's gene table used it since 22 November 2026).
+    pub fn row(&mut self, gene_name: &str, chromosome: &str, effect: SvEffect) -> Res<(String, HubRow, bool, bool)> {
+        let (symbol, row) = self.rows.row(gene_name, chromosome, effect.as_effect()).map_err(|e| e.to_string())?;
+        let rows = &self.rows;
+        let gene = *self.genes.entry(symbol.clone()).or_insert_with(|| Gene {
+            known: rows.in_condition_cache(&symbol),
+            scope_review: rows.condition_scope_decisions(&symbol).iter().any(|d| d == "review"),
+        });
+        Ok((symbol, row, gene.known, gene.scope_review))
     }
+}
 
-    fn gene(&mut self, symbol: &str) -> &Gene {
-        if !self.genes.contains_key(symbol) {
-            let empty = Value::Object(Default::default());
-            let record = self.cache.gene(symbol).unwrap_or(&empty);
-            let gene = Gene {
-                known: self.cache.gene(symbol).is_some(),
-                assertions: condition_cache_mechanism_assertions(record),
-                lof_history: gene_has_lof_mechanism_history(record),
-                scope_review: scope_review(record),
-                haploinsufficiency_score: self.clingen.get(symbol).copied().flatten(),
-                loeuf: self.loeuf.get(symbol).copied(),
-            };
-            self.genes.insert(symbol.to_string(), gene);
+/// One row's masks, read by PriVA's names.
+#[derive(Clone, Copy, Debug)]
+pub struct Masks<const N: usize> {
+    values: [bool; N],
+    names: &'static [&'static str; N],
+}
+
+impl<const N: usize> Masks<N> {
+    pub fn get(&self, name: &str) -> bool {
+        let i = self.names.iter().position(|n| *n == name).unwrap_or_else(|| panic!("PriVA has no mask {}", name));
+        self.values[i]
+    }
+}
+
+thread_local! {
+    static CONDITION_MASKS: RefCell<HashMap<(String, String), [bool; 13]>> = RefCell::new(HashMap::new());
+    static EFFECT_MASKS: RefCell<HashMap<&'static str, [bool; 27]>> = RefCell::new(HashMap::new());
+}
+
+/// PriVA's 13 condition masks of a row's `variant_inheritance` and
+/// `variant_penetrance` (`row_condition_masks`), each distinct pair judged once.
+pub fn condition_masks(inheritance: &str, penetrance: &str) -> Res<Masks<13>> {
+    let key = (inheritance.to_string(), penetrance.to_string());
+    let values = match CONDITION_MASKS.with(|m| m.borrow().get(&key).copied()) {
+        Some(values) => values,
+        None => {
+            let values = row_condition_masks(inheritance, penetrance)?;
+            CONDITION_MASKS.with(|m| m.borrow_mut().insert(key, values));
+            values
         }
-        &self.genes[symbol]
-    }
+    };
+    Ok(Masks { values, names: &CONDITION_MASK_NAMES })
+}
 
-    /// The hub's columns for one SV x transcript row: the resolved symbol, the
-    /// row, whether the gene is in the condition cache, and the gene's scope rule.
-    pub fn row(&mut self, gene_name: &str, chromosome: &str, effect: SvEffect) -> (String, HubRow, bool, bool) {
-        let symbol = self.resolve(gene_name);
-        let gene = self.gene(&symbol);
-        let inputs = GeneInputs { assertions: &gene.assertions, lof_history: gene.lof_history,
-            haploinsufficiency_score: gene.haploinsufficiency_score, loeuf: gene.loeuf };
-        let row = annotate_row(&inputs, &effect.as_effect(), chromosome);
-        let (known, review) = (gene.known, gene.scope_review);
-        (symbol, row, known, review)
-    }
+/// PriVA's mechanism masks of an SV effect (`row_mechanism_masks` of the effect
+/// as the hub reads it), each effect judged once. Only the effect masks
+/// (`is_exact_gof`, `is_predicted_lof`, ...) are meaningful here: they read the
+/// effect and its scores alone, and no plausible mechanisms are given.
+pub fn effect_masks(effect: SvEffect) -> Res<Masks<27>> {
+    let values = match EFFECT_MASKS.with(|m| m.borrow().get(effect.word()).copied()) {
+        Some(values) => values,
+        None => {
+            let e = effect.as_effect();
+            let values = row_mechanism_masks("", &e.variant_effect,
+                [e.variant_lof_score, e.variant_gof_score, e.variant_dn_score])?;
+            EFFECT_MASKS.with(|m| m.borrow_mut().insert(effect.word(), values));
+            values
+        }
+    };
+    Ok(Masks { values, names: &MECHANISM_MASK_NAMES })
 }
 
 /// The hub table's columns: the row's keys, the effect, PriVA's 16 hub
@@ -162,7 +170,7 @@ pub fn run(a: Args) -> Res<()> {
             let at = |i: usize| field(&r, c[i]);
             let effect = sv_effect(at(4), at(5), at(6), at(7));
             let gene_name = if at(2) == "." { "" } else { at(2) };
-            let (symbol, h, known, review) = hub.row(gene_name, at(3), effect);
+            let (symbol, h, known, review) = hub.row(gene_name, at(3), effect)?;
             counts.add("rows", 1);
             counts.add(format!("sv_effect:{}", effect.word()), 1);
             counts.add(format!("inheritance_basis:{}", h.inheritance_basis), 1);
@@ -170,8 +178,9 @@ pub fn run(a: Args) -> Res<()> {
             counts.add("rows_gene_in_condition_cache", known as u64);
             let e = &h.effect;
             put(&mut out, &[at(0).to_string(), at(1).to_string(), at(2).to_string(), symbol, effect.word().to_string(),
-                h.plausible.clone(), e.variant_effect.clone(), e.scores[0].to_string(), e.scores[1].to_string(),
-                e.scores[2].to_string(), if e.exclusive { "True" } else { "False" }.to_string(), e.exact.clone(),
+                h.plausible.clone(), e.variant_effect.clone(), e.variant_lof_score.to_string(),
+                e.variant_gof_score.to_string(), e.variant_dn_score.to_string(),
+                if e.variant_mechanism_exclusive { "True" } else { "False" }.to_string(), e.variant_exact_mechanisms.clone(),
                 h.applicable.clone(), h.uncertain.clone(), h.condition_ids.clone(), h.condition_histories.clone(),
                 h.inheritance.clone(), h.inheritance_basis.to_string(), word(h.x_linked).to_string(), h.penetrance.clone(),
                 word(h.gene_lof_mechanism_history).to_string(), word(review).to_string(), word(known).to_string()])?;
@@ -245,29 +254,34 @@ mod tests {
                         "allelic_requirement": "monoallelic_autosomal"}]}}}}}}}"#).unwrap();
         let mut hub = Hub::load(&p("cache.json"), &p("hgnc.tsv"), &p("clingen.tsv"), &p("loeuf.tsv")).unwrap();
         // a loss reaches the recessive condition only (no mechanism stated: unresolved)
-        let (symbol, lof, known, _) = hub.row("OLDGAIN", "chr1", SvEffect::Lof);
+        let (symbol, lof, known, _) = hub.row("OLDGAIN", "chr1", SvEffect::Lof).unwrap();
         assert_eq!((symbol.as_str(), known), ("GAIN", true));
         assert_eq!((lof.inheritance.as_str(), lof.inheritance_basis), ("recessive", "unresolved_condition_history"));
         // an in-frame lengthening (PriVA's "uncertain", user 30 November 2026): every condition, none applicable
-        let (_, gof, _, _) = hub.row("GAIN", "chr1", SvEffect::InFrameLengthening);
+        let (_, gof, _, _) = hub.row("GAIN", "chr1", SvEffect::InFrameLengthening).unwrap();
         assert_eq!(gof.inheritance, "dominant;recessive");
         assert_eq!(gof.penetrance, "complete");
         assert_eq!((gof.applicable.as_str(), gof.uncertain.as_str()), ("", "dominant_GOF;recessive"));
         // unknown: the gene's inheritance for every mechanism
-        let (_, unknown, _, _) = hub.row("GAIN", "chr1", SvEffect::Unknown);
+        let (_, unknown, _, _) = hub.row("GAIN", "chr1", SvEffect::Unknown).unwrap();
         assert_eq!(unknown.inheritance, "dominant;recessive");
         // a loss in a gene whose only condition is a gain of function: the gene's constraint decides (ClinGen 3)
-        let (_, hi, _, _) = hub.row("HI", "chr1", SvEffect::Lof);
+        let (_, hi, _, _) = hub.row("HI", "chr1", SvEffect::Lof).unwrap();
         assert_eq!((hi.inheritance.as_str(), hi.inheritance_basis), ("dominant", "gene_constraint"));
         // an in-frame lengthening in a gene without any condition: LoF stays possible, so the gene's constraint
         // decides, as for PriVA's "uncertain" (LOF score 1)
-        let (_, none, known, _) = hub.row("NOTAGENE", "chr1", SvEffect::InFrameLengthening);
+        let (_, none, known, _) = hub.row("NOTAGENE", "chr1", SvEffect::InFrameLengthening).unwrap();
         assert_eq!((none.inheritance.as_str(), none.inheritance_basis, known), ("recessive", "gene_constraint", false));
         // a loss without any condition, on chrX: the constraint's X rule
-        let (_, x, _, _) = hub.row("NOTAGENE", "chrX", SvEffect::Lof);
+        let (_, x, _, _) = hub.row("NOTAGENE", "chrX", SvEffect::Lof).unwrap();
         assert_eq!((x.inheritance.as_str(), x.x_linked), ("x_linked_unspecified", true));
-        let m = masks::variant_condition_masks(&gof.inheritance, &gof.penetrance);
-        assert!(m.has_dominant && m.has_recessive && m.has_complete_penetrance);
+        let m = condition_masks(&gof.inheritance, &gof.penetrance).unwrap();
+        assert!(m.get("has_dominant") && m.get("has_recessive") && m.get("has_complete_penetrance"));
+        // PriVA's effect masks: a loss is a predicted loss, no SV effect is a known gain
+        let lof = effect_masks(SvEffect::Lof).unwrap();
+        assert!(lof.get("is_predicted_lof") && !lof.get("is_exact_gof"));
+        let lengthening = effect_masks(SvEffect::InFrameLengthening).unwrap();
+        assert!(!lengthening.get("is_predicted_lof") && !lengthening.get("is_exact_gof"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -14,7 +14,8 @@ per family. For now it runs on its own, with its own `main.nf`,
 | `nextflow.config` | Settings and defaults, each with a comment. |
 | `modules/` | The Nextflow tasks. |
 | `bin/` | Two shell helpers for VEP protein changes. |
-| `privasv/` | Rust program `privasv`, one subcommand per task: filters, concept columns, ACMG criteria, class and ranking. |
+| `Cargo.toml` | The Cargo workspace of the two Rust programs: one `Cargo.lock`, one `target/` folder. |
+| `privasv/` | Rust program `privasv`, one subcommand per task: filters, concept columns, ACMG criteria, class and ranking. Its gene-condition hub (each row's inheritance and penetrance) is PriVA's own code, called through PriVA's library in `../rust`. |
 | `history_matcher/` | Rust program `history_matcher`. It matches records against ClinVar and DGAP history, by effect and by allele. |
 | `tests/` | Made-up inputs and the test runner. |
 | `Environment.yml` | Conda environment for the tasks: Nextflow, mawk, and Python with pyBigWig (for the tests only). |
@@ -22,7 +23,7 @@ per family. For now it runs on its own, with its own `main.nf`,
 ## Requirements
 
 - Nextflow 26.10 and mawk (`Environment.yml`).
-- `privasv` and `history_matcher`, built with cargo (below) and on PATH.
+- `privasv` and `history_matcher`, built with cargo (below) and on PATH. privasv needs PriVA's `rust/` folder next to `sv/`, as in a full PriVA checkout; PriVA's library needs Rust 1.90 or later.
 - PriVA's program `priva` on PATH, for the steps that read PriVA's caches.
 - For the cohort workflows: bcftools (CNV workflow), an AnnotSV environment
   (SV and CNV workflows), and optionally nmd_projector and a STIX container
@@ -31,11 +32,10 @@ per family. For now it runs on its own, with its own `main.nf`,
 ## Build
 
 ```bash
-cargo build --release --manifest-path privasv/Cargo.toml
-cargo build --release --manifest-path history_matcher/Cargo.toml
+cargo build --release --workspace
 ```
 
-Put both `target/release` folders on PATH.
+This builds both programs into `target/release`; put that folder on PATH.
 
 ## Cohort workflows
 

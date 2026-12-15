@@ -423,9 +423,10 @@ fn control_numbers(table: &Table, name: &str) -> Result<Option<Vec<f64>>> {
 }
 
 /// `compute_control_common(df, proband, cutoff=0.01, conf_level=0.999)`: writes
-/// `control_common` and `control_common_index`.
+/// `control_common` and `control_common_index`. The cutoff is 5% here, not the script's 1%
+/// (Rust-only revision, user, 15 December 2026).
 pub(crate) fn compute_control_common(table: &mut Table, proband: Option<&str>) -> Result<()> {
-    const CUTOFF: f64 = 0.01;
+    const CUTOFF: f64 = 0.05;
     const CONF_LEVEL: f64 = 0.999;
     let rows = table.rows;
     let names = ["control_AC", "control_AN", "control_AF", "control_nhomalt"];
@@ -1681,6 +1682,55 @@ mod tests {
             input.column("control_common_index").unwrap(),
             &Column::Float(vec![1.0])
         );
+    }
+
+    #[test]
+    fn control_common_is_significantly_above_five_percent() {
+        let control = |genotypes: &[&str], counts: [Vec<f64>; 4]| {
+            let [ac, an, af, nhomalt] = counts.map(Column::Float);
+            let mut input = table(vec![
+                ("P", texts(genotypes)),
+                ("control_AC", ac),
+                ("control_AN", an),
+                ("control_AF", af),
+                ("control_nhomalt", nhomalt),
+            ]);
+            compute_control_common(&mut input, Some("P")).unwrap();
+            let Column::Bool(common) = input.column("control_common").unwrap() else {
+                panic!("a Boolean column")
+            };
+            let Column::Float(index) = input.column("control_common_index").unwrap() else {
+                panic!("a float column")
+            };
+            (common.clone(), index.clone())
+        };
+        // Of 152 control alleles 16 are not significantly above 5%, 17 are. A homozygous
+        // patient is tested on the homozygous people among 76: 10 are not enough, 11 are.
+        let (common, index) = control(
+            &["0/1", "0/1", "0/1", "0/1", "1/1", "1/1"],
+            [
+                vec![6.0, 16.0, 17.0, 110.0, 40.0, 40.0],
+                vec![152.0; 6],
+                vec![0.04, 0.105, 0.112, 0.724, 0.263, 0.263],
+                vec![0.0, 0.0, 0.0, 40.0, 10.0, 11.0],
+            ],
+        );
+        assert_eq!(common, [false, false, true, true, false, true]);
+        assert_eq!(index[..3], [1.0, 1.0, 0.5]);
+        assert!((index[3] - 0.366897).abs() < 1e-6, "{}", index[3]);
+        assert_eq!(index[4..], [1.0, 0.5]);
+        // Without counts the allele frequency itself decides.
+        let (common, index) = control(
+            &["0/1", "0/1"],
+            [
+                vec![f64::NAN; 2],
+                vec![152.0; 2],
+                vec![0.04, 0.06],
+                vec![f64::NAN; 2],
+            ],
+        );
+        assert_eq!(common, [false, true]);
+        assert_eq!(index, [1.0, 0.5]);
     }
 
     fn texts(values: &[&str]) -> Column {

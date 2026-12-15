@@ -11,12 +11,12 @@
 //!                              cohort's own unaffected people (control_AC,
 //!                              control_AN, control_AF, control_nhomalt of
 //!                              cohort-controls): common when the binomial
-//!                              chance of at most the seen count at a 1%
+//!                              chance of at most the seen count at a 5%
 //!                              frequency is above 0.999 (control_nhomalt
 //!                              among half of control_AN for a homozygous or
 //!                              hemizygous proband, else control_AC among
 //!                              control_AN; where control_AC is missing,
-//!                              control_AF above 1%); the index is then 1
+//!                              control_AF above 5%); the index is then 1
 //!                              minus the 1st percentile of Beta(AC + 1,
 //!                              AN - AC + 1), held between 0.01 and 0.5;
 //!                              else 1. A record whose control_AN is at
@@ -198,10 +198,11 @@ pub fn frequency_lower_bound(ac: u64, an: u64) -> f64 {
 /// nothing is common (PriVA: above 0; the user's rule for SV records: above
 /// 10); a homozygous or hemizygous proband is tested on control_nhomalt
 /// among half of control_AN, else control_AC among control_AN, and where
-/// control_AC is missing control_AF above 1% decides.
+/// control_AC is missing control_AF above 5% decides. The cutoff was 1%
+/// before privasv 0.31.0 (user, 15 December 2026).
 pub fn control_common(ac: Option<f64>, an: Option<f64>, af: Option<f64>, nhomalt: Option<f64>, proband_hom: bool,
     too_small: f64) -> (bool, f64) {
-    const CUTOFF: f64 = 0.01;
+    const CUTOFF: f64 = 0.05;
     const CONF_LEVEL: f64 = 0.999;
     let Some(an) = an.filter(|n| *n > too_small.max(0.0)) else { return (false, 1.0) };
     let common = match (proband_hom, nhomalt, ac, af) {
@@ -490,9 +491,13 @@ mod tests {
 
     #[test]
     fn controls_pext_and_phenotype_index() {
-        // 3,000 of 100,000 alleles: common at 1%, bound near 2.9%, index capped at 0.5
-        let (common, index) = control_common(Some(3000.0), Some(100000.0), Some(0.03), Some(40.0), false, 0.0);
+        // 8,000 of 100,000 alleles: common at 5%, index capped at 0.5; 3,000 are not common
+        let (common, index) = control_common(Some(8000.0), Some(100000.0), Some(0.08), Some(40.0), false, 0.0);
         assert!(common && index == 0.5, "{}", index);
+        assert_eq!(control_common(Some(3000.0), Some(100000.0), Some(0.03), Some(40.0), false, 0.0), (false, 1.0));
+        // PriVA's own cases: of 152 control alleles 16 are not significantly above 5%, 17 are
+        assert_eq!(control_common(Some(16.0), Some(152.0), Some(0.105), Some(0.0), false, 0.0), (false, 1.0));
+        assert_eq!(control_common(Some(17.0), Some(152.0), Some(0.112), Some(0.0), false, 0.0), (true, 0.5));
         let bound = frequency_lower_bound(3000, 100000);
         assert!(bound > 0.0285 && bound < 0.03, "{}", bound);
         // 60% of alleles: the index is 1 minus the lower bound
@@ -501,15 +506,15 @@ mod tests {
         // rare, or no allele number: no penalty, whatever the frequency
         assert_eq!(control_common(Some(100.0), Some(100000.0), Some(0.001), Some(0.0), false, 0.0), (false, 1.0));
         assert_eq!(control_common(None, None, Some(0.5), None, false, 0.0), (false, 1.0));
-        // without control_AC, control_AF above 1% decides (PriVA's last test)
-        assert_eq!(control_common(None, Some(150.0), Some(0.02), None, false, 0.0), (true, 0.5));
-        assert!(!control_common(None, Some(150.0), Some(0.005), None, false, 0.0).0);
+        // without control_AC, control_AF above 5% decides (PriVA's last test)
+        assert_eq!(control_common(None, Some(150.0), Some(0.06), None, false, 0.0), (true, 0.5));
+        assert!(!control_common(None, Some(150.0), Some(0.04), None, false, 0.0).0);
         // a homozygous proband: homozygotes among half the alleles
         assert!(control_common(Some(20000.0), Some(100000.0), Some(0.2), Some(4000.0), true, 0.0).0);
         assert!(!control_common(Some(20000.0), Some(100000.0), Some(0.2), Some(10.0), true, 0.0).0);
         // the user's rule: at most 10 control alleles are too few to call a record common
-        assert!(control_common(Some(1.0), Some(2.0), Some(0.5), Some(0.0), false, 0.0).0);
-        assert_eq!(control_common(Some(1.0), Some(2.0), Some(0.5), Some(0.0), false, 10.0), (false, 1.0));
+        assert!(control_common(Some(2.0), Some(2.0), Some(1.0), Some(1.0), false, 0.0).0);
+        assert_eq!(control_common(Some(2.0), Some(2.0), Some(1.0), Some(1.0), false, 10.0), (false, 1.0));
         assert_eq!(control_common(Some(5.0), Some(10.0), Some(0.5), Some(1.0), false, 10.0), (false, 1.0));
         assert_eq!(control_common(None, Some(8.0), Some(0.5), None, false, 10.0), (false, 1.0));
         assert_eq!(control_common(Some(1.0), Some(4.0), Some(0.25), Some(1.0), true, 10.0), (false, 1.0));
@@ -631,11 +636,11 @@ mod tests {
             "rows_with_the_pext_penalty\t1", "rows_with_the_compatibility_penalty\t1", "per_family_tables\t2"] {
             assert!(c.lines().any(|l| l == line), "{} not in\n{}", line, c);
         }
-        // the cohort's own unaffected people: A is carried on 30 of 150 control alleles, far above 1%;
-        // C (a homozygous proband) on 2 of 4 control alleles, one homozygote: common by PriVA's rule
+        // the cohort's own unaffected people: A is carried on 30 of 150 control alleles, far above 5%;
+        // C (a homozygous proband) on all 4 control alleles, two homozygotes: common by PriVA's rule
         // alone, but 4 alleles are too few (the user's rule: control_AN at most 10)
         std::fs::write(f("controls.tsv"), "variant_id\tcontrol_AC\tcontrol_AN\tcontrol_AF\tcontrol_nhomalt\n\
-            A\t30\t150\t0.200000\t4\nB\t1\t150\t0.006667\t0\nC\t2\t4\t0.500000\t1\n").unwrap();
+            A\t30\t150\t0.200000\t4\nB\t1\t150\t0.006667\t0\nC\t4\t4\t1.000000\t2\n").unwrap();
         run(args(vec![f("controls.tsv")], "ranked2.tsv", None, "counts2.tsv")).unwrap();
         let text = std::fs::read_to_string(f("ranked2.tsv")).unwrap();
         let row = |id: &str| text.lines().find(|l| l.split('\t').nth(1) == Some(id)).unwrap().to_string();

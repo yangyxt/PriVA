@@ -413,7 +413,7 @@ Whole cohort, 2026-11-17: the program of af24fcf replayed the ACMG step of all 4
 
 ## Control cohort cutoff of 5% (Rust only, 15 December 2026)
 
-A revision of `compute_control_common`, not a conversion. The script calls a variant common in the control cohort when the count of its allele (for a homozygous patient, of the homozygous people) is significantly above 1%; Rust tests it against 5%. The confidence level (0.999), the test and the index of a common variant (1 minus the 1st percentile of the allele frequency, held between 0.01 and 0.5) are unchanged. Of 152 control alleles it takes 17 to be common, not 6. Only `control_common`, `control_common_index`, `sort_index` and the ranks can change.
+A revision of `compute_control_common`, not a conversion. The script calls a variant common in the control cohort when the count of its allele (for a homozygous patient, of the homozygous people) is significantly above 1%; Rust tests it against 5%. The confidence level (0.999), the test and the index of a common variant (1 minus the 1st percentile of the allele frequency, held between 0.01 and 0.5) are unchanged. Of 152 control alleles it takes 17 to be common, not 6. Only `control_common`, `control_common_index`, `sort_index` and the ranks can change. The structural-variant ranking (`sv/privasv/src/rank.rs`, 0.31.0) uses the same cutoff.
 
 ## Rows the ranking keeps (Rust only, 24 November 2026)
 
